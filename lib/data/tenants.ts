@@ -1,6 +1,6 @@
 import 'server-only';
 
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { getDb, type DbOrTx } from '@/lib/db';
 import { tenants } from '@/lib/db/schema';
 import { isHexId } from '@/lib/db/ids';
@@ -123,4 +123,15 @@ export async function setTenantLocationCode(tenantId: string, code: string | nul
 export async function subdomainTaken(subdomain: string, db: DbOrTx = getDb()): Promise<boolean> {
   const [row] = await db.select({ id: tenants.id }).from(tenants).where(eq(tenants.subdomain, subdomain)).limit(1);
   return !!row;
+}
+
+/** Clinic names as the patient app shows them (display name, else name), by tenant id. */
+export async function clinicDisplayNames(ids: unknown[], db: DbOrTx = getDb()): Promise<Map<string, string>> {
+  const wanted = [...new Set(ids.map(String))].filter(isHexId);
+  if (!wanted.length) return new Map();
+  const rows = await db
+    .select({ id: tenants.id, name: tenants.name, displayName: tenants.displayName })
+    .from(tenants)
+    .where(inArray(tenants.id, wanted));
+  return new Map(rows.map((t) => [t.id, t.displayName || t.name || 'Clinic']));
 }

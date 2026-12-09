@@ -16,6 +16,7 @@ vi.mock('@/app/lib/patient-auth', async () => {
   };
 });
 vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn(), find: vi.fn() } }));
+vi.mock('@/lib/data/patient-auth', () => ({ loginGroupRecords: vi.fn().mockResolvedValue([]) }));
 vi.mock('@/models/LabResult', () => ({ default: { findOne: vi.fn() } }));
 vi.mock('@/models/Document', () => ({ default: { findOne: vi.fn() } }));
 vi.mock('@/lib/document-file', () => ({ loadDocumentFile: vi.fn() }));
@@ -23,6 +24,7 @@ vi.mock('@/lib/document-file', () => ({ loadDocumentFile: vi.fn() }));
 import { verifyPatientAuth } from '@/app/lib/patient-auth';
 import { recordPatientRefused, createAuditLog } from '@/lib/audit';
 import Patient from '@/models/Patient';
+import { loginGroupRecords } from '@/lib/data/patient-auth';
 import LabResult from '@/models/LabResult';
 import Document from '@/models/Document';
 import { loadDocumentFile } from '@/lib/document-file';
@@ -116,19 +118,16 @@ describe('patient /me detail routes', () => {
     vi.mocked(Patient.findById).mockReturnValue(
       patientQuery({ _id: PATIENT_ID, email: 'p@x.y', tenantIds: [TENANT_A], accountId: ACCOUNT_ID }) as any
     );
-    const linkedQuery: any = { lean: vi.fn().mockResolvedValue([{ _id: LINKED_ID, tenantIds: [TENANT_B] }]) };
-    linkedQuery.select = vi.fn().mockReturnValue(linkedQuery);
-    linkedQuery.limit = vi.fn().mockReturnValue(linkedQuery);
-    vi.mocked(Patient.find).mockReturnValue(linkedQuery);
+    vi.mocked(loginGroupRecords).mockResolvedValueOnce([{ _id: String(LINKED_ID), tenantIds: [TENANT_B] }]);
     vi.mocked(LabResult.findOne).mockReturnValue(labQuery({ _id: RECORD_ID }));
 
     expect((await call(getLabResult, RECORD_ID)).status).toBe(200);
-    // Only active records of the same account are linked.
-    expect((vi.mocked(Patient.find).mock.calls as any)[0][0]).toMatchObject({ accountId: ACCOUNT_ID, active: { $ne: false } });
+    // The other active records of the same login group.
+    expect(loginGroupRecords).toHaveBeenCalledWith(PATIENT_ID, PATIENT_ID, 20);
     expect(vi.mocked(LabResult.findOne).mock.calls[0][0]).toEqual({
       _id: RECORD_ID,
       patient: { $in: [new Types.ObjectId(PATIENT_ID), LINKED_ID] },
-      tenantId: { $in: [TENANT_A, TENANT_B] },
+      tenantId: { $in: [TENANT_A, new Types.ObjectId(TENANT_B)] },
       // Lab-completed results wait for a clinician's review before the patient sees them.
       awaitingReview: { $ne: true },
     });

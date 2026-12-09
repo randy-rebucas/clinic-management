@@ -31,8 +31,9 @@ export type SignInPatient = {
   tenantIds: string[];
 };
 
-const tenantIdsSql = sql<string[]>`coalesce((select array_agg(${patientTenants.tenantId} order by ${patientTenants.position})
-  from ${patientTenants} where ${patientTenants.patientId} = ${patients.id}), '{}')`;
+// "patients"."id" spelled out: Drizzle leaves select-list columns unqualified, so it could bind inside.
+const tenantIdsSql = sql<string[]>`coalesce((select array_agg(pt.tenant_id order by pt.position)
+  from ${patientTenants} pt where pt.patient_id = ${sql.raw('"patients"."id"')}), '{}')`;
 
 const signInColumns = {
   _id: patients.id,

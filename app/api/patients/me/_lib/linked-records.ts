@@ -1,11 +1,9 @@
 import 'server-only';
 import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
 import { normalizePhone } from '@/lib/phone';
 import { phoneVariants } from '@/app/api/patients/auth/shared';
 import { sameStoredName } from '@/lib/emcr/name-match';
-import { getSignInPatient, linkCandidates, setLoginGroup } from '@/lib/data/patient-auth';
+import { getSignInPatient, linkCandidates, loginGroupRecords, setLoginGroup } from '@/lib/data/patient-auth';
 
 /**
  * One person usually has a separate patient record at each clinic they visit (clinics register
@@ -20,6 +18,11 @@ import { getSignInPatient, linkCandidates, setLoginGroup } from '@/lib/data/pati
 
 /** Upper bound on records one phone number links (a shared clinic or family line stays bounded). */
 const MAX_LINKED_RECORDS = 20;
+
+/**
+ * Read from Postgres, but ids come back as ObjectIds: most callers still query Mongo with them
+ * (`patient: { $in: patientIds }`). Drop the wrapping when the patient app (me/*) moves.
+ */
 
 /** A linked record with the clinics it belongs to. */
 export type LinkedRecord = { _id: Types.ObjectId; tenantIds: unknown[] };
@@ -53,16 +56,8 @@ export async function linkedRecords(patient: PatientLike): Promise<LinkedRecords
   let records: LinkedRecord[] = [self];
 
   if (patient.accountId) {
-    await connectDB();
-    const others = await Patient.find({
-      accountId: patient.accountId,
-      _id: { $ne: self._id },
-      active: { $ne: false },
-    })
-      .select('tenantIds')
-      .limit(MAX_LINKED_RECORDS)
-      .lean<{ _id: Types.ObjectId; tenantIds?: unknown[] }[]>();
-    records = [self, ...others.map((r) => ({ _id: r._id, tenantIds: r.tenantIds ?? [] }))];
+    const others = await loginGroupRecords(String(patient.accountId), String(self._id), MAX_LINKED_RECORDS);
+    records = [self, ...others.map((r) => ({ _id: new Types.ObjectId(r._id), tenantIds: r.tenantIds.map((id) => new Types.ObjectId(id)) }))];
   }
 
   return {

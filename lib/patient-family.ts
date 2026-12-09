@@ -1,11 +1,23 @@
 import 'server-only';
 import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Tenant from '@/models/Tenant';
 import { normalizePhone } from '@/lib/phone';
 import { phoneVariants } from '@/app/api/patients/auth/shared';
 import { linkedRecords } from '@/app/api/patients/me/_lib/linked-records';
+import { isHexId } from '@/lib/db/ids';
+import { clinicDisplayNames } from '@/lib/data/tenants';
+import {
+  addGuardianLinks,
+  familyGroupRecords,
+  getFamilyRecord,
+  guardianSignInRecordIds,
+  joinLoginGroup,
+  recordsGuardedBy,
+  recordsOnPhone,
+  removeGuardianLinks,
+  setClinicGuardian,
+  type FamilyRecord,
+  type GuardianLink,
+} from '@/lib/data/patient-family';
 
 /**
  * Family accounts: one app login manages other people's records (a parent and their children,
@@ -18,6 +30,9 @@ import { linkedRecords } from '@/app/api/patients/me/_lib/linked-records';
  *   that same phone number. Lapses automatically when the dependent turns 18.
  * - `clinic`: staff link the two records at the front desk, after checking consent in person.
  *   Needed for adults (elderly parents) and for children registered under another number.
+ *
+ * Storage is Postgres (lib/data/patient-family.ts). personRecordIds and guardianRecordIds still
+ * return ObjectIds for their Mongo-side callers; see linkedRecords.
  */
 
 export const ADULT_AGE = 18;
@@ -57,10 +72,6 @@ export type FamilySuggestion = {
   clinics: string[];
 };
 
-function toObjectId(value: unknown): Types.ObjectId {
-  return value instanceof Types.ObjectId ? value : new Types.ObjectId(String(value));
-}
-
 /** The day this person turns `ADULT_AGE`, or null without a usable birth date. */
 export function adulthoodDate(dateOfBirth: unknown): Date | null {
   if (!dateOfBirth) return null;
@@ -79,21 +90,18 @@ export function guardianshipActive(entry: Pick<GuardianEntry, 'source'>, depende
   return entry.source === 'clinic' || (entry.source === 'phone' && isMinor(dependentDob, now));
 }
 
-type PersonRecord = {
-  _id: Types.ObjectId;
-  accountId?: Types.ObjectId;
-  tenantIds?: Types.ObjectId[];
-  dateOfBirth?: Date;
-  active?: boolean;
-  guardians?: GuardianEntry[];
-};
+const oid = (id: unknown) => new Types.ObjectId(String(id));
 
 /** Every record id of the person `patientId` belongs to (their own plus phone-linked ones). */
 export async function personRecordIds(patientId: unknown): Promise<Types.ObjectId[]> {
-  await connectDB();
-  const patient = await Patient.findById(toObjectId(patientId)).select('accountId tenantIds').lean<PersonRecord | null>();
+  const patient = await getFamilyRecord(String(patientId));
   if (!patient) return [];
   return (await linkedRecords(patient)).patientIds;
+}
+
+/** The records of the dependent's person a guardian link may sit on (one per clinic). */
+async function dependentRecords(dependent: FamilyRecord): Promise<FamilyRecord[]> {
+  return dependent.accountId ? familyGroupRecords(dependent.accountId, MAX_DEPENDENTS) : [dependent];
 }
 
 /**
@@ -116,7 +124,7 @@ export async function canActFor(guardianId: string, dependentId: string): Promis
 
 /** canActFor with the clinic scope of the link: null when there is no link in force. */
 export async function familyAccess(guardianId: string, dependentId: string): Promise<FamilyAccess | null> {
-  if (!Types.ObjectId.isValid(guardianId) || !Types.ObjectId.isValid(dependentId)) return null;
+  if (!isHexId(guardianId) || !isHexId(dependentId)) return null;
   const key = `${guardianId}:${dependentId}`;
   const cached = actCache.get(key);
   if (cached && cached.expires > Date.now()) return cached.access;
@@ -136,58 +144,36 @@ function forgetActCache(): void {
 }
 
 async function checkActFor(guardianId: string, dependentId: string): Promise<FamilyAccess | null> {
-  await connectDB();
   const guardianIds = await personRecordIds(guardianId);
   if (!guardianIds.length || guardianIds.some((id) => String(id) === dependentId)) return null;
 
-  const dependent = await Patient.findById(dependentId)
-    .select('accountId tenantIds dateOfBirth active guardians')
-    .lean<PersonRecord | null>();
+  const dependent = await getFamilyRecord(dependentId);
   if (!dependent || dependent.active === false) return null;
-
-  // The link may sit on any of the dependent's own records (one per clinic).
-  const records: PersonRecord[] = dependent.accountId
-    ? await Patient.find({ accountId: dependent.accountId, active: { $ne: false } })
-        .select('tenantIds dateOfBirth guardians')
-        .limit(MAX_DEPENDENTS)
-        .lean<PersonRecord[]>()
-    : [dependent];
 
   const guardianKeys = new Set(guardianIds.map(String));
   let clinicScope: string | undefined;
-  for (const record of records) {
-    for (const g of record.guardians ?? []) {
-      if (!guardianKeys.has(String(g.patient)) || !guardianshipActive(g, record.dateOfBirth ?? dependent.dateOfBirth)) continue;
+  for (const record of await dependentRecords(dependent)) {
+    for (const g of record.guardians) {
+      if (!guardianKeys.has(g.patient) || !guardianshipActive(g, record.dateOfBirth ?? dependent.dateOfBirth)) continue;
       if (g.source === 'phone' && !g.tenantId) return {};
       // A staff or contact-number link counts only at its clinic (legacy staff links: the record's clinic).
-      const tenant = g.tenantId ?? record.tenantIds?.[0];
-      if (tenant && !clinicScope) clinicScope = String(tenant);
+      const tenant = g.tenantId ?? record.tenantIds[0];
+      if (tenant && !clinicScope) clinicScope = tenant;
     }
   }
   return clinicScope ? { tid: clinicScope } : null;
 }
 
-async function clinicNames(tenantIds: unknown[]): Promise<Map<string, string>> {
-  const ids = [...new Set(tenantIds.map(String))].filter((id) => Types.ObjectId.isValid(id));
-  if (!ids.length) return new Map();
-  const tenants = await Tenant.find({ _id: { $in: ids.map((id) => new Types.ObjectId(id)) } })
-    .select('name displayName')
-    .lean<{ _id: Types.ObjectId; name?: string; displayName?: string }[]>();
-  return new Map(tenants.map((t) => [String(t._id), t.displayName || t.name || 'Clinic']));
-}
-
-type DependentRecord = PersonRecord & { firstName: string; lastName: string; sex?: string };
-
 /** A clinic-scoped session's clinic (`tid`), as the filter value; undefined when unscoped. */
 export type FamilyScope = { tenantId?: string };
 
-function scopeTenant(scope: FamilyScope): Types.ObjectId | undefined {
-  return scope.tenantId && Types.ObjectId.isValid(scope.tenantId) ? new Types.ObjectId(scope.tenantId) : undefined;
+function scopeTenant(scope: FamilyScope): string | undefined {
+  return scope.tenantId && isHexId(scope.tenantId) ? scope.tenantId.toLowerCase() : undefined;
 }
 
 /** A link made at another clinic than the session's scope doesn't show there. */
-function linkInScope(entry: Pick<GuardianEntry, 'tenantId'>, tenant: Types.ObjectId | undefined): boolean {
-  return !tenant || !entry.tenantId || String(entry.tenantId) === String(tenant);
+function linkInScope(entry: Pick<GuardianLink, 'tenantId'>, tenant: string | undefined): boolean {
+  return !tenant || !entry.tenantId || entry.tenantId === tenant;
 }
 
 /**
@@ -196,43 +182,34 @@ function linkInScope(entry: Pick<GuardianEntry, 'tenantId'>, tenant: Types.Objec
  * clinic-scoped session) only that clinic's records and links count.
  */
 export async function listDependents(
-  guardianIds: Types.ObjectId[],
+  guardianIds: unknown[],
   now = new Date(),
   scope: FamilyScope = {}
 ): Promise<FamilyMember[]> {
   if (!guardianIds.length) return [];
-  await connectDB();
   const guardianKeys = new Set(guardianIds.map(String));
   const tenant = scopeTenant(scope);
 
-  const records = await Patient.find({
-    'guardians.patient': { $in: guardianIds },
-    _id: { $nin: guardianIds },
-    active: { $ne: false },
-    ...(tenant ? { tenantIds: tenant } : {}),
-  })
-    .select('firstName lastName dateOfBirth sex accountId tenantIds guardians')
-    .limit(MAX_DEPENDENTS * 3)
-    .lean<DependentRecord[]>();
+  const records = await recordsGuardedBy(guardianIds, MAX_DEPENDENTS * 3, tenant);
 
-  const people = new Map<string, { record: DependentRecord; entry: GuardianEntry; tenantIds: unknown[] }>();
+  const people = new Map<string, { record: FamilyRecord; entry: GuardianLink; tenantIds: string[] }>();
   for (const record of records) {
-    const entry = (record.guardians ?? []).find(
-      (g) => guardianKeys.has(String(g.patient)) && guardianshipActive(g, record.dateOfBirth, now) && linkInScope(g, tenant)
+    const entry = record.guardians.find(
+      (g) => guardianKeys.has(g.patient) && guardianshipActive(g, record.dateOfBirth, now) && linkInScope(g, tenant)
     );
     if (!entry) continue;
     const personKey = String(record.accountId ?? record._id);
     const existing = people.get(personKey);
     if (existing) {
-      existing.tenantIds.push(...(record.tenantIds ?? []));
+      existing.tenantIds.push(...record.tenantIds);
       // A staff link outlives a phone link; show the stronger one.
       if (existing.entry.source === 'phone' && entry.source === 'clinic') existing.entry = entry;
     } else {
-      people.set(personKey, { record, entry, tenantIds: [...(record.tenantIds ?? [])] });
+      people.set(personKey, { record, entry, tenantIds: [...record.tenantIds] });
     }
   }
 
-  const names = await clinicNames([...people.values()].flatMap((p) => p.tenantIds));
+  const names = await clinicDisplayNames([...people.values()].flatMap((p) => p.tenantIds));
   return [...people.values()]
     .slice(0, MAX_DEPENDENTS)
     .map(({ record, entry, tenantIds }) => {
@@ -258,25 +235,14 @@ function suggestionKey(record: { firstName: string; dateOfBirth?: Date }): strin
   return Buffer.from(`${day}|${record.firstName.trim().toLowerCase()}`).toString('base64url');
 }
 
-type GuardianSelf = { _id: Types.ObjectId; phone?: string; dateOfBirth?: Date };
-
 /**
  * Minors registered at any clinic with this guardian's own phone number, not yet in the family.
  * Records of one child at several clinics (same first name and birth date) come back as one
  * suggestion. Only first name, last initial and birth year are shown before the guardian adds them.
  */
-async function phoneMinorRecords(guardian: GuardianSelf, guardianIds: Types.ObjectId[], now: Date, tenant?: Types.ObjectId) {
+async function phoneMinorRecords(guardian: FamilyRecord, guardianIds: Types.ObjectId[], now: Date, tenant?: string) {
   if (!guardian.phone || !normalizePhone(guardian.phone)) return [];
-  const candidates = await Patient.find({
-    _id: { $nin: guardianIds },
-    ...(tenant ? { tenantIds: tenant } : {}),
-    phone: { $in: phoneVariants(guardian.phone) },
-    active: { $ne: false },
-    selfRegistered: { $ne: true },
-  })
-    .select('firstName lastName dateOfBirth accountId tenantIds guardians')
-    .limit(MAX_DEPENDENTS * 3)
-    .lean<DependentRecord[]>();
+  const candidates = await recordsOnPhone(phoneVariants(guardian.phone), guardianIds, MAX_DEPENDENTS * 3, tenant);
   return candidates.filter((c) => isMinor(c.dateOfBirth, now));
 }
 
@@ -286,28 +252,27 @@ export async function findFamilySuggestions(
   now = new Date(),
   scope: FamilyScope = {}
 ): Promise<FamilySuggestion[]> {
-  await connectDB();
-  const guardian = await Patient.findById(guardianId).select('phone dateOfBirth accountId tenantIds').lean<GuardianSelf & PersonRecord | null>();
+  const guardian = await getFamilyRecord(guardianId);
   if (!guardian) return [];
   const guardianIds = (await linkedRecords(guardian)).patientIds;
   const guardianKeys = new Set(guardianIds.map(String));
 
-  const groups = new Map<string, { record: DependentRecord; tenantIds: unknown[]; linked: boolean }>();
+  const groups = new Map<string, { record: FamilyRecord; tenantIds: string[]; linked: boolean }>();
   for (const record of await phoneMinorRecords(guardian, guardianIds, now, scopeTenant(scope))) {
     const key = suggestionKey(record);
     if (!key) continue;
-    const linked = (record.guardians ?? []).some((g) => guardianKeys.has(String(g.patient)));
+    const linked = record.guardians.some((g) => guardianKeys.has(g.patient));
     const group = groups.get(key);
     if (group) {
-      group.tenantIds.push(...(record.tenantIds ?? []));
+      group.tenantIds.push(...record.tenantIds);
       group.linked = group.linked && linked;
     } else {
-      groups.set(key, { record, tenantIds: [...(record.tenantIds ?? [])], linked });
+      groups.set(key, { record, tenantIds: [...record.tenantIds], linked });
     }
   }
 
   const open = [...groups.entries()].filter(([, g]) => !g.linked);
-  const names = await clinicNames(open.flatMap(([, g]) => g.tenantIds));
+  const names = await clinicDisplayNames(open.flatMap(([, g]) => g.tenantIds));
   return open.map(([key, { record, tenantIds }]) => ({
     key,
     firstName: record.firstName,
@@ -330,8 +295,7 @@ export async function addPhoneDependent(
   now = new Date(),
   scope: FamilyScope = {}
 ): Promise<string | null> {
-  await connectDB();
-  const guardian = await Patient.findById(guardianId).select('phone dateOfBirth accountId tenantIds').lean<GuardianSelf & PersonRecord | null>();
+  const guardian = await getFamilyRecord(guardianId);
   if (!guardian) return null;
   const guardianIds = (await linkedRecords(guardian)).patientIds;
   const guardianKeys = new Set(guardianIds.map(String));
@@ -340,34 +304,13 @@ export async function addPhoneDependent(
   if (!members.length) return null;
 
   const memberIds = members.map((m) => m._id);
-  const groups = [...new Set(members.map((m) => m.accountId).filter(Boolean).map(String))].map((id) => new Types.ObjectId(id));
+  const groups = [...new Set(members.map((m) => m.accountId).filter((id): id is string => !!id))];
   if (members.length > 1 || groups.length > 1) {
-    const accountId = groups[0] ?? memberIds[0];
-    await Patient.updateMany(
-      groups.length ? { $or: [{ _id: { $in: memberIds } }, { accountId: { $in: groups } }] } : { _id: { $in: memberIds } },
-      { $set: { accountId } }
-    );
+    await joinLoginGroup(groups[0] ?? memberIds[0], memberIds, groups);
   }
 
-  const fresh = memberIds.filter((id) => {
-    const record = members.find((m) => String(m._id) === String(id));
-    return !(record?.guardians ?? []).some((g) => guardianKeys.has(String(g.patient)));
-  });
-  if (fresh.length) {
-    await Patient.updateMany(
-      { _id: { $in: fresh } },
-      {
-        $push: {
-          guardians: {
-            patient: toObjectId(guardianId),
-            relationship: relationship || 'child',
-            source: 'phone',
-            addedAt: now,
-          },
-        },
-      }
-    );
-  }
+  const fresh = members.filter((m) => !m.guardians.some((g) => guardianKeys.has(g.patient))).map((m) => m._id);
+  await addGuardianLinks(fresh, { guardianId, relationship: relationship || 'child', source: 'phone', addedAt: now });
   forgetActCache();
   return String(memberIds[0]);
 }
@@ -378,23 +321,16 @@ export async function addPhoneDependent(
  * a clinic cannot undo what another clinic set up. Returns false when there was nothing to remove.
  */
 export async function removeDependent(
-  guardianIds: Types.ObjectId[],
+  guardianIds: unknown[],
   dependentId: string,
-  options: { tenantId?: Types.ObjectId } = {}
+  options: { tenantId?: unknown } = {}
 ): Promise<boolean> {
-  if (!Types.ObjectId.isValid(dependentId)) return false;
-  await connectDB();
+  if (!isHexId(dependentId)) return false;
   const dependentIds = await personRecordIds(dependentId);
   if (!dependentIds.length) return false;
-  const filter: Record<string, unknown> = { _id: { $in: dependentIds }, 'guardians.patient': { $in: guardianIds } };
-  const pull: Record<string, unknown> = { patient: { $in: guardianIds } };
-  if (options.tenantId) {
-    filter.tenantIds = options.tenantId;
-    pull.tenantId = { $in: [options.tenantId, null] };
-  }
-  const result = await Patient.updateMany(filter, { $pull: { guardians: pull } });
+  const removed = await removeGuardianLinks(dependentIds, guardianIds, options.tenantId ? String(options.tenantId) : undefined);
   forgetActCache();
-  return result.modifiedCount > 0;
+  return removed > 0;
 }
 
 /**
@@ -402,29 +338,19 @@ export async function removeDependent(
  * Replaces an earlier link between the two, keeping one entry per guardian record.
  */
 export async function addClinicGuardian(options: {
-  dependentId: Types.ObjectId;
-  guardianId: Types.ObjectId;
-  tenantId: Types.ObjectId;
+  dependentId: unknown;
+  guardianId: unknown;
+  tenantId: unknown;
   relationship?: string;
   addedBy?: string;
 }): Promise<void> {
-  await connectDB();
-  await Patient.updateOne({ _id: options.dependentId }, { $pull: { guardians: { patient: options.guardianId } } });
-  await Patient.updateOne(
-    { _id: options.dependentId },
-    {
-      $push: {
-        guardians: {
-          patient: options.guardianId,
-          relationship: options.relationship,
-          source: 'clinic',
-          tenantId: options.tenantId,
-          addedBy: options.addedBy && Types.ObjectId.isValid(options.addedBy) ? new Types.ObjectId(options.addedBy) : undefined,
-          addedAt: new Date(),
-        },
-      },
-    }
-  );
+  await setClinicGuardian({
+    dependentId: String(options.dependentId),
+    guardianId: String(options.guardianId),
+    tenantId: String(options.tenantId),
+    relationship: options.relationship,
+    addedById: options.addedBy,
+  });
   forgetActCache();
 }
 
@@ -437,40 +363,19 @@ export async function guardianRecordIds(
   tenantId?: unknown,
   now = new Date()
 ): Promise<Types.ObjectId[]> {
-  await connectDB();
-  const dependent = await Patient.findById(toObjectId(dependentId))
-    .select('accountId tenantIds dateOfBirth guardians')
-    .lean<PersonRecord | null>();
+  const dependent = await getFamilyRecord(String(dependentId));
   if (!dependent) return [];
-  const records: PersonRecord[] = dependent.accountId
-    ? await Patient.find({ accountId: dependent.accountId, active: { $ne: false } })
-        .select('tenantIds dateOfBirth guardians')
-        .limit(MAX_DEPENDENTS)
-        .lean<PersonRecord[]>()
-    : [dependent];
+  const records = await dependentRecords(dependent);
 
   // A staff link only hears about the clinic that made it (as familyAccess).
-  const inScope = (g: GuardianEntry, r: PersonRecord) => {
+  const inScope = (g: GuardianLink, r: FamilyRecord) => {
     if (g.source === 'phone' && !g.tenantId) return true;
-    const linkTenant = g.tenantId ?? r.tenantIds?.[0];
-    return !!tenantId && !!linkTenant && String(linkTenant) === String(tenantId);
+    const linkTenant = g.tenantId ?? r.tenantIds[0];
+    return !!tenantId && !!linkTenant && linkTenant === String(tenantId);
   };
   const direct = records.flatMap((r) =>
-    (r.guardians ?? [])
-      .filter((g) => guardianshipActive(g, r.dateOfBirth ?? dependent.dateOfBirth, now) && inScope(g, r))
-      .map((g) => g.patient)
+    r.guardians.filter((g) => guardianshipActive(g, r.dateOfBirth ?? dependent.dateOfBirth, now) && inScope(g, r)).map((g) => g.patient)
   );
   if (!direct.length) return [];
-
-  const guardians = await Patient.find({ _id: { $in: direct }, active: { $ne: false } })
-    .select('accountId')
-    .lean<{ _id: Types.ObjectId; accountId?: Types.ObjectId }[]>();
-  const accountIds = guardians.map((g) => g.accountId).filter(Boolean);
-  const linked = accountIds.length
-    ? await Patient.find({ accountId: { $in: accountIds }, active: { $ne: false } }).select('_id').limit(100).lean<{ _id: Types.ObjectId }[]>()
-    : [];
-  const ids = new Map<string, Types.ObjectId>();
-  for (const g of guardians) ids.set(String(g._id), g._id);
-  for (const r of linked) ids.set(String(r._id), r._id);
-  return [...ids.values()];
+  return (await guardianSignInRecordIds(direct, 100)).map(oid);
 }

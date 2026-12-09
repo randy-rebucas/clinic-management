@@ -118,6 +118,15 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - `consumeOtp` returns `patientId` as a string (was an ObjectId); every caller already compared it as a string.
 - Expired challenges wait for the cleanup cron instead of Mongo's TTL index; every query already ignores them.
 
+- **Family links** (`lib/patient-family.ts`, storage in `lib/data/patient-family.ts`, `patient_guardians`): who may act for whom (`familyAccess`, `canActFor`), the family list and phone suggestions, adding a minor by phone, staff link and unlink, the guardians a push also goes to, and `personRecordIds`. `linkedRecords` (`me/_lib/linked-records.ts`) reads the login group from Postgres too.
+  - **Bridge:** `linkedRecords`, `personRecordIds` and `guardianRecordIds` still return ObjectIds, because about 25 `me/*` routes and other callers still query Mongo with them. Drop the wrapping when the patient app moves.
+  - **Check on the copied data:** 560 checks match Mongo, but the local copy has no guardian links or login groups and only 7 adults, so it proves little. The integration test (`patient-family.int.test.ts`) is the real check.
+  - **Fixed on the way:** Drizzle leaves column names unqualified in a select list, so `${patients.id}` inside a correlated subquery binds to the inner table's own `id`. The subqueries now name `"patients"."id"` outright; `tenantIdsSql` in `patient-auth.ts` was right only because `patient_tenants` has no `id`.
+
+### Behavior changes in the family port
+- Guardian links on a record are read in the order they were added (`added_at`, then id); Mongo used array order, which was the same thing.
+- A staff link's `addedBy` that isn't an id is stored as null (it was dropped before too).
+
 ## Still on Mongo in these files
 - `app/lib/dal.ts`: the patient and eMCR session functions (Patient, EmcrAccount, HealthSummaryShareLink). They move with the patients domain.
 - `lib/audit-log.ts`, `lib/audit-log-query.ts`, `lib/audit-archive.ts`, and `lib/account.ts` `loadAccountActivity` (audit reads). They move with platform.
@@ -129,7 +138,7 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - Specialty reads in `app/api/patients/_lib/doctor-summary.ts`, `app/api/patients/me/referrals/_lib/referral-view.ts`, `app/api/referrals/form-context`, `lib/appointments-page.ts`, `lib/clinic-website.ts` and `lib/referral-letter.ts`.
 
 ## Next
-- **Patients, next parts:** eMCR accounts (`lib/emcr/*`, `app/api/emcr/*`, the EmcrAccount half of `app/lib/dal.ts`, EmcrInvite; it needs `lib/patient-family` (`personRecordIds`, guardians) and the activation codes and voucher batches of `lib/emcr/activation.ts` and `vouchers.ts`), then mobile devices and health-summary share links (the rest of `revokeAllPatientAccess`, `lib/push-notifications.ts`, `lib/health-summary-share.ts`), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
+- **Patients, next parts:** eMCR accounts (`lib/emcr/*`, `app/api/emcr/*`, the EmcrAccount half of `app/lib/dal.ts`, EmcrInvite; it needs the activation codes and voucher batches of `lib/emcr/activation.ts` and `vouchers.ts`), then mobile devices and health-summary share links (the rest of `revokeAllPatientAccess`, `lib/push-notifications.ts`, `lib/health-summary-share.ts`), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
 - `models/staff-user-link.ts` is still used by the Doctor and Admin models (seed scripts) and the rep app sign-up (`INITIAL_PASSWORD_LOCAL`). Remove it when the reps domain moves.
 - `user_permissions.permission_id` has no ON DELETE CASCADE (see the roles port).
 - **Cleanup cron** for the tables whose Mongo TTL index is gone (the `// TTL:` comments in `lib/db/schema`), starting with `refresh_tokens` and `otp_challenges`.

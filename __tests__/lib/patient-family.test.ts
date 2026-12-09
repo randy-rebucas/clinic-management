@@ -3,11 +3,11 @@ import { NextRequest } from 'next/server';
 
 vi.mock('server-only', () => ({}));
 vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn(), find: vi.fn(), updateMany: vi.fn(), updateOne: vi.fn() } }));
-vi.mock('@/models/Tenant', () => ({ default: { find: vi.fn() } }));
+vi.mock('@/lib/data/patient-family', () => ({ getFamilyRecord: vi.fn(), familyGroupRecords: vi.fn() }));
+vi.mock('@/lib/data/patient-auth', () => ({ loginGroupRecords: vi.fn().mockResolvedValue([]) }));
 vi.mock('@/app/lib/dal', () => ({ verifyPatientSession: vi.fn() }));
 
-import Patient from '@/models/Patient';
+import { getFamilyRecord } from '@/lib/data/patient-family';
 import { verifyPatientSession } from '@/app/lib/dal';
 import { adulthoodDate, canActFor, familyAccess, guardianshipActive, isMinor } from '@/lib/patient-family';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
@@ -17,7 +17,15 @@ const CHILD = '507f1f77bcf86cd799439022';
 const STRANGER = '507f1f77bcf86cd799439033';
 const NOW = new Date('2026-10-19T00:00:00Z');
 
-const lean = (value: unknown) => ({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(value) }) });
+/** A record as getFamilyRecord returns it. */
+const rec = ({ guardians = [], ...value }: { guardians?: Record<string, unknown>[] } & Record<string, unknown>) =>
+  Promise.resolve({
+    active: true,
+    accountId: null,
+    tenantIds: [],
+    ...value,
+    guardians: guardians.map((g) => ({ relationship: null, tenantId: null, ...g })),
+  }) as any;
 
 function request(profile?: string) {
   const headers: Record<string, string> = { authorization: 'Bearer token' };
@@ -45,9 +53,9 @@ describe('canActFor', () => {
   beforeEach(() => vi.clearAllMocks());
 
   it('allows a guardian listed on the dependent record and refuses anyone else', async () => {
-    vi.mocked(Patient.findById).mockImplementation(((id: string) => {
-      if (String(id) === GUARDIAN || String(id) === STRANGER) return lean({ _id: id, tenantIds: [] });
-      return lean({ _id: CHILD, dateOfBirth: new Date('2016-01-01'), guardians: [{ patient: GUARDIAN, source: 'phone' }] });
+    vi.mocked(getFamilyRecord).mockImplementation(((id: string) => {
+      if (String(id) === GUARDIAN || String(id) === STRANGER) return rec({ _id: id, tenantIds: [] });
+      return rec({ _id: CHILD, dateOfBirth: new Date('2016-01-01'), guardians: [{ patient: GUARDIAN, source: 'phone' }] });
     }) as any);
 
     expect(await canActFor(GUARDIAN, CHILD)).toBe(true);
@@ -55,7 +63,7 @@ describe('canActFor', () => {
   });
 
   it('refuses acting for yourself through the header path', async () => {
-    vi.mocked(Patient.findById).mockImplementation((() => lean({ _id: GUARDIAN, tenantIds: [] })) as any);
+    vi.mocked(getFamilyRecord).mockImplementation((() => rec({ _id: GUARDIAN, tenantIds: [] })) as any);
     expect(await canActFor(GUARDIAN, GUARDIAN)).toBe(false);
   });
 });
@@ -63,10 +71,10 @@ describe('canActFor', () => {
 describe('familyAccess', () => {
   const TENANT = '507f1f77bcf86cd799439066';
   const records = (holder: string, child: string, link: Record<string, unknown>) =>
-    vi.mocked(Patient.findById).mockImplementation(((id: string) =>
+    vi.mocked(getFamilyRecord).mockImplementation(((id: string) =>
       String(id) === holder
-        ? lean({ _id: id, tenantIds: [] })
-        : lean({ _id: child, dateOfBirth: new Date('2016-01-01'), tenantIds: [TENANT], guardians: [{ patient: holder, ...link }] })) as any);
+        ? rec({ _id: id, tenantIds: [] })
+        : rec({ _id: child, dateOfBirth: new Date('2016-01-01'), tenantIds: [TENANT], guardians: [{ patient: holder, ...link }] })) as any);
 
   beforeEach(() => vi.clearAllMocks());
 
@@ -97,10 +105,10 @@ describe('verifyPatientAuth with X-Patient-Profile', () => {
 
   it('swaps in the family member and drops the fresh-OTP claim', async () => {
     const OTHER_CHILD = '507f1f77bcf86cd799439044';
-    vi.mocked(Patient.findById).mockImplementation(((id: string) =>
+    vi.mocked(getFamilyRecord).mockImplementation(((id: string) =>
       String(id) === GUARDIAN
-        ? lean({ _id: GUARDIAN, tenantIds: [] })
-        : lean({ _id: OTHER_CHILD, dateOfBirth: new Date('2018-01-01'), guardians: [{ patient: GUARDIAN, source: 'phone' }] })) as any);
+        ? rec({ _id: GUARDIAN, tenantIds: [] })
+        : rec({ _id: OTHER_CHILD, dateOfBirth: new Date('2018-01-01'), guardians: [{ patient: GUARDIAN, source: 'phone' }] })) as any);
 
     const session = await verifyPatientAuth(request(OTHER_CHILD));
     expect(session).toMatchObject({ patientId: OTHER_CHILD, guardianId: GUARDIAN });
@@ -112,10 +120,10 @@ describe('verifyPatientAuth with X-Patient-Profile', () => {
     const ELDER = '507f1f77bcf86cd799439066';
     const CLINIC_A = '507f1f77bcf86cd7994390aa';
     const CLINIC_B = '507f1f77bcf86cd7994390bb';
-    vi.mocked(Patient.findById).mockImplementation(((id: string) =>
+    vi.mocked(getFamilyRecord).mockImplementation(((id: string) =>
       String(id) === GUARDIAN
-        ? lean({ _id: GUARDIAN, tenantIds: [] })
-        : lean({
+        ? rec({ _id: GUARDIAN, tenantIds: [] })
+        : rec({
             _id: ELDER,
             tenantIds: [CLINIC_A],
             dateOfBirth: new Date('1950-01-01'),
@@ -133,8 +141,8 @@ describe('verifyPatientAuth with X-Patient-Profile', () => {
 
   it('a profile the caller does not manage is a 403, not a 401 (the app keeps its session)', async () => {
     const NOBODY = '507f1f77bcf86cd799439055';
-    vi.mocked(Patient.findById).mockImplementation(((id: string) =>
-      String(id) === GUARDIAN ? lean({ _id: GUARDIAN, tenantIds: [] }) : lean({ _id: NOBODY, guardians: [] })) as any);
+    vi.mocked(getFamilyRecord).mockImplementation(((id: string) =>
+      String(id) === GUARDIAN ? rec({ _id: GUARDIAN, tenantIds: [] }) : rec({ _id: NOBODY, guardians: [] })) as any);
 
     const req = request(NOBODY);
     expect(await verifyPatientAuth(req)).toBeNull();
