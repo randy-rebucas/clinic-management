@@ -2,11 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { verifySession } from '@/app/lib/dal';
 import { unauthorizedResponse } from '@/app/lib/auth-helpers';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { getOwnProfile, loadAccountRow, saveOwnProfile } from '@/lib/data/account';
 import { createAuditLog } from '@/lib/audit';
 import { getClientIp } from '@/lib/middleware/rate-limit';
-import { PROFILE_FIELDS, loadAccount, profileFieldOf, profileModel } from '@/lib/account';
+import { loadAccount, profileFieldOf, profilePhoneRequired } from '@/lib/account';
 
 const ProfileInput = z.object({
   firstName: z.string().trim().min(1, 'Enter your first name.').max(60, 'Keep it under 60 characters.'),
@@ -58,10 +57,7 @@ export async function PUT(request: NextRequest) {
   const input = parsed.data;
 
   try {
-    await connectDB();
-    const user = await User.findById(session.userId)
-      .select(`name ${PROFILE_FIELDS.join(' ')}`)
-      .lean<{ name: string } & Record<string, unknown> | null>();
+    const user = await loadAccountRow(session.userId);
     if (!user) return NextResponse.json({ success: false, error: 'Account not found' }, { status: 404 });
 
     const name = `${input.firstName} ${input.lastName}`.trim();
@@ -69,32 +65,31 @@ export async function PUT(request: NextRequest) {
     if (name !== user.name) changes.push({ field: 'name', oldValue: user.name, newValue: name });
 
     const field = profileFieldOf(user);
+    let profile: Parameters<typeof saveOwnProfile>[2] = null;
     if (field) {
-      const { model, phoneRequired } = profileModel(field);
-      if (phoneRequired && !input.phone) {
+      if (profilePhoneRequired(field) && !input.phone) {
         return NextResponse.json(
           { success: false, error: 'Check the highlighted fields.', fieldErrors: { phone: ['Your clinic needs a phone number for you.'] } },
           { status: 400 }
         );
       }
-      const profileId = user[field];
-      const before = await model.findById(profileId).select('title phone').lean<{ title?: string; phone?: string } | null>();
-      const set: Record<string, string> = { firstName: input.firstName, lastName: input.lastName };
-      const unset: Record<string, 1> = {};
+      const profileId = user[field]!;
+      const before = await getOwnProfile(field, profileId);
       for (const key of ['title', 'phone'] as const) {
-        if (input[key]) set[key] = input[key];
-        else unset[key] = 1;
-        if ((before?.[key] ?? '') !== input[key]) changes.push({ field: key, oldValue: before?.[key], newValue: input[key] });
+        if ((before?.[key] ?? '') !== input[key]) changes.push({ field: key, oldValue: before?.[key] ?? undefined, newValue: input[key] });
       }
-      // updateOne skips the profile's post-save hook, which only (re)creates the linked login.
-      await model.updateOne(
-        { _id: profileId },
-        Object.keys(unset).length ? { $set: set, $unset: unset } : { $set: set },
-        { runValidators: true }
-      );
+      // Blank title/phone clear the field, as the Mongo $unset did.
+      profile = {
+        field,
+        id: profileId,
+        firstName: input.firstName,
+        lastName: input.lastName,
+        title: input.title || null,
+        phone: input.phone || null,
+      };
     }
 
-    await User.updateOne({ _id: session.userId }, { $set: { name } }, { runValidators: true });
+    await saveOwnProfile(session.userId, name, profile);
 
     if (changes.length) {
       await createAuditLog({

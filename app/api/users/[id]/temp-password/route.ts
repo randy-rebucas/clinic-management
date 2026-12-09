@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import bcrypt from 'bcryptjs';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { findTenantAccount, setTemporaryPassword } from '@/lib/data/users';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { revokeUserSessions } from '@/app/lib/dal';
 import { createAuditLog } from '@/lib/audit';
 import { encryptData } from '@/lib/encryption';
-import { requireTenantSession, isTenantSessionError, tenantFilter, isValidId, notFound } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { consumeRateLimit, getClientIp } from '@/lib/middleware/rate-limit';
 import { generateTempPassword, tempPasswordExpiry } from '@/lib/user-invite';
 
@@ -39,9 +38,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       );
     }
 
-    await connectDB();
-    const target = tenantFilter(tenantId, { _id: id });
-    const existing = await User.findOne(target).select('status medicalRepresentativeProfile').lean<{ status?: string; medicalRepresentativeProfile?: unknown } | null>();
+    const existing = await findTenantAccount(tenantId, { id });
     if (!existing) return notFound('User');
     if (existing.medicalRepresentativeProfile) {
       return NextResponse.json({ success: false, error: 'Medical representatives manage their password in the mobile app.' }, { status: 400 });
@@ -54,9 +51,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     const tempPassword = generateTempPassword();
-    await User.updateOne(target, {
-      $set: { password: await bcrypt.hash(tempPassword, 12), mustSetPassword: false, tempPassword: encryptData(tempPassword), tempPasswordExpiresAt: tempPasswordExpiry() },
-      $unset: { inviteTokenHash: 1, inviteExpiresAt: 1 },
+    await setTemporaryPassword(tenantId, id, {
+      passwordHash: await bcrypt.hash(tempPassword, 12),
+      sealed: encryptData(tempPassword),
+      expiresAt: tempPasswordExpiry(),
     });
     await revokeUserSessions(id);
 

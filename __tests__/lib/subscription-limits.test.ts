@@ -17,10 +17,8 @@ vi.mock('@/models/Patient', () => ({
   },
 }));
 
-vi.mock('@/models/User', () => ({
-  default: {
-    countDocuments: vi.fn(),
-  },
+vi.mock('@/lib/data/users', () => ({
+  countOpenTenantUsers: vi.fn(),
 }));
 
 vi.mock('@/models/Doctor', () => ({

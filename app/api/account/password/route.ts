@@ -2,8 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import bcrypt from 'bcryptjs';
 import { verifySession } from '@/app/lib/dal';
 import { unauthorizedResponse } from '@/app/lib/auth-helpers';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { getOwnPassword, setOwnPassword } from '@/lib/data/account';
 import { createAuditLog } from '@/lib/audit';
 import { applyRateLimit, getClientIp, rateLimiters } from '@/lib/middleware/rate-limit';
 import { validatePasswordPolicy } from '@/lib/user-invite';
@@ -39,10 +38,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-    const user = await User.findById(session.userId)
-      .select('+password email name tenantId')
-      .lean<{ password?: string; email: string; name?: string } | null>();
+    const user = await getOwnPassword(session.userId);
     if (!user?.password) return unauthorizedResponse();
 
     if (!(await bcrypt.compare(currentPassword, user.password))) {
@@ -66,7 +62,7 @@ export async function POST(request: NextRequest) {
     const hash = await bcrypt.hash(newPassword, 12);
     // An emailed set-password link still waiting in the inbox dies with the old password, and an
     // admin-issued temporary password stops being shown on the staff list.
-    await User.updateOne({ _id: session.userId }, { $set: { password: hash }, $unset: { inviteTokenHash: 1, inviteExpiresAt: 1, tempPassword: 1, tempPasswordExpiresAt: 1 } });
+    await setOwnPassword(session.userId, hash);
     await signOutOtherSessions(session);
 
     await createAuditLog({

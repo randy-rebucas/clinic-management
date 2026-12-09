@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import { Nurse, Receptionist, Accountant, MedicalTechnologist, User } from '@/models';
+import { createStaffMember, listStaffProfiles, staffProfileKey, type StaffProfile } from '@/lib/data/staff';
+import { findAccountByEmail, listAccountsForProfiles, type TenantAccount } from '@/lib/data/users';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { createAuditLog } from '@/lib/audit';
-import { requireTenantSession, isTenantSessionError, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zEmail, zPhone, zShortText } from '@/lib/api/validate';
 import { checkSubscriptionLimit } from '@/lib/subscription-limits';
 import { STAFF_STATUSES, STAFF_TYPE, STAFF_TYPES, isStaffStatus, type StaffRow, type StaffType } from '@/lib/staff';
@@ -12,20 +12,9 @@ import type { UserStatus } from '@/lib/users';
 import bcrypt from 'bcryptjs';
 import { generateTempPassword, tempPasswordExpired } from '@/lib/user-invite';
 import { decryptData, encryptData } from '@/lib/encryption';
-import { ACCOUNT_CREATED_LOCAL, INITIAL_PASSWORD_LOCAL, TEMP_PASSWORD_LOCAL } from '@/models/staff-user-link';
 
 /** A staff roster is small; the page loads it whole and filters on the client. */
 const MAX_PER_TYPE = 500;
-
-const MODELS = {
-  nurse: Nurse,
-  receptionist: Receptionist,
-  accountant: Accountant,
-  'medical-technologist': MedicalTechnologist,
-} as const;
-
-const LIST_FIELDS =
-  'firstName lastName email phone title employeeId department specialization licenseNumber certification address hireDate status createdAt';
 
 const optionalText = z.preprocess((v) => (v === '' || v === null ? undefined : v), zShortText.optional());
 const optionalDate = z.preprocess(
@@ -55,16 +44,7 @@ const createStaffSchema = z.object({
   access: z.enum(['invite', 'temp-password']).optional(),
 });
 
-type LeanProfile = Record<string, unknown> & { _id: unknown; status?: string; createdAt?: Date };
-type LeanAccount = {
-  _id: unknown;
-  status?: string;
-  mustSetPassword?: boolean;
-  inviteExpiresAt?: Date | null;
-  lastLogin?: Date | null;
-  tempPassword?: string | null;
-  tempPasswordExpiresAt?: Date | null;
-} & Record<string, unknown>;
+type LeanAccount = TenantAccount & { tempPassword?: string | null; tempPasswordExpiresAt?: Date | null };
 
 /** The temporary password in readable form, or null if there is none, it expired, or it can't be decrypted. */
 function openTempPassword(sealed: unknown, expiresAt: unknown): string | null {
@@ -79,9 +59,9 @@ function openTempPassword(sealed: unknown, expiresAt: unknown): string | null {
 const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v : null);
 const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : typeof v === 'string' ? v : null);
 
-function toRow(type: StaffType, p: LeanProfile, account: LeanAccount | undefined): StaffRow {
+function toRow(type: StaffType, p: StaffProfile, account: LeanAccount | null | undefined): StaffRow {
   return {
-    _id: String(p._id),
+    _id: p.id,
     staffType: type,
     firstName: String(p.firstName ?? ''),
     lastName: String(p.lastName ?? ''),
@@ -99,7 +79,7 @@ function toRow(type: StaffType, p: LeanProfile, account: LeanAccount | undefined
     createdAt: iso(p.createdAt) ?? new Date(0).toISOString(),
     account: account
       ? {
-          userId: String(account._id),
+          userId: account.id,
           status: (account.status === 'suspended' || account.status === 'inactive' ? account.status : 'active') as UserStatus,
           mustSetPassword: !!account.mustSetPassword,
           inviteExpiresAt: iso(account.inviteExpiresAt),
@@ -122,30 +102,22 @@ export async function GET() {
     // Names, emails, phones and addresses of every employee: administrators only.
     if (!isAdmin(session)) return refuseAccess(session, 'Admin access required');
 
-    await connectDB();
-
-    const profiles = await Promise.all(
-      STAFF_TYPES.map((type) =>
-        MODELS[type].find(tenantFilter(tenantId)).select(LIST_FIELDS).sort({ lastName: 1, firstName: 1 }).limit(MAX_PER_TYPE + 1).lean<LeanProfile[]>()
-      )
-    );
+    const profiles = await Promise.all(STAFF_TYPES.map((type) => listStaffProfiles(tenantId, type, MAX_PER_TYPE + 1)));
     const truncated = profiles.some((list) => list.length > MAX_PER_TYPE);
     const lists = profiles.map((list) => list.slice(0, MAX_PER_TYPE));
 
-    const or = STAFF_TYPES.map((type, i) => ({ [STAFF_TYPE[type].profileField]: { $in: lists[i].map((p) => p._id) } }));
-    const accounts = await User.find(tenantFilter(tenantId, { $or: or }))
-      .select('status mustSetPassword inviteExpiresAt lastLogin +tempPassword +tempPasswordExpiresAt nurseProfile receptionistProfile accountantProfile medicalTechnologistProfile')
-      .lean<LeanAccount[]>();
-
+    const accounts = await Promise.all(
+      STAFF_TYPES.map((type, i) => listAccountsForProfiles(tenantId, staffProfileKey(type), lists[i].map((p) => p.id)))
+    );
     const byProfile = new Map<string, LeanAccount>();
-    for (const a of accounts) {
-      for (const type of STAFF_TYPES) {
-        const ref = a[STAFF_TYPE[type].profileField];
-        if (ref) byProfile.set(`${type}:${String(ref)}`, a);
+    STAFF_TYPES.forEach((type, i) => {
+      for (const a of accounts[i]) {
+        const ref = a[staffProfileKey(type)];
+        if (ref) byProfile.set(`${type}:${ref}`, a);
       }
-    }
+    });
 
-    const rows = STAFF_TYPES.flatMap((type, i) => lists[i].map((p) => toRow(type, p, byProfile.get(`${type}:${String(p._id)}`))));
+    const rows = STAFF_TYPES.flatMap((type, i) => lists[i].map((p) => toRow(type, p, byProfile.get(`${type}:${p.id}`))));
     return NextResponse.json({ success: true, data: rows, truncated });
   } catch (error) {
     console.error('Error fetching staff:', error);
@@ -163,11 +135,9 @@ export async function POST(request: NextRequest) {
   try {
     const ctx = await requireTenantSession();
     if (isTenantSessionError(ctx)) return ctx;
-    const { session, tenantId, tenantObjectId } = ctx;
+    const { session, tenantId } = ctx;
 
     if (!isAdmin(session)) return refuseAccess(session, 'Only administrators can add staff');
-
-    await connectDB();
 
     const parsed = await parseBody(request, createStaffSchema);
     if (isValidationError(parsed)) return parsed;
@@ -190,32 +160,21 @@ export async function POST(request: NextRequest) {
 
     // The model's post-save hook links an existing User by email; never let that reach
     // an account that belongs to another clinic.
-    const existingUser = await User.findOne({ email: staffData.email }).select('tenantId').lean<{ tenantId?: unknown } | null>();
-    if (existingUser && String(existingUser.tenantId ?? '') !== tenantId) {
+    const existingUser = await findAccountByEmail(staffData.email);
+    if (existingUser && (existingUser.tenantId ?? '') !== tenantId) {
       return NextResponse.json({ success: false, error: 'That email address is already used by another account.' }, { status: 409 });
     }
 
-    const Model = MODELS[staffType];
-    const staff = new Model({ ...staffData, tenantId: tenantObjectId });
+    let preset: { passwordHash: string; sealed: string } | undefined;
     if (useTempPassword) {
-      // Read by the post-save hook (ensureStaffUser) when it creates the login account.
       const temp = generateTempPassword();
-      staff.$locals[INITIAL_PASSWORD_LOCAL] = await bcrypt.hash(temp, 12);
-      staff.$locals[TEMP_PASSWORD_LOCAL] = encryptData(temp);
+      preset = { passwordHash: await bcrypt.hash(temp, 12), sealed: encryptData(temp) };
     }
-    await staff.save();
-
-    const profileField = STAFF_TYPE[staffType].profileField;
-    const findAccount = () =>
-      User.findOne(tenantFilter(tenantId, { [profileField]: staff._id }))
-        .select('status mustSetPassword inviteExpiresAt lastLogin +tempPassword +tempPasswordExpiresAt')
-        .lean<LeanAccount | null>();
-    let user = await findAccount();
-    if (!user) {
-      // The save hook may still be finishing; look once more before reporting no account.
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      user = await findAccount();
-    }
+    // Profile and login account in one transaction (this was the profile model's save hook).
+    const { profile: staff, account, created } = await createStaffMember(tenantId, staffType, staffData, { preset });
+    const user: LeanAccount | null = account
+      ? { ...account, ...(created && preset ? { tempPassword: preset.sealed, tempPasswordExpiresAt: null } : {}) }
+      : null;
 
     const name = `${staffData.firstName} ${staffData.lastName}`;
     await createAuditLog({
@@ -225,18 +184,18 @@ export async function POST(request: NextRequest) {
       tenantId,
       action: 'create',
       resource: 'staff',
-      resourceId: String(staff._id),
+      resourceId: staff.id,
       description: `Added ${name} as ${STAFF_TYPE[staffType].label.toLowerCase()}`,
-      metadata: { staffType, account: user ? String(user._id) : null, tempPassword: useTempPassword },
+      metadata: { staffType, account: user ? user.id : null, tempPassword: useTempPassword },
     });
 
-    const row = toRow(staffType, staff.toObject() as LeanProfile, user ?? undefined);
+    const row = toRow(staffType, staff, user);
     // An account the clinic already had keeps its own password; the temporary one only applies to a new account.
     const accountState = !user
       ? 'none'
       : user.mustSetPassword
         ? 'invited'
-        : useTempPassword && staff.$locals[ACCOUNT_CREATED_LOCAL]
+        : useTempPassword && created
           ? 'temp-password'
           : 'linked';
     return NextResponse.json(
@@ -253,8 +212,8 @@ export async function POST(request: NextRequest) {
     );
   } catch (err) {
     console.error('Error creating staff:', err);
-    const error = err as { code?: number; name?: string } | null;
-    if (error?.code === 11000) {
+    const error = err as { code?: string; cause?: { code?: string }; name?: string } | null;
+    if (error?.code === '23505' || error?.cause?.code === '23505') {
       return NextResponse.json({ success: false, error: 'Someone with this email is already on the staff list.' }, { status: 409 });
     }
     if (error?.name === 'ValidationError') {

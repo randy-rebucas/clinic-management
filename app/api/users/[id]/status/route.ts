@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { changeAccountStatus } from '@/lib/account-status';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
@@ -31,7 +30,6 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     if (isValidationError(parsed)) return parsed;
     const { status, reason } = parsed.data;
 
-    await connectDB();
     const result = await changeAccountStatus({
       tenantId,
       actor: { userId: session.userId, email: session.email, role: session.role },

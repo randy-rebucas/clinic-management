@@ -1,8 +1,8 @@
 import 'server-only';
 
-import { and, eq, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, lt, ne, or, sql, type SQL } from 'drizzle-orm';
 import { getDb, type DbOrTx } from '@/lib/db';
-import { isHexId } from '@/lib/db/ids';
+import { isHexId, newId } from '@/lib/db/ids';
 import { roles, users } from '@/lib/db/schema';
 
 /**
@@ -327,4 +327,287 @@ export async function setPasswordFromInvite(
     .where(and(eq(users.id, userId), eq(users.inviteTokenHash, tokenHash), sql`${users.inviteExpiresAt} > now()`))
     .returning({ id: users.id });
   return rows.length === 1;
+}
+
+// ── Account management (/admin/users, /admin/staff) ──────────────────────────────────────
+
+/** users.<x>_profile_id by the Mongo field name the API and lib/users use. */
+export const PROFILE_COLUMNS = {
+  adminProfile: users.adminProfileId,
+  doctorProfile: users.doctorProfileId,
+  nurseProfile: users.nurseProfileId,
+  receptionistProfile: users.receptionistProfileId,
+  accountantProfile: users.accountantProfileId,
+  medicalTechnologistProfile: users.medicalTechnologistProfileId,
+  medicalRepresentativeProfile: users.medicalRepresentativeProfileId,
+} as const;
+export type ProfileColumnKey = keyof typeof PROFILE_COLUMNS;
+
+const PROFILE_KEY_LIST = Object.keys(PROFILE_COLUMNS) as ProfileColumnKey[];
+
+/** Which profile an account row is linked to, from its profile id columns. */
+export function linkedProfile(row: Partial<Record<ProfileColumnKey, string | null>>): { key: ProfileColumnKey; id: string } | null {
+  const key = PROFILE_KEY_LIST.find((k) => row[k]);
+  return key ? { key, id: row[key]! } : null;
+}
+
+const profileColumns = Object.fromEntries(PROFILE_KEY_LIST.map((k) => [k, PROFILE_COLUMNS[k]])) as {
+  [K in ProfileColumnKey]: (typeof PROFILE_COLUMNS)[K];
+};
+
+/** Account fields the staff and users pages read, plus the profile links. Never secrets. */
+const accountColumns = {
+  id: users.id,
+  name: users.name,
+  email: users.email,
+  tenantId: users.tenantId,
+  roleId: users.roleId,
+  status: users.status,
+  mustSetPassword: users.mustSetPassword,
+  inviteExpiresAt: users.inviteExpiresAt,
+  totpEnabled: users.totpEnabled,
+  lastLogin: users.lastLogin,
+  createdAt: users.createdAt,
+  ...profileColumns,
+};
+
+export type TenantAccount = {
+  id: string;
+  name: string;
+  email: string;
+  tenantId: string | null;
+  roleId: string;
+  status: UserStatus;
+  mustSetPassword: boolean;
+  inviteExpiresAt: Date | null;
+  totpEnabled: boolean;
+  lastLogin: Date | null;
+  createdAt: Date;
+} & Record<ProfileColumnKey, string | null>;
+
+/** One account of this clinic by id, or by the profile it is linked to. */
+export async function findTenantAccount(
+  tenantId: string,
+  by: { id: string } | { profile: ProfileColumnKey; profileId: string },
+  db: DbOrTx = getDb()
+): Promise<TenantAccount | null> {
+  const target = 'id' in by ? by.id : by.profileId;
+  if (!isHexId(target)) return null;
+  const match = 'id' in by ? eq(users.id, by.id) : eq(PROFILE_COLUMNS[by.profile], by.profileId);
+  const [row] = await db.select(accountColumns).from(users).where(and(eq(users.tenantId, tenantId), match)).limit(1);
+  return (row as TenantAccount | undefined) ?? null;
+}
+
+/** The accounts linked to any of these profiles (one profile kind), with their temporary passwords. */
+export async function listAccountsForProfiles(
+  tenantId: string,
+  profile: ProfileColumnKey,
+  profileIds: string[],
+  db: DbOrTx = getDb()
+): Promise<(TenantAccount & { tempPassword: string | null; tempPasswordExpiresAt: Date | null })[]> {
+  if (profileIds.length === 0) return [];
+  const rows = await db
+    .select({ ...accountColumns, tempPassword: users.tempPassword, tempPasswordExpiresAt: users.tempPasswordExpiresAt })
+    .from(users)
+    .where(and(eq(users.tenantId, tenantId), inArray(PROFILE_COLUMNS[profile], profileIds)));
+  return rows as (TenantAccount & { tempPassword: string | null; tempPasswordExpiresAt: Date | null })[];
+}
+
+/** Any account with this email, in any clinic (emails must not be reused across clinics). */
+export async function findAccountByEmail(email: string, db: DbOrTx = getDb()): Promise<TenantAccount | null> {
+  const [row] = await db.select(accountColumns).from(users).where(eq(users.email, email)).limit(1);
+  return (row as TenantAccount | undefined) ?? null;
+}
+
+/** Accounts counted against the plan: every account in the clinic that isn't closed. */
+export async function countOpenTenantUsers(tenantId: string, db: DbOrTx = getDb()): Promise<number> {
+  const [row] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(users)
+    .where(and(eq(users.tenantId, tenantId), ne(users.status, 'inactive')));
+  return row?.n ?? 0;
+}
+
+export type UserShowFilter = 'active' | 'invited' | 'invite-expired' | 'suspended' | 'inactive' | 'idle' | 'no-two-step';
+
+/** SQL for the /admin/users "Show" choice (lib/users.ts userShowFilter, in Postgres). */
+export function userShowWhere(show: UserShowFilter, idleDays: number, now: Date = new Date()): SQL {
+  const idleBefore = new Date(now.getTime() - idleDays * 24 * 60 * 60 * 1000);
+  const active = eq(users.status, 'active');
+  const hasPassword = eq(users.mustSetPassword, false);
+  switch (show) {
+    case 'active':
+      return and(active, hasPassword)!;
+    case 'invited':
+      return and(active, eq(users.mustSetPassword, true), or(gte(users.inviteExpiresAt, now), isNull(users.inviteExpiresAt)))!;
+    case 'invite-expired':
+      return and(active, eq(users.mustSetPassword, true), lt(users.inviteExpiresAt, now))!;
+    case 'suspended':
+      return eq(users.status, 'suspended');
+    case 'inactive':
+      return eq(users.status, 'inactive');
+    case 'idle':
+      return and(active, hasPassword, or(lt(users.lastLogin, idleBefore), and(isNull(users.lastLogin), lt(users.createdAt, idleBefore))))!;
+    case 'no-two-step':
+      return and(ne(users.status, 'inactive'), hasPassword, eq(users.totpEnabled, false))!;
+  }
+}
+
+/** Escape LIKE wildcards so a search box matches text literally. */
+const likeText = (s: string) => `%${s.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+
+export type TenantUserListRow = TenantAccount & { role: { id: string; name: string; displayName: string } | null };
+
+/** The /admin/users list: filtered, sorted, paged, with the role (this clinic's roles only). */
+export async function listTenantUsers(
+  tenantId: string,
+  options: {
+    status?: UserStatus;
+    show?: { filter: UserShowFilter; idleDays: number };
+    roleId?: string;
+    search?: string;
+    sort: 'name' | 'last-sign-in' | 'newest';
+    page: number;
+    limit: number;
+  },
+  db: DbOrTx = getDb()
+): Promise<{ rows: TenantUserListRow[]; total: number }> {
+  const conds: SQL[] = [eq(users.tenantId, tenantId)];
+  if (options.status) conds.push(eq(users.status, options.status));
+  if (options.show) conds.push(userShowWhere(options.show.filter, options.show.idleDays));
+  if (options.roleId) conds.push(eq(users.roleId, options.roleId));
+  if (options.search) {
+    const q = likeText(options.search);
+    conds.push(or(sql`${users.name} ilike ${q}`, sql`${users.email} ilike ${q}`)!);
+  }
+  const where = and(...conds)!;
+  const byName = sql`lower(${users.name})`;
+  const order =
+    options.sort === 'last-sign-in'
+      ? [sql`${users.lastLogin} asc nulls first`, asc(byName)]
+      : options.sort === 'newest'
+        ? [desc(users.createdAt)]
+        : [asc(byName)];
+
+  const [rows, [count]] = await Promise.all([
+    db
+      .select({ ...accountColumns, roleRowId: roles.id, roleName: roles.name, roleDisplayName: roles.displayName })
+      .from(users)
+      // The role only counts when it is this clinic's (Mongo populated it with a tenant match).
+      .leftJoin(roles, and(eq(roles.id, users.roleId), eq(roles.tenantId, tenantId)))
+      .where(where)
+      .orderBy(...order)
+      .limit(options.limit)
+      .offset((options.page - 1) * options.limit),
+    db.select({ n: sql<number>`count(*)::int` }).from(users).where(where),
+  ]);
+  return {
+    rows: rows.map(({ roleRowId, roleName, roleDisplayName, ...u }) => ({
+      ...(u as TenantAccount),
+      role: roleRowId ? { id: roleRowId, name: roleName!, displayName: roleDisplayName! } : null,
+    })),
+    total: count?.n ?? 0,
+  };
+}
+
+/** Counts for /admin/users insights, all in one round trip. */
+export async function tenantUserFigures(tenantId: string, idleDays: number, now: Date = new Date(), db: DbOrTx = getDb()) {
+  const live = and(eq(users.tenantId, tenantId), ne(users.status, 'inactive'))!;
+  const signedUp = and(live, eq(users.mustSetPassword, false))!;
+  const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+  const n = (cond: SQL) => sql<number>`count(*) filter (where ${cond})::int`;
+  const shows: UserShowFilter[] = ['active', 'invited', 'invite-expired', 'suspended', 'inactive', 'idle'];
+  const [row] = await db
+    .select({
+      ...Object.fromEntries(shows.map((s) => [s, n(userShowWhere(s, idleDays, now))])),
+      twoStepOn: n(and(signedUp, eq(users.totpEnabled, true))!),
+      twoStepTotal: n(signedUp),
+      adminsWithout: n(and(signedUp, eq(users.totpEnabled, false), sql`${roles.name} = 'admin'`)!),
+      signedInWeek: n(and(live, gte(users.lastLogin, weekAgo))!),
+    })
+    .from(users)
+    .leftJoin(roles, and(eq(roles.id, users.roleId), eq(roles.tenantId, tenantId)))
+    .where(eq(users.tenantId, tenantId));
+  const perRole = await db
+    .select({ roleId: users.roleId, n: sql<number>`count(*)::int` })
+    .from(users)
+    .where(live)
+    .groupBy(users.roleId);
+  return { counts: row as Record<string, number>, perRole };
+}
+
+export async function createTenantUser(
+  values: { tenantId: string; name: string; email: string; passwordHash: string; roleId: string; status: UserStatus },
+  db: DbOrTx = getDb()
+): Promise<TenantAccount> {
+  const [row] = await db
+    .insert(users)
+    .values({
+      id: newId(),
+      tenantId: values.tenantId,
+      name: values.name,
+      email: values.email,
+      password: values.passwordHash,
+      roleId: values.roleId,
+      status: values.status,
+    })
+    .returning(accountColumns);
+  return row as TenantAccount;
+}
+
+/** Change an account's role, status, name or email. Null when it isn't this clinic's. */
+export async function updateTenantAccount(
+  tenantId: string,
+  userId: string,
+  set: Partial<{ roleId: string; status: UserStatus; name: string; email: string }>,
+  db: DbOrTx = getDb()
+): Promise<TenantAccount | null> {
+  if (!isHexId(userId) || Object.keys(set).length === 0) return null;
+  const [row] = await db
+    .update(users)
+    .set(set)
+    .where(and(eq(users.tenantId, tenantId), eq(users.id, userId)))
+    .returning(accountColumns);
+  return (row as TenantAccount | undefined) ?? null;
+}
+
+/** Issue a new set-password link; the previous one stops working. */
+export async function setAccountInvite(
+  tenantId: string,
+  userId: string,
+  invite: { inviteTokenHash: string; inviteExpiresAt: Date },
+  db: DbOrTx = getDb()
+): Promise<TenantAccount | null> {
+  const [row] = await db
+    .update(users)
+    .set(invite)
+    .where(and(eq(users.tenantId, tenantId), eq(users.id, userId)))
+    .returning(accountColumns);
+  return (row as TenantAccount | undefined) ?? null;
+}
+
+/** An admin-made temporary password: usable at once, readable by admins (sealed) until replaced. */
+export async function setTemporaryPassword(
+  tenantId: string,
+  userId: string,
+  values: { passwordHash: string; sealed: string; expiresAt: Date },
+  db: DbOrTx = getDb()
+): Promise<boolean> {
+  const rows = await db
+    .update(users)
+    .set({
+      password: values.passwordHash,
+      mustSetPassword: false,
+      tempPassword: values.sealed,
+      tempPasswordExpiresAt: values.expiresAt,
+      inviteTokenHash: null,
+      inviteExpiresAt: null,
+    })
+    .where(and(eq(users.tenantId, tenantId), eq(users.id, userId)))
+    .returning({ id: users.id });
+  return rows.length === 1;
+}
+
+export async function deleteTenantAccount(tenantId: string, userId: string, db: DbOrTx = getDb()): Promise<void> {
+  await db.delete(users).where(and(eq(users.tenantId, tenantId), eq(users.id, userId)));
 }

@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { findTenantAccount } from '@/lib/data/users';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { createAuditLog } from '@/lib/audit';
 import { revokeUserSessions } from '@/app/lib/dal';
-import { requireTenantSession, isTenantSessionError, tenantFilter, isValidId, notFound } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 
 /**
  * DELETE /api/users/:id/sessions — admin only, same clinic. Signs the person out on every
@@ -24,8 +23,7 @@ export async function DELETE(_request: NextRequest, { params }: { params: Promis
       return NextResponse.json({ success: false, error: 'Sign out your own other devices from Sign-in & security.' }, { status: 400 });
     }
 
-    await connectDB();
-    const user = await User.findOne(tenantFilter(tenantId, { _id: id })).select('name').lean<{ name: string } | null>();
+    const user = await findTenantAccount(tenantId, { id });
     if (!user) return notFound('User');
 
     await revokeUserSessions(id);
