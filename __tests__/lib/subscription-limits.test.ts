@@ -12,10 +12,8 @@ vi.mock('@/lib/subscription', () => ({
   checkSubscriptionStatus: vi.fn(),
 }));
 
-vi.mock('@/models/Patient', () => ({
-  default: {
-    countDocuments: vi.fn(),
-  },
+vi.mock('@/lib/data/patients', () => ({
+  countClinicPatients: vi.fn(),
 }));
 
 vi.mock('@/lib/data/users', () => ({
@@ -42,7 +40,7 @@ describe('Subscription Limits', () => {
   describe('checkSubscriptionLimit', () => {
     it('should allow action when under limit', async () => {
       const { checkSubscriptionStatus } = await import('@/lib/subscription');
-      const Patient = (await import('@/models/Patient')).default;
+      const { countClinicPatients } = await import('@/lib/data/patients');
 
       vi.mocked(checkSubscriptionStatus).mockResolvedValue({
         isActive: true,
@@ -54,7 +52,7 @@ describe('Subscription Limits', () => {
         daysRemaining: null,
       });
 
-      vi.mocked(Patient.countDocuments).mockResolvedValue(50); // Under limit of 100
+      vi.mocked(countClinicPatients).mockResolvedValue(50); // Under limit of 100
 
       const result = await checkSubscriptionLimit(tenantId, 'createPatient');
 
@@ -65,7 +63,7 @@ describe('Subscription Limits', () => {
 
     it('should deny action when limit exceeded', async () => {
       const { checkSubscriptionStatus } = await import('@/lib/subscription');
-      const Patient = (await import('@/models/Patient')).default;
+      const { countClinicPatients } = await import('@/lib/data/patients');
 
       vi.mocked(checkSubscriptionStatus).mockResolvedValue({
         isActive: true,
@@ -77,7 +75,7 @@ describe('Subscription Limits', () => {
         daysRemaining: null,
       });
 
-      vi.mocked(Patient.countDocuments).mockResolvedValue(101); // Over limit of 100
+      vi.mocked(countClinicPatients).mockResolvedValue(101); // Over limit of 100
 
       const result = await checkSubscriptionLimit(tenantId, 'createPatient');
 

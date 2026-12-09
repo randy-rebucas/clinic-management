@@ -77,16 +77,33 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - **Referral code:** `redeemReferralCode` still runs on Mongo after commit, so it won't find a clinic that exists only in Postgres until the reps domain moves.
 - **CLI wizard:** the sample medicines it creates still go to Mongo.
 
+- **Patient record, staff side** (`lib/data/patients.ts`), the first part of the patients domain:
+  - `app/api/patients` (list with search, filters and pages; register) and `app/api/patients/[id]` (read, edit, remove).
+  - Patient codes: `nextPatientCode` (`lib/patient-schema.ts`) now draws from the Postgres counter for every caller, including the routes still writing patients to Mongo (public booking, self-registration, `v1/patients`), so there is one CLINIC-n sequence.
+  - The patient counts of the plan limits (`lib/subscription-limits.ts`).
+  - **Copy fix:** a subdocument `_id` that two patients share (the eMCR demo patient copied DEMO-0001's conditions) made the second row a reject. The second one now gets a derived id.
+- **Check on the copied data:** counts, 7 list filters with their totals, and 25 records per clinic as read through `[id]` match Mongo (120 checks). The only differences are the 3 patients the copy rejects (open question 2) and the derived condition id above.
+
+### Behavior changes in the patient record port
+- **Removing a patient other records name:** when visits, appointments, bills, an eMCR account or other records still point at the patient, `DELETE /api/patients/[id]` answers 409 (`PATIENT_HAS_RECORDS`, "mark the patient inactive instead") and changes nothing. Mongo deleted the record and left those records pointing at nothing. Family links that name the deleted patient as guardian are removed with it.
+- **Unlinking a shared record:** when the home clinic removes itself, the next clinic in order becomes home (positions are renumbered), as `$pull` shifted the array.
+- **Defaults on every record:** the list now carries `segmentFlags`, `tags`, `medicalHistory`, `otpAttempts` and `sessionVersion` on older records too. Mongo's `.lean()` left them out where the document lacked them.
+- **Subdocument `id`:** conditions and immunizations in `[id]` responses carry `_id` only. Mongoose's toObject also added an `id` copy on each.
+- **An empty family history** (`{}`) is left out instead of sent empty.
+- **Bad dates** in an edit or registration get a 400 naming the field; a blank birth date gets "Invalid patient data" (NOT NULL), as Mongoose's validator did.
+- **Codes:** a skipped legacy code stays used (the counter isn't rolled back), as with Mongo.
+
 ## Still on Mongo in these files
 - `app/lib/dal.ts`: the patient and eMCR session functions (Patient, EmcrAccount, HealthSummaryShareLink). They move with the patients domain.
 - `lib/audit-log.ts`, `lib/audit-log-query.ts`, `lib/audit-archive.ts`, and `lib/account.ts` `loadAccountActivity` (audit reads). They move with platform.
 - **Doctor reads in other domains** still populate Doctor from Mongo: appointments, queue, invoices, referrals, waitlist, patient-app routes, reports, automations, `lib/clinic-website.ts`, `lib/rooms-page.ts`, `lib/payments/accounts.ts`, `app/(app)/admin/payment-accounts`. They move with their domains. Until then, a doctor added through the API exists only in Postgres and those screens don't list them; this is expected before cutover.
 - `app/api/doctors/[id]` DELETE counts appointments, visits and prescriptions in Mongo before removing a doctor.
+- **Patient reads and writes elsewhere:** about 140 files still use `models/Patient` (the other `app/api/patients/*` routes, the patient app under `me/`, patient sign-in and sessions in `app/lib/dal.ts` and `auth/shared.ts`, appointments, visits, billing, reports, automations). Before cutover, a patient registered through `/api/patients` exists only in Postgres: the welcome message (`lib/automations/welcome-messages.ts`) doesn't find them, nor do those screens. `revokeAllPatientAccess` after a phone change still runs on Mongo.
 - **Tenant model:** about 50 files still read `models/Tenant` (subscription, platform console, patient app, emcr, reps, automations, public tenant lookups). They move with their domains; a clinic onboarded now is missing from them before cutover.
 - `lib/clinic-settings-page.ts`: AuditLog, Counter and Invoice reads. `app/api/medical-representatives/clinics`: the Tenant query.
 - Specialty reads in `app/api/patients/_lib/doctor-summary.ts`, `app/api/patients/me/referrals/_lib/referral-view.ts`, `app/api/referrals/form-context`, `lib/appointments-page.ts`, `lib/clinic-website.ts` and `lib/referral-letter.ts`.
 
 ## Next
-- **Patients** (`app/lib/dal.ts` patient half, Patient, EmcrAccount, HealthSummaryShareLink).
+- **Patients, next parts:** patient sign-in and sessions (`app/lib/dal.ts` patient half, `app/api/patients/auth/*`, EmcrAccount, HealthSummaryShareLink, MobileDevice), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
 - `models/staff-user-link.ts` is still used by the Doctor and Admin models (seed scripts) and the rep app sign-up (`INITIAL_PASSWORD_LOCAL`). Remove it when the reps domain moves.
 - `user_permissions.permission_id` has no ON DELETE CASCADE (see the roles port).

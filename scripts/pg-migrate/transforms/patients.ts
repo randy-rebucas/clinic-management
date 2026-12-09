@@ -33,8 +33,17 @@ import {
 /** Id for a child row whose subdocument has no _id (`_id: false`): stable across runs, so
  *  verify can find the row again. */
 function childId(sub: Doc, parentId: string, kind: string, index: number): string {
-  return oid(sub._id) ?? createHash('md5').update(`${parentId}:${kind}:${index}`).digest('hex').slice(0, 24);
+  const derived = () => createHash('md5').update(`${parentId}:${kind}:${index}`).digest('hex').slice(0, 24);
+  const own = oid(sub._id);
+  if (!own) return derived();
+  // A subdocument copied from another record (the eMCR demo patient's conditions) keeps the
+  // original's _id, which would collide on the primary key: the second one gets a derived id.
+  const seen = seenChildIds.get(kind) ?? seenChildIds.set(kind, new Set()).get(kind)!;
+  if (seen.has(own)) return derived();
+  seen.add(own);
+  return own;
 }
+const seenChildIds = new Map<string, Set<string>>();
 
 /** A required value with no Mongoose default: reject the document by name instead of letting
  *  Postgres refuse the row with a bare NOT NULL error (and keep verify's counts honest). */

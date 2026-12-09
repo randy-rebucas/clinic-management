@@ -7,9 +7,9 @@ import connectDB from '@/lib/mongodb';
 import { checkSubscriptionStatus } from '@/lib/subscription';
 import { getSubscriptionLimitations, checkLimit, hasFeature } from '@/lib/subscription-packages';
 import { checkGracePeriod, isActionAllowed } from '@/lib/subscription-grace-period';
-import Patient from '@/models/Patient';
 import { countOpenTenantUsers } from '@/lib/data/users';
 import { countActiveDoctors } from '@/lib/data/doctors';
+import { countClinicPatients } from '@/lib/data/patients';
 import Appointment from '@/models/Appointment';
 import Visit from '@/models/Visit';
 import SmsUsage from '@/models/SmsUsage';
@@ -122,7 +122,7 @@ export async function checkSubscriptionLimit(
     switch (action) {
       case 'createPatient':
         limitType = 'patients';
-        currentCount = await Patient.countDocuments({ tenantIds: tid(tenantId) });
+        currentCount = await countClinicPatients(String(tenantId));
         break;
       
       case 'createUser':
@@ -256,7 +256,7 @@ export async function getSubscriptionUsage(tenantId: string | Types.ObjectId): P
       visitsThisMonth,
       smsUsage,
     ] = await Promise.all([
-      Patient.countDocuments({ tenantIds: tenantObjectId }),
+      countClinicPatients(String(tenantId)),
       countOpenTenantUsers(String(tenantId)),
       countActiveDoctors(String(tenantId)),
       Appointment.countDocuments({
