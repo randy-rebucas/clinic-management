@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server';
 import { Types } from 'mongoose';
 import { verifySession, type SessionPayload } from '@/app/lib/dal';
 import { getTenantContext } from '@/lib/tenant';
+import { isHexId } from '@/lib/db/ids';
 
 export type TenantSession = {
   session: SessionPayload;
@@ -24,7 +25,7 @@ export async function requireTenantSession(): Promise<TenantSession | NextRespon
   if (!session) {
     return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
   }
-  if (!session.tenantId || !Types.ObjectId.isValid(session.tenantId)) {
+  if (!session.tenantId || !isHexId(session.tenantId)) {
     return NextResponse.json({ success: false, error: 'No clinic associated with this account' }, { status: 403 });
   }
 
@@ -54,9 +55,12 @@ export function patientTenantFilter(tenantId: string | Types.ObjectId, extra: Re
   return { ...extra, tenantIds: new Types.ObjectId(String(tenantId)) };
 }
 
-/** True when `id` is a valid ObjectId string. Use before querying by route params. */
+/**
+ * True when `id` is a 24-hex id string. Use before querying by route params.
+ * (Mongoose's isValid also accepted any 12-character string; ids are always 24 hex.)
+ */
 export function isValidId(id: unknown): id is string {
-  return typeof id === 'string' && Types.ObjectId.isValid(id);
+  return isHexId(id);
 }
 
 export function notFound(what = 'Resource') {
