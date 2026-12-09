@@ -4,7 +4,6 @@ import { createHash, randomBytes } from 'crypto';
 import bcrypt from 'bcryptjs';
 import { Types } from 'mongoose';
 import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
 import MobileDevice from '@/models/MobileDevice';
 import HealthSummaryShareLink from '@/models/HealthSummaryShareLink';
 import { normalizePhone } from '@/lib/phone';
@@ -20,6 +19,19 @@ import {
   type PatientTokenClaims,
 } from '@/app/lib/dal';
 import { issueRefreshToken, REFRESH_TOKEN_TTL_SECONDS } from '@/app/lib/refresh-tokens';
+import { isHexId } from '@/lib/db/ids';
+import {
+  clearPatientLoginQr,
+  emailUsedForLoginByOther,
+  findActivePatientOnPhone,
+  getSignInPatient,
+  passwordCandidates,
+  redeemPatientLoginQrHash,
+  setPatientLoginQr,
+  type SignInPatient,
+} from '@/lib/data/patient-auth';
+
+export type { SignInPatient } from '@/lib/data/patient-auth';
 
 let dummyHash: string | null = null;
 /** Valid bcrypt hash compared when no account matches, so timing does not reveal existence. */
@@ -37,10 +49,10 @@ const MAX_EMAIL_LOGIN_CANDIDATES = 5;
  * Parse an optional tenantId from an unauthenticated login body. It only narrows which
  * clinic's patient record is matched; it never grants access by itself.
  */
-export function parseOptionalTenantId(value: unknown): { ok: true; tenantId?: Types.ObjectId } | { ok: false } {
+export function parseOptionalTenantId(value: unknown): { ok: true; tenantId?: string } | { ok: false } {
   if (value === undefined || value === null || value === '') return { ok: true };
-  if (typeof value !== 'string' || !Types.ObjectId.isValid(value.trim())) return { ok: false };
-  return { ok: true, tenantId: new Types.ObjectId(value.trim()) };
+  if (typeof value !== 'string' || !isHexId(value.trim().toLowerCase())) return { ok: false };
+  return { ok: true, tenantId: value.trim().toLowerCase() };
 }
 
 export function invalidTenantResponse() {
@@ -67,24 +79,19 @@ export function phoneVariants(phone: string): string[] {
   return [...variants].filter(Boolean);
 }
 
-export function phoneFilter(phone: string) {
-  const variants = phoneVariants(phone);
-  return { $or: [{ phone: { $in: variants } }, { 'contacts.phone': { $in: variants } }] };
-}
-
 /** Rate-limit key for a phone number, so "0917…" and "+63917…" share one bucket. */
 export function phoneRateKey(phone: string): string {
   return `otp:${normalizePhone(phone) ?? phone.trim()}`;
 }
 
 export type OtpResult =
-  | { ok: true; patient: any }
+  | { ok: true; patient: SignInPatient }
   | { ok: false; reason: 'invalid' | 'expired' | 'locked' };
 
 /** The code goes to this number, on this record: its own phone, or a minor's contact number. */
 export async function sendPatientOtp(
   phone: string,
-  patientId: Types.ObjectId | string,
+  patientId: string,
   message: (code: string, expiryMinutes: number) => string
 ): Promise<boolean> {
   return startOtp({ scope: 'patient', phone, patientId, message });
@@ -97,19 +104,18 @@ export async function sendPatientOtp(
  * a minor's contact number opens one clinic at sign-in, and must not prove the record's phone.
  */
 export async function consumePatientOtp(
-  target: { phone: string; tenantId?: Types.ObjectId } | { patientId: string },
+  target: { phone: string; tenantId?: string } | { patientId: string },
   otp: string
 ): Promise<OtpResult> {
-  await connectDB();
-
   if ('patientId' in target) {
-    const patient = await Patient.findOne({ _id: target.patientId, active: { $ne: false } });
+    const found = await getSignInPatient(target.patientId);
+    const patient = found?.active ? found : null;
     const own = patient?.phone ? normalizePhone(patient.phone) : null;
     if (!own) return { ok: false, reason: 'invalid' };
     // By number, not by the challenge's patientId: otp/request picks the newest record on a shared
     // number, which may not be this one, and a contact-number code stores this record's id.
     const result = await consumeOtp({ scope: 'patient', phone: own }, otp);
-    return result.ok ? { ok: true, patient } : result;
+    return result.ok ? { ok: true, patient: patient! } : result;
   }
 
   const phone = normalizePhone(target.phone);
@@ -118,9 +124,9 @@ export async function consumePatientOtp(
   if (!result.ok) return result;
   if (!result.patientId) return { ok: false, reason: 'invalid' };
 
-  const filter: Record<string, unknown> = { ...phoneFilter(phone), _id: result.patientId, active: { $ne: false } };
-  if (target.tenantId) filter.tenantIds = target.tenantId;
-  const patient = await Patient.findOne(filter);
+  const patient = isHexId(String(result.patientId))
+    ? await findActivePatientOnPhone(String(result.patientId), phoneVariants(phone), target.tenantId)
+    : null;
   return patient ? { ok: true, patient } : { ok: false, reason: 'invalid' };
 }
 
@@ -141,12 +147,12 @@ export function otpFailureResponse(reason: 'invalid' | 'expired' | 'locked') {
 }
 
 /** Build the standard browser-login response and attach the patient_session cookie. */
-export async function patientLoginResponse(patient: any, claims: PatientTokenClaims = {}): Promise<NextResponse> {
+export async function patientLoginResponse(patient: SignInPatient, claims: PatientTokenClaims = {}): Promise<NextResponse> {
   const token = await issuePatientToken(patient, claims);
   const response = NextResponse.json({
     success: true,
     data: {
-      patientId: patient._id.toString(),
+      patientId: patient._id,
       patientCode: patient.patientCode,
       firstName: patient.firstName,
       lastName: patient.lastName,
@@ -185,24 +191,9 @@ export function readLoginQrToken(qrCode: unknown): string | null {
  * finds the patient, so two scans of one QR can't both sign in. Returns the patient and the
  * clinic scope (`tid`) the QR was issued with, or null when invalid / expired / already used.
  */
-export async function redeemPatientLoginQr(token: string): Promise<{ patient: any; tid?: string } | null> {
-  await connectDB();
-  const patient = await Patient.findOneAndUpdate(
-    {
-      loginQrTokenHash: hashLoginQrToken(token),
-      loginQrTokenExpiry: { $gt: new Date() },
-      active: { $ne: false },
-    },
-    { $unset: { loginQrTokenHash: 1, loginQrTokenExpiry: 1, loginQrTenantId: 1 } },
-    // The pre-update document: it still carries loginQrTenantId.
-    {
-      new: false,
-      projection: { patientCode: 1, firstName: 1, lastName: 1, email: 1, sessionVersion: 1, loginQrTenantId: 1 },
-    }
-  );
-  if (!patient) return null;
-  const tid = patient.loginQrTenantId ? String(patient.loginQrTenantId) : undefined;
-  return { patient, tid };
+export async function redeemPatientLoginQr(token: string): Promise<{ patient: SignInPatient; tid?: string } | null> {
+  const redeemed = await redeemPatientLoginQrHash(hashLoginQrToken(token));
+  return redeemed ? { patient: redeemed.patient, tid: redeemed.tid ?? undefined } : null;
 }
 
 /**
@@ -213,28 +204,23 @@ export async function redeemPatientLoginQr(token: string): Promise<{ patient: an
  * Returns the string to encode in the QR image.
  */
 export async function issuePatientLoginQr(
-  patientId: string | Types.ObjectId,
-  options: { tenantId?: string | Types.ObjectId | null; ttlSeconds?: number } = {}
+  patientId: string,
+  options: { tenantId?: string | null; ttlSeconds?: number } = {}
 ): Promise<{ qrData: string; expiresAt: Date }> {
-  await connectDB();
   const token = randomBytes(32).toString('base64url');
   const ttlMs = options.ttlSeconds ? options.ttlSeconds * 1000 : LOGIN_QR_TTL_MINUTES * 60 * 1000;
   const expiresAt = new Date(Date.now() + ttlMs);
-  const set: Record<string, unknown> = { loginQrTokenHash: hashLoginQrToken(token), loginQrTokenExpiry: expiresAt };
-  const update: Record<string, unknown> = { $set: set };
-  if (options.tenantId) set.loginQrTenantId = new Types.ObjectId(String(options.tenantId));
-  else update.$unset = { loginQrTenantId: 1 };
-  await Patient.updateOne({ _id: patientId }, update);
+  await setPatientLoginQr(String(patientId), {
+    hash: hashLoginQrToken(token),
+    expiresAt,
+    tenantId: options.tenantId ? String(options.tenantId) : null,
+  });
   return { qrData: JSON.stringify({ type: 'patient_login', token }), expiresAt };
 }
 
 /** Clear the patient's login QR (sessions already started from it are not touched). */
-export async function revokePatientLoginQr(patientId: string | Types.ObjectId): Promise<void> {
-  await connectDB();
-  await Patient.updateOne(
-    { _id: patientId },
-    { $unset: { loginQrTokenHash: 1, loginQrTokenExpiry: 1, loginQrTenantId: 1 } }
-  );
+export async function revokePatientLoginQr(patientId: string): Promise<void> {
+  await clearPatientLoginQr(String(patientId));
 }
 
 /**
@@ -264,9 +250,9 @@ export async function revokeAllPatientAccess(
 }
 
 export type PasswordAuthResult =
-  | { ok: true; patient: any; tid?: string }
+  | { ok: true; patient: SignInPatient; tid?: string }
   | { ok: false; reason: 'invalid' }
-  | { ok: false; reason: 'inactive'; patient: any };
+  | { ok: false; reason: 'inactive'; patient: SignInPatient };
 
 /**
  * Email + password sign-in. One email can sit on several patient records (families share an
@@ -278,31 +264,23 @@ export type PasswordAuthResult =
 export async function authenticatePatientPassword(
   email: string,
   password: string,
-  tenantId?: Types.ObjectId
+  tenantId?: string
 ): Promise<PasswordAuthResult> {
-  await connectDB();
-  const query: Record<string, unknown> = { email, password: { $exists: true, $nin: [null, ''] } };
-  if (tenantId) query.tenantIds = tenantId;
-
-  const candidates = await Patient.find(query)
-    .select('+password +passwordTenantId')
-    .sort({ active: -1, updatedAt: -1 })
-    .limit(MAX_EMAIL_LOGIN_CANDIDATES);
+  const candidates = await passwordCandidates(email, MAX_EMAIL_LOGIN_CANDIDATES, tenantId);
 
   if (!candidates.length) {
     await bcrypt.compare(password, dummyPasswordHash());
     return { ok: false, reason: 'invalid' };
   }
 
-  let inactiveMatch: any = null;
-  for (const candidate of candidates) {
-    if (!(await bcrypt.compare(password, candidate.password as string))) continue;
-    if (candidate.active === false) {
+  let inactiveMatch: SignInPatient | null = null;
+  for (const { password: hash, passwordTenantId, ...candidate } of candidates) {
+    if (!(await bcrypt.compare(password, hash as string))) continue;
+    if (!candidate.active) {
       inactiveMatch = inactiveMatch ?? candidate;
       continue;
     }
-    const tid = candidate.passwordTenantId ? String(candidate.passwordTenantId) : undefined;
-    return { ok: true, patient: candidate, tid };
+    return { ok: true, patient: candidate, tid: passwordTenantId ?? undefined };
   }
   return inactiveMatch ? { ok: false, reason: 'inactive', patient: inactiveMatch } : { ok: false, reason: 'invalid' };
 }
@@ -310,15 +288,9 @@ export async function authenticatePatientPassword(
 /** True when another patient already signs in with this email (has it and a password). */
 export async function emailUsedForLoginByOtherPatient(
   email: string,
-  patientId: string | Types.ObjectId
+  patientId: string
 ): Promise<boolean> {
-  await connectDB();
-  const conflict = await Patient.exists({
-    email,
-    _id: { $ne: new Types.ObjectId(String(patientId)) },
-    password: { $exists: true, $nin: [null, ''] },
-  });
-  return !!conflict;
+  return emailUsedForLoginByOther(email, String(patientId));
 }
 
 export type PhoneProof =
@@ -371,7 +343,7 @@ export async function rotatePatientSessionAfterPasswordChange(
   bodyFields: Record<string, unknown>;
 }> {
   await revokeAllPatientAccess(patientId, { keepDeviceId: options.keepDeviceId });
-  const patient = await Patient.findById(patientId).select('patientCode email sessionVersion');
+  const patient = await getSignInPatient(patientId);
   if (!patient) return { apply: (r) => r, token: null, bodyFields: {} };
 
   const amr = options.amr === undefined ? 'password' : options.amr ?? undefined;

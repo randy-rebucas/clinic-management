@@ -2,8 +2,15 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
 vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Patient', () => ({
-  default: { findById: vi.fn(), findByIdAndUpdate: vi.fn(), findOneAndUpdate: vi.fn(), updateOne: vi.fn(), find: vi.fn(), exists: vi.fn() },
+vi.mock('@/lib/data/patient-auth', () => ({
+  patientSessionState: vi.fn(),
+  bumpPatientSessionVersion: vi.fn().mockResolvedValue(3),
+  addRevokedPatientToken: vi.fn(),
+  setPatientLoginQr: vi.fn(),
+  clearPatientLoginQr: vi.fn(),
+  redeemPatientLoginQrHash: vi.fn(),
+  passwordCandidates: vi.fn(),
+  getSignInPatient: vi.fn(),
 }));
 vi.mock('@/models/MobileDevice', () => ({ default: { updateMany: vi.fn() } }));
 vi.mock('@/models/HealthSummaryShareLink', () => ({ default: { updateMany: vi.fn() } }));
@@ -11,7 +18,13 @@ vi.mock('@/models/EmcrAccount', () => ({ default: { findById: vi.fn(), findByIdA
 vi.mock('@/app/lib/refresh-tokens', () => ({ issueRefreshToken: vi.fn().mockResolvedValue('rt'), REFRESH_TOKEN_TTL_SECONDS: 60 }));
 
 import { SignJWT } from 'jose';
-import Patient from '@/models/Patient';
+import {
+  addRevokedPatientToken,
+  passwordCandidates,
+  patientSessionState,
+  redeemPatientLoginQrHash,
+  setPatientLoginQr,
+} from '@/lib/data/patient-auth';
 import HealthSummaryShareLink from '@/models/HealthSummaryShareLink';
 import EmcrAccount from '@/models/EmcrAccount';
 import { isFreshOtpSession, issuePatientToken, revokeEmcrAccountSessions, revokePatientToken, verifyPatientSession } from '@/app/lib/dal';
@@ -32,7 +45,9 @@ const subject = { _id: PATIENT_ID, patientCode: 'P-1', email: 'p@x.y', sessionVe
 const lean = (value: unknown) => ({ lean: vi.fn().mockResolvedValue(value) });
 
 function patientState(state: { active?: boolean; sessionVersion?: number; revokedSessions?: { jti: string }[] } | null) {
-  vi.mocked(Patient.findById).mockReturnValue({ select: vi.fn().mockReturnValue(lean(state)) } as any);
+  vi.mocked(patientSessionState).mockResolvedValue(
+    state && { active: state.active !== false, sessionVersion: state.sessionVersion ?? 0, revoked: (state.revokedSessions ?? []).map((r) => r.jti) }
+  );
 }
 
 describe('patient token claims (tid / amr)', () => {
@@ -135,33 +150,27 @@ describe('login QR', () => {
     expect(LOGIN_QR_TTL_MINUTES).toBe(15);
     expect(expiresAt.getTime() - Date.now()).toBeLessThanOrEqual(15 * 60 * 1000);
     expect(expiresAt.getTime() - Date.now()).toBeGreaterThan(14 * 60 * 1000);
-    const [, update] = vi.mocked(Patient.updateOne).mock.calls[0] as any[];
+    const [id, values] = vi.mocked(setPatientLoginQr).mock.calls[0];
     const token = JSON.parse(qrData).token;
-    expect(update.$set.loginQrTokenHash).toBe(hashLoginQrToken(token));
-    expect(String(update.$set.loginQrTenantId)).toBe(TENANT_A);
+    expect(id).toBe(PATIENT_ID);
+    expect(values).toEqual({ hash: hashLoginQrToken(token), expiresAt, tenantId: TENANT_A });
   });
 
   it('self-issued QR without a scope clears any previous scope', async () => {
     await issuePatientLoginQr(PATIENT_ID);
-    const [, update] = vi.mocked(Patient.updateOne).mock.calls[0] as any[];
-    expect(update.$set.loginQrTenantId).toBeUndefined();
-    expect(update.$unset).toEqual({ loginQrTenantId: 1 });
+    expect(vi.mocked(setPatientLoginQr).mock.calls[0][1].tenantId).toBeNull();
   });
 
-  it('is single use: redeemed and cleared in one atomic update', async () => {
+  // The single-use update itself: __tests__/integration/patient-auth.int.test.ts.
+  it('redeems by the hash of the token and hands back the clinic scope', async () => {
     const token = 'Q'.repeat(43);
-    vi.mocked(Patient.findOneAndUpdate)
-      .mockResolvedValueOnce({ _id: PATIENT_ID, loginQrTenantId: TENANT_A } as any)
-      .mockResolvedValueOnce(null as any);
+    vi.mocked(redeemPatientLoginQrHash)
+      .mockResolvedValueOnce({ patient: { _id: PATIENT_ID } as any, tid: TENANT_A })
+      .mockResolvedValueOnce(null);
 
     const first = await redeemPatientLoginQr(token);
     expect(first?.tid).toBe(TENANT_A);
-    const [filter, update, options] = vi.mocked(Patient.findOneAndUpdate).mock.calls[0] as any[];
-    expect(filter.loginQrTokenHash).toBe(hashLoginQrToken(token));
-    expect(filter.loginQrTokenExpiry.$gt).toBeInstanceOf(Date);
-    expect(filter.active).toEqual({ $ne: false });
-    expect(update.$unset).toMatchObject({ loginQrTokenHash: 1, loginQrTokenExpiry: 1, loginQrTenantId: 1 });
-    expect(options.new).toBe(false);
+    expect(vi.mocked(redeemPatientLoginQrHash).mock.calls[0][0]).toBe(hashLoginQrToken(token));
 
     // A second scan of the same QR finds nothing to redeem.
     expect(await redeemPatientLoginQr(token)).toBeNull();
@@ -182,13 +191,7 @@ describe('phone matching', () => {
 
 describe('email + password sign-in', () => {
   beforeEach(() => vi.clearAllMocks());
-  const findReturning = (rows: unknown[]) => {
-    const chain: any = { select: vi.fn(), sort: vi.fn(), limit: vi.fn().mockResolvedValue(rows) };
-    chain.select.mockReturnValue(chain);
-    chain.sort.mockReturnValue(chain);
-    vi.mocked(Patient.find).mockReturnValue(chain);
-    return chain;
-  };
+  const findReturning = (rows: unknown[]) => vi.mocked(passwordCandidates).mockResolvedValue(rows as any);
 
   it('tries every record with that email, not just the first', async () => {
     const bcrypt = (await import('bcryptjs')).default;
@@ -201,7 +204,7 @@ describe('email + password sign-in', () => {
     const result = await authenticatePatientPassword('p@x.y', 'my-password');
     expect(result).toMatchObject({ ok: true, tid: TENANT_A });
     expect(result.ok && result.patient._id).toBe('b');
-    expect(((vi.mocked(Patient.find).mock.calls[0] as any[])[0] as any).tenantIds).toBeUndefined();
+    expect(vi.mocked(passwordCandidates).mock.calls[0][2]).toBeUndefined();
   });
 
   it('reports an inactive match separately', async () => {
@@ -227,8 +230,7 @@ describe('signing out one patient device', () => {
     expect(typeof signedIn?.jti).toBe('string');
 
     await revokePatientToken(phone);
-    const pushed = vi.mocked(Patient.updateOne).mock.calls.find((c) => (c as any[])[1]?.$push) as any[] | undefined;
-    expect((pushed?.[1] as any).$push.revokedSessions.jti).toBe(signedIn!.jti);
+    expect(vi.mocked(addRevokedPatientToken).mock.calls[0].slice(0, 2)).toEqual([PATIENT_ID, signedIn!.jti]);
 
     patientState({ active: true, sessionVersion: 2, revokedSessions: [{ jti: signedIn!.jti! }] });
     expect(await verifyPatientSession(phone)).toBeNull();
@@ -240,7 +242,6 @@ describe('revokeAllPatientAccess', () => {
   beforeEach(() => vi.clearAllMocks());
 
   it("also revokes the patient's live health-summary share links (theirs and those made for family)", async () => {
-    vi.mocked(Patient.findByIdAndUpdate).mockReturnValue(lean({ sessionVersion: 3 }) as any);
     await revokeAllPatientAccess(PATIENT_ID);
     const [filter, update] = vi.mocked(HealthSummaryShareLink.updateMany).mock.calls[0] as any[];
     expect(filter.$or.map((c: Record<string, unknown>) => String(Object.values(c)[0]))).toEqual([PATIENT_ID, PATIENT_ID]);

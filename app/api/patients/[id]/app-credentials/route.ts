@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import bcrypt from 'bcryptjs';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { clinicPatientCredentials, setPatientPassword } from '@/lib/data/patient-auth';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import logger from '@/lib/logger';
 import { emailUsedForLoginByOtherPatient, revokeAllPatientAccess } from '../../auth/shared';
 
@@ -27,11 +26,10 @@ export async function GET(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Patient');
 
-    const patient = await Patient.findOne(patientTenantFilter(ctx.tenantId, { _id: id })).select('+password').lean();
+    const patient = await clinicPatientCredentials(ctx.tenantId, id);
     if (!patient) {
       return NextResponse.json(
         { success: false, error: 'Patient not found' },
@@ -42,8 +40,8 @@ export async function GET(
     return NextResponse.json({
       success: true,
       data: {
-        hasPassword: !!((patient as any).password),
-        email: (patient as any).email ?? null,
+        hasPassword: patient.hasPassword,
+        email: patient.email ?? null,
       },
     });
   } catch (error: any) {
@@ -89,7 +87,6 @@ export async function POST(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Patient');
 
@@ -113,7 +110,7 @@ export async function POST(
       );
     }
 
-    const patient = await Patient.findOne(patientTenantFilter(ctx.tenantId, { _id: id }));
+    const patient = await clinicPatientCredentials(ctx.tenantId, id);
     if (!patient) {
       return NextResponse.json(
         { success: false, error: 'Patient not found' },
@@ -133,7 +130,7 @@ export async function POST(
       }
 
       // Sign-in looks patients up by email across every clinic.
-      if (await emailUsedForLoginByOtherPatient(email, patient._id)) {
+      if (await emailUsedForLoginByOtherPatient(email, id)) {
         return NextResponse.json(
           {
             success: false,
@@ -150,10 +147,9 @@ export async function POST(
     updates.password = await bcrypt.hash(password, 12);
 
     // Scoped to this clinic: staff here know this password.
-    updates.passwordTenantId = ctx.tenantObjectId;
-    await Patient.updateOne({ _id: patient._id }, { $set: updates });
+    await setPatientPassword(id, { hash: updates.password, email: updates.email, passwordTenantId: ctx.tenantId });
     // Sessions issued under the old password (and any login QR / push registration) stop working.
-    await revokeAllPatientAccess(String(patient._id));
+    await revokeAllPatientAccess(id);
 
     const { createAuditLog } = await import('@/lib/audit');
     after(() => createAuditLog({

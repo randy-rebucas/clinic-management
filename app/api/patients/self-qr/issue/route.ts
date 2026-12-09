@@ -97,7 +97,7 @@ export async function POST(request: NextRequest) {
       if (!tenantId) return NextResponse.json({ success: false, error: 'Please ask the front desk for an invite.' }, { status: 409 });
       const { code, expiresAt } = await issueInvite({
         tenantId: new Types.ObjectId(tenantId),
-        patientId: record._id,
+        patientId: new Types.ObjectId(record._id),
         mode: relation === 'self' ? 'self' : 'guardian',
         phone: ticket.phone,
         channel: 'print',

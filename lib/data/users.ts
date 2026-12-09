@@ -611,3 +611,11 @@ export async function setTemporaryPassword(
 export async function deleteTenantAccount(tenantId: string, userId: string, db: DbOrTx = getDb()): Promise<void> {
   await db.delete(users).where(and(eq(users.tenantId, tenantId), eq(users.id, userId)));
 }
+
+/** Display names of these accounts, by id (unknown or nameless ids are left out). */
+export async function userNames(ids: string[], db: DbOrTx = getDb()): Promise<Map<string, string>> {
+  const valid = [...new Set(ids)].filter(isHexId);
+  if (!valid.length) return new Map();
+  const rows = await db.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, valid));
+  return new Map(rows.filter((r) => r.name).map((r) => [r.id, r.name as string]));
+}

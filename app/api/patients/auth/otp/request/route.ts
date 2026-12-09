@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { findMinorByPhone, findOwnPhonePatient } from '@/lib/data/patient-auth';
 import logger from '@/lib/logger';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { OTP_EXPIRY_MINUTES, otpAvailable } from '@/lib/otp';
@@ -10,7 +9,6 @@ import {
   invalidTenantResponse,
   maskPhone,
   parseOptionalTenantId,
-  phoneFilter,
   phoneRateKey,
   phoneVariants,
   sendPatientOtp,
@@ -62,23 +60,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    await connectDB();
-
-    // Build tenant-scoped query — search both phone and contacts.phone, in every stored spelling
-    const query: Record<string, unknown> = phoneFilter(phone);
-    if (tenant.tenantId) {
-      query.tenantIds = tenant.tenantId;
-    }
-
     // Prefer an active record whose own phone this is (sign-in then links the person's records at
     // other clinics); fall back to a minor's record listing it as a contact number (a parent
     // signing in for a child with no phone). An adult's contact number never signs in as them.
-    const ownPhone: Record<string, unknown> = { phone: { $in: phoneVariants(phone) }, active: { $ne: false } };
-    if (tenant.tenantId) ownPhone.tenantIds = tenant.tenantId;
+    // Every stored spelling of the number is matched, on the phone and the contact phone.
     // A record the clinic made comes before a self-registered one: anyone can book with someone
     // else's number, and that record must not become where the real person's sign-in lands.
-    // (Unset sorts before true.)
-    let patient = await Patient.findOne(ownPhone).sort({ selfRegistered: 1, updatedAt: -1 });
+    const variants = phoneVariants(phone);
+    let patient = await findOwnPhonePatient(variants, tenant.tenantId);
     if (!patient) {
       // Only an active minor's record can sign in through a contact number. Filter on that in the
       // query: an adult or inactive record listing the same number came back first before, failed
@@ -86,9 +75,7 @@ export async function POST(request: NextRequest) {
       const minorCutoff = new Date();
       minorCutoff.setUTCFullYear(minorCutoff.getUTCFullYear() - 18);
       minorCutoff.setUTCDate(minorCutoff.getUTCDate() - 1);
-      const contact = await Patient.findOne({ ...query, active: { $ne: false }, dateOfBirth: { $gt: minorCutoff } }).sort({
-        updatedAt: -1,
-      });
+      const contact = await findMinorByPhone(variants, minorCutoff, tenant.tenantId);
       if (contact && isMinor(contact.dateOfBirth)) patient = contact;
     }
 
@@ -98,12 +85,12 @@ export async function POST(request: NextRequest) {
       message: `If a matching account is found, an OTP will be sent to your phone within ${OTP_EXPIRY_MINUTES} minutes.`,
     });
 
-    if (!patient || patient.active === false) return genericResponse;
+    if (!patient || !patient.active) return genericResponse;
 
     const normalizedPhone = normalizePhone(phone);
     if (!normalizedPhone) {
       logger.warn('Patient OTP requested for an unroutable phone number', {
-        patientId: patient._id.toString(),
+        patientId: patient._id,
       });
       return genericResponse;
     }

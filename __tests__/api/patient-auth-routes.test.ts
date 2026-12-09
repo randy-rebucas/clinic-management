@@ -17,7 +17,12 @@ vi.mock('@/app/lib/patient-auth', async () => {
     patientAuthError: () => NextResponse.json({ success: false, error: 'Not authenticated. Please login.' }, { status: 401 }),
   };
 });
-vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn(), updateOne: vi.fn() } }));
+vi.mock('@/lib/data/patient-auth', () => ({
+  getSignInPatient: vi.fn(),
+  getSignInPatientWithPassword: vi.fn(),
+  setPatientPassword: vi.fn(),
+}));
+vi.mock('@/lib/data/patients', () => ({ getPatientRecord: vi.fn() }));
 vi.mock('@/lib/emcr/password', () => ({ applyPatientPasswordChange: vi.fn() }));
 vi.mock('@/models/MobileDevice', () => ({ default: { updateOne: vi.fn(), updateMany: vi.fn() } }));
 vi.mock('@/app/lib/refresh-tokens', () => ({
@@ -62,7 +67,7 @@ vi.mock('@/app/api/patients/auth/shared', async (importOriginal) => {
 });
 
 import bcrypt from 'bcryptjs';
-import Patient from '@/models/Patient';
+import { getSignInPatient, getSignInPatientWithPassword, setPatientPassword } from '@/lib/data/patient-auth';
 import { verifyPatientAuth } from '@/app/lib/patient-auth';
 import { applyPatientPasswordChange } from '@/lib/emcr/password';
 import { emcrAccountPasswordChange, emcrAccountRefreshState, issuePatientToken, revokeEmcrAccountSessions } from '@/app/lib/dal';
@@ -93,9 +98,7 @@ describe('POST /api/patients/auth/refresh', () => {
   beforeEach(() => vi.clearAllMocks());
 
   const patientDoc = (extra: Record<string, unknown> = {}) =>
-    vi.mocked(Patient.findById).mockReturnValue({
-      select: vi.fn().mockResolvedValue({ _id: PATIENT_ID, sessionVersion: 3, ...extra }),
-    } as any);
+    vi.mocked(getSignInPatient).mockResolvedValue({ _id: PATIENT_ID, sessionVersion: 3, active: true, ...extra } as any);
 
   it('keeps the clinic scope (tid) of the original sign-in', async () => {
     vi.mocked(consumeRefreshToken).mockResolvedValue({
@@ -256,9 +259,7 @@ describe('POST /api/patients/me/change-password', () => {
   });
 
   const patientWith = (password?: string) =>
-    vi.mocked(Patient.findById).mockReturnValue({
-      select: vi.fn().mockResolvedValue({ _id: PATIENT_ID, password, active: true }),
-    } as any);
+    vi.mocked(getSignInPatientWithPassword).mockResolvedValue({ _id: PATIENT_ID, password: password ?? null, active: true } as any);
   const as = (session: Record<string, unknown>) =>
     vi.mocked(verifyPatientAuth).mockResolvedValue({ patientId: PATIENT_ID, type: 'patient', ...session } as any);
   const call = (body: unknown) => changePassword(post('/api/patients/me/change-password', body));
@@ -270,7 +271,7 @@ describe('POST /api/patients/me/change-password', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ success: true, token: 'rotated', expiresIn: 604800 });
     // Phone proven: the staff clinic scope is lifted and the new token is unscoped.
-    expect((vi.mocked(Patient.updateOne).mock.calls[0] as any[])[1]).toMatchObject({ $unset: { passwordTenantId: 1 } });
+    expect(vi.mocked(setPatientPassword).mock.calls[0][1]).toMatchObject({ passwordTenantId: null });
     expect(vi.mocked(rotatePatientSessionAfterPasswordChange).mock.calls[0][2]).toMatchObject({ tid: undefined });
   });
 
@@ -280,7 +281,7 @@ describe('POST /api/patients/me/change-password', () => {
     const res = await call({ newPassword: 'brand-new-pw' });
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ success: false, code: 'CURRENT_PASSWORD_REQUIRED' });
-    expect(Patient.updateOne).not.toHaveBeenCalled();
+    expect(setPatientPassword).not.toHaveBeenCalled();
   });
 
   it('400 CURRENT_PASSWORD_REQUIRED for a password session without currentPassword', async () => {
@@ -304,7 +305,7 @@ describe('POST /api/patients/me/change-password', () => {
     const res = await call({ newPassword: 'brand-new-pw' });
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ code: 'OTP_REQUIRED' });
-    expect(Patient.updateOne).not.toHaveBeenCalled();
+    expect(setPatientPassword).not.toHaveBeenCalled();
   });
 
   it('a QR session can set a first password with a valid SMS code', async () => {
@@ -351,9 +352,7 @@ describe('DELETE /api/patients/session', () => {
   it('signs out everywhere with an expired access token but a live refresh token', async () => {
     vi.mocked(verifyPatientAuth).mockResolvedValue(null);
     vi.mocked(findRefreshTokenSubject).mockResolvedValue({ subjectId: PATIENT_ID, sessionVersion: 4 });
-    vi.mocked(Patient.findById).mockReturnValue({
-      select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue({ sessionVersion: 4 }) }),
-    } as any);
+    vi.mocked(getSignInPatient).mockResolvedValue({ _id: PATIENT_ID, sessionVersion: 4 } as any);
     const res = await del('?all=true&deviceId=dev-1', { refreshToken: 'r' });
     expect(res.status).toBe(200);
     expect(revokeRefreshToken).toHaveBeenCalledWith('r', 'patient');
@@ -380,9 +379,20 @@ describe('DELETE /api/patients/session', () => {
   it('a refresh token from an older session version does not authorize sign-out-everywhere', async () => {
     vi.mocked(verifyPatientAuth).mockResolvedValue(null);
     vi.mocked(findRefreshTokenSubject).mockResolvedValue({ subjectId: PATIENT_ID, sessionVersion: 1 });
-    vi.mocked(Patient.findById).mockReturnValue({
-      select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue({ sessionVersion: 4 }) }),
-    } as any);
+    vi.mocked(getSignInPatient).mockResolvedValue({ _id: PATIENT_ID, sessionVersion: 4 } as any);
     expect((await del('?all=true', { refreshToken: 'r' })).status).toBe(401);
+  });
+});
+
+describe('password changes keep or lift the clinic scope of the password', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('a change proven by the current password keeps the staff clinic tie', async () => {
+    const hash = await bcrypt.hash('old-password', 4);
+    vi.mocked(verifyPatientAuth).mockResolvedValue({ patientId: PATIENT_ID, type: 'patient', amr: 'password', iat: now() } as any);
+    vi.mocked(getSignInPatientWithPassword).mockResolvedValue({ _id: PATIENT_ID, password: hash, active: true } as any);
+    const res = await changePassword(post('/api/patients/me/change-password', { currentPassword: 'old-password', newPassword: 'brand-new-pw' }));
+    expect(res.status).toBe(200);
+    expect(vi.mocked(setPatientPassword).mock.calls[0]).toEqual([PATIENT_ID, { hash: expect.any(String), passwordTenantId: 'keep' }]);
   });
 });

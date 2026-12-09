@@ -375,7 +375,7 @@ export async function logRecordOpened(opts: {
  * Portal requests are logged once per patient every 10 minutes.
  */
 export async function recordPatientRefused(
-  patient: { _id: unknown; email?: string; tenantIds?: unknown[]; tenantId?: unknown } | null,
+  patient: { _id: unknown; email?: string | null; tenantIds?: unknown[]; tenantId?: unknown } | null,
   request: { headers: Headers; nextUrl?: { pathname: string } },
   kind: 'sign-in' | 'access'
 ): Promise<void> {
@@ -391,7 +391,7 @@ export async function recordPatientRefused(
       if (await recentlyLogged(seen, 10)) return;
     }
     await createAuditLog({
-      userEmail: patient.email,
+      userEmail: patient.email ?? undefined,
       userRole: 'patient',
       tenantId,
       action: kind === 'sign-in' ? 'login' : 'access_denied',

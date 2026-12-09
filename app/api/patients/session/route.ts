@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { recordPatientRefused } from '@/lib/audit';
 import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { getPatientRecord } from '@/lib/data/patients';
+import { getSignInPatient } from '@/lib/data/patient-auth';
 import MobileDevice from '@/models/MobileDevice';
 import { Types } from 'mongoose';
 import logger from '@/lib/logger';
@@ -23,11 +24,8 @@ export async function GET(request: NextRequest) {
 
     if (!sessionData) return patientAuthError(request);
 
-    await connectDB();
+    const patient = await getPatientRecord(sessionData.patientId);
 
-    // Get patient data
-    const patient = await Patient.findById(sessionData.patientId);
-    
     if (!patient) {
       return NextResponse.json(
         { success: false, error: 'Patient not found.' },
@@ -36,7 +34,7 @@ export async function GET(request: NextRequest) {
     }
 
     if (patient.active === false) {
-      await recordPatientRefused(patient as any, request, 'access');
+      await recordPatientRefused(patient, request, 'access');
       return NextResponse.json(
         { success: false, error: 'Patient account is inactive. Please contact the clinic.' },
         { status: 403 }
@@ -125,11 +123,8 @@ export async function DELETE(request: NextRequest) {
       if ((all || deviceId) && !patientId) {
         const owner = await findRefreshTokenSubject(refreshToken, 'patient');
         if (owner) {
-          await connectDB();
-          const patient = await Patient.findById(owner.subjectId)
-            .select('sessionVersion')
-            .lean<{ sessionVersion?: number } | null>();
-          if (patient && (patient.sessionVersion ?? 0) === owner.sessionVersion) {
+          const patient = await getSignInPatient(owner.subjectId);
+          if (patient && patient.sessionVersion === owner.sessionVersion) {
             patientId = owner.subjectId;
             accountId = owner.acc;
           }

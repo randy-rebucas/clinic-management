@@ -10,6 +10,10 @@ vi.mock('next/server', async (importOriginal) => ({
   },
 }));
 vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
+// Every record is active at session version 0 (the subject's tokens carry pv 0).
+vi.mock('@/lib/data/patient-auth', () => ({
+  patientSessionState: vi.fn(async () => ({ active: true, sessionVersion: 0, revoked: [] })),
+}));
 vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn(), find: vi.fn(), updateOne: vi.fn().mockResolvedValue({ modifiedCount: 1 }) } }));
 vi.mock('@/models/Tenant', () => ({ default: { findOne: vi.fn(), find: vi.fn() } }));
 vi.mock('@/models/EmcrAccount', () => ({ default: { findById: vi.fn() } }));

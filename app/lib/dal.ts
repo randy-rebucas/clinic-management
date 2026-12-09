@@ -654,18 +654,9 @@ const patientStateCache = new Map<string, { state: PatientSessionState | null; e
 async function loadPatientSessionState(patientId: string, options: { fresh?: boolean } = {}) {
   const cached = patientStateCache.get(patientId);
   if (!options.fresh && cached && cached.expires > Date.now()) return cached.state;
-  await connectDB();
-  const Patient = (await import('@/models/Patient')).default;
-  const patient = await Patient.findById(patientId)
-    .select('active sessionVersion revokedSessions')
-    .lean<{ active?: boolean; sessionVersion?: number; revokedSessions?: { jti: string }[] } | null>();
-  const state = patient
-    ? {
-        active: patient.active !== false,
-        sessionVersion: patient.sessionVersion ?? 0,
-        revoked: new Set((patient.revokedSessions ?? []).map((r) => r.jti)),
-      }
-    : null;
+  const { patientSessionState } = await import('@/lib/data/patient-auth');
+  const found = await patientSessionState(patientId);
+  const state = found ? { active: found.active, sessionVersion: found.sessionVersion, revoked: new Set(found.revoked) } : null;
   patientStateCache.set(patientId, { state, expires: Date.now() + SESSION_CHECK_TTL_MS });
   if (patientStateCache.size > 5000) {
     const now = Date.now();
@@ -759,15 +750,10 @@ export async function revokeEmcrAccountSessions(accountId: string): Promise<numb
 
 /** Invalidate every patient token issued so far (e.g. after a password change). Returns the new version. */
 export async function revokePatientSessions(patientId: string): Promise<number> {
-  await connectDB();
-  const Patient = (await import('@/models/Patient')).default;
-  const updated = await Patient.findByIdAndUpdate(
-    patientId,
-    { $inc: { sessionVersion: 1 } },
-    { new: true, projection: { sessionVersion: 1 } }
-  ).lean<{ sessionVersion?: number } | null>();
+  const { bumpPatientSessionVersion } = await import('@/lib/data/patient-auth');
+  const version = await bumpPatientSessionVersion(String(patientId));
   patientStateCache.delete(String(patientId));
-  return updated?.sessionVersion ?? 0;
+  return version;
 }
 
 /**
@@ -780,11 +766,10 @@ export async function revokePatientToken(token: string | undefined): Promise<voi
   const jti = session?.jti;
   if (!session || typeof jti !== 'string') return;
   const exp = typeof session.exp === 'number' ? new Date(session.exp * 1000) : new Date(Date.now() + PATIENT_TOKEN_TTL_SECONDS * 1000);
-  await connectDB();
-  const Patient = (await import('@/models/Patient')).default;
+  if (!OBJECT_ID_FORMAT.test(session.patientId)) return;
+  const { addRevokedPatientToken } = await import('@/lib/data/patient-auth');
   // Entries past their token's expiry are dropped as new ones are added.
-  await Patient.updateOne({ _id: session.patientId }, { $pull: { revokedSessions: { exp: { $lt: new Date() } } } });
-  await Patient.updateOne({ _id: session.patientId }, { $push: { revokedSessions: { jti, exp } } });
+  await addRevokedPatientToken(session.patientId, jti, exp);
   patientStateCache.delete(String(session.patientId));
 }
 
@@ -806,6 +791,7 @@ export async function verifyPatientSession(
     const p = payload as Record<string, unknown>;
     if (
       typeof p.patientId !== 'string' ||
+      !OBJECT_ID_FORMAT.test(p.patientId) ||
       p.type !== 'patient' ||
       (p.typ !== undefined && p.typ !== 'patient') ||
       p.userId !== undefined

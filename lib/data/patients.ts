@@ -281,6 +281,17 @@ export async function getClinicPatient(tenantId: string, id: string, db: DbOrTx 
   return doc;
 }
 
+/**
+ * A patient's own record, whatever clinics it belongs to (the patient's session reads it), without
+ * files. Only for callers that already established who may see it.
+ */
+export async function getPatientRecord(id: string, db: DbOrTx = getDb()): Promise<PatientDoc | null> {
+  const [row] = await db.select(recordColumns).from(patients).where(eq(patients.id, id));
+  if (!row) return null;
+  const [doc] = await toDocs([row], null, false, db);
+  return doc;
+}
+
 // ── Writing ──────────────────────────────────────────────────────────────────────────────
 
 /** A value the database can't take (a date that doesn't parse). The route answers 400. */

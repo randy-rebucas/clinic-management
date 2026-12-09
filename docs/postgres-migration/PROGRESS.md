@@ -99,6 +99,18 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - **Expired rows are no longer removed by the database.** Mongo's TTL index deleted them; `refresh_tokens` waits for the cleanup cron (`delete where expires_at < now()`, see "Next"). Expired rows are already refused by every query, so this only affects table size.
 - A subject that isn't a 24-hex id is refused with an error at issue, as `new Types.ObjectId` threw before.
 
+- **Patient sign-in** (`lib/data/patient-auth.ts`): every read and write of a patient's sign-in fields (password, login QR, session version, signed-out tokens, login group) and every sign-in lookup.
+  - `app/api/patients/auth/shared.ts` (phone-code, password and QR sign-in, login QR issue and revoke, the sign-in email check, the session rotation after a password change), `otp-scope.ts`, `self-qr.ts`.
+  - Routes: `auth/otp/request`, `auth/otp/verify`, `auth/login`, `auth/token`, `auth/refresh`, `auth/setup-credentials`, `qr-login`, `self-qr/*`, `session` (GET profile through `getPatientRecord`, DELETE), `me/change-password`, `me/login-qr`, `[id]/login-qr`, `[id]/app-credentials`, and the "number on file" check of `emcr/auth/otp/request`.
+  - `app/lib/dal.ts`: the patient session state (verify), `revokePatientSessions` and `revokePatientToken`.
+  - Cross-clinic linking on phone-code sign-in (`linkRecordsByVerifiedPhone` in `me/_lib/linked-records.ts`).
+  - The doctor names of the self-serve QR questions now come from `users` (`userNames` in `lib/data/users.ts`); that `User` read had been missed by the staff port.
+- **Check on the copied data:** for 150 phone numbers, 100 records and every password email, the record a phone code opens, the records on a number, the password candidates, the session state, the token subject and the link candidates match Mongo (602 checks). The only difference is CLINIC-0002, which the copy rejects (open question 2).
+
+### Behavior changes in the sign-in port
+- None intended. A `tenantId` in a sign-in body is compared in lower case; a token whose `patientId` isn't an id is refused before any lookup (Mongo threw a CastError, which ended the same way).
+- **Must move together before cutover:** the eMCR account sign-in (`lib/emcr/session.ts`, `lib/emcr/account.ts`, `lib/emcr/password.ts`, `app/api/emcr/account/password`) still reads the patient's session version from Mongo when it issues tokens, and the patient app `me` route reads `hasPassword` from Mongo. They move with the eMCR account part, next.
+
 ## Still on Mongo in these files
 - `app/lib/dal.ts`: the patient and eMCR session functions (Patient, EmcrAccount, HealthSummaryShareLink). They move with the patients domain.
 - `lib/audit-log.ts`, `lib/audit-log-query.ts`, `lib/audit-archive.ts`, and `lib/account.ts` `loadAccountActivity` (audit reads). They move with platform.
@@ -110,7 +122,7 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - Specialty reads in `app/api/patients/_lib/doctor-summary.ts`, `app/api/patients/me/referrals/_lib/referral-view.ts`, `app/api/referrals/form-context`, `lib/appointments-page.ts`, `lib/clinic-website.ts` and `lib/referral-letter.ts`.
 
 ## Next
-- **Patients, next parts:** patient sign-in and sessions (`app/lib/dal.ts` patient half, `app/api/patients/auth/*`, EmcrAccount, HealthSummaryShareLink, MobileDevice), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
+- **Patients, next parts:** eMCR accounts (`lib/emcr/*`, `app/api/emcr/*`, the EmcrAccount half of `app/lib/dal.ts`, EmcrInvite, OTP challenges in `lib/otp.ts`), then mobile devices and health-summary share links (the rest of `revokeAllPatientAccess`, `lib/push-notifications.ts`, `lib/health-summary-share.ts`), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
 - `models/staff-user-link.ts` is still used by the Doctor and Admin models (seed scripts) and the rep app sign-up (`INITIAL_PASSWORD_LOCAL`). Remove it when the reps domain moves.
 - `user_permissions.permission_id` has no ON DELETE CASCADE (see the roles port).
 - **Cleanup cron** for the tables whose Mongo TTL index is gone (the `// TTL:` comments in `lib/db/schema`), starting with `refresh_tokens`.

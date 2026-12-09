@@ -7,8 +7,9 @@ vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn(), find: vi.fn()
 vi.mock('@/models/MobileDevice', () => ({ default: {} }));
 vi.mock('@/app/lib/dal', () => ({}));
 vi.mock('@/app/lib/refresh-tokens', () => ({}));
+vi.mock('@/lib/data/patient-auth', () => ({ getSignInPatient: vi.fn(), linkCandidates: vi.fn(), setLoginGroup: vi.fn() }));
 
-import Patient from '@/models/Patient';
+import { getSignInPatient, linkCandidates, setLoginGroup } from '@/lib/data/patient-auth';
 import { linkRecordsByVerifiedPhone, recordAtClinic } from '@/app/api/patients/me/_lib/linked-records';
 
 const SELF = new Types.ObjectId('507f1f77bcf86cd799439033');
@@ -16,68 +17,63 @@ const OTHER = new Types.ObjectId('507f1f77bcf86cd799439044');
 const CHILD = new Types.ObjectId('507f1f77bcf86cd799439055');
 const DOB = new Date('1990-05-01T00:00:00Z');
 
-const one = (row: unknown) => ({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(row) }) });
-const many = (rows: unknown[]) => {
-  const q: any = { lean: vi.fn().mockResolvedValue(rows) };
-  q.select = vi.fn().mockReturnValue(q);
-  q.limit = vi.fn().mockReturnValue(q);
-  return q;
-};
 
 describe('linkRecordsByVerifiedPhone', () => {
   beforeEach(() => vi.clearAllMocks());
+  const S = String(SELF);
+  const O = String(OTHER);
+  const self = (extra: Record<string, unknown>) =>
+    vi.mocked(getSignInPatient).mockResolvedValue({ _id: S, accountId: null, selfRegistered: null, ...extra } as any);
 
   it("links the same person's record at another clinic, not a family member sharing the phone", async () => {
-    vi.mocked(Patient.findById).mockReturnValue(one({ _id: SELF, firstName: 'Ana', lastName: 'Cruz', phone: '09171234567', dateOfBirth: DOB }) as any);
-    vi.mocked(Patient.find).mockReturnValue(
-      many([
-        { _id: OTHER, firstName: 'Ana Marie', lastName: 'Cruz', dateOfBirth: new Date('1990-05-01T00:00:00Z') },
-        { _id: CHILD, firstName: 'Ben', lastName: 'Cruz', dateOfBirth: new Date('2015-02-03T00:00:00Z') },
-      ])
-    );
+    self({ firstName: 'Ana', lastName: 'Cruz', phone: '09171234567', dateOfBirth: DOB });
+    vi.mocked(linkCandidates).mockResolvedValue([
+      { _id: O, firstName: 'Ana Marie', lastName: 'Cruz', dateOfBirth: new Date('1990-05-01T00:00:00Z'), accountId: null },
+      { _id: String(CHILD), firstName: 'Ben', lastName: 'Cruz', dateOfBirth: new Date('2015-02-03T00:00:00Z'), accountId: null },
+    ]);
 
-    await linkRecordsByVerifiedPhone(String(SELF), '+639171234567');
+    await linkRecordsByVerifiedPhone(S, '+639171234567');
 
-    // Only the patient's own phone field is matched (never an emergency-contact number).
-    const findFilter = (vi.mocked(Patient.find).mock.calls as any)[0][0];
-    expect(findFilter.phone.$in).toEqual(expect.arrayContaining(['+639171234567', '09171234567']));
-    expect(findFilter['contacts.phone']).toBeUndefined();
-    expect(Patient.updateMany).toHaveBeenCalledWith({ _id: { $in: [SELF, OTHER] } }, { $set: { accountId: SELF } });
+    // Matched on every spelling of the patient's own phone (never an emergency-contact number:
+    // see the patient-auth integration test).
+    const [selfId, variants] = vi.mocked(linkCandidates).mock.calls[0];
+    expect(selfId).toBe(S);
+    expect(variants).toEqual(expect.arrayContaining(['+639171234567', '09171234567']));
+    expect(setLoginGroup).toHaveBeenCalledWith(S, [S, O], []);
   });
 
   it('merges into an existing account', async () => {
-    const ACCOUNT = new Types.ObjectId('507f1f77bcf86cd799439066');
-    vi.mocked(Patient.findById).mockReturnValue(one({ _id: SELF, firstName: 'Ana', lastName: 'Cruz', phone: '09171234567', dateOfBirth: DOB }) as any);
-    vi.mocked(Patient.find).mockReturnValue(many([{ _id: OTHER, firstName: 'ANA', lastName: 'Cruz', dateOfBirth: DOB, accountId: ACCOUNT }]));
+    const ACCOUNT = '507f1f77bcf86cd799439066';
+    self({ firstName: 'Ana', lastName: 'Cruz', phone: '09171234567', dateOfBirth: DOB });
+    vi.mocked(linkCandidates).mockResolvedValue([{ _id: O, firstName: 'ANA', lastName: 'Cruz', dateOfBirth: DOB, accountId: ACCOUNT }]);
 
-    await linkRecordsByVerifiedPhone(String(SELF), '09171234567');
+    await linkRecordsByVerifiedPhone(S, '09171234567');
 
-    expect(Patient.updateMany).toHaveBeenCalledWith(
-      { $or: [{ _id: { $in: [SELF, OTHER] } }, { accountId: { $in: [ACCOUNT] } }] },
-      { $set: { accountId: ACCOUNT } }
-    );
+    expect(setLoginGroup).toHaveBeenCalledWith(ACCOUNT, [S, O], [ACCOUNT]);
   });
 
   it('keeps twins on one number apart (same birth date, different first name)', async () => {
-    vi.mocked(Patient.findById).mockReturnValue(
-      one({ _id: SELF, firstName: 'Maria Clara', lastName: 'Cruz', phone: '09171234567', dateOfBirth: DOB }) as any
-    );
-    vi.mocked(Patient.find).mockReturnValue(
-      many([{ _id: OTHER, firstName: 'Maria Teresa', lastName: 'Cruz', dateOfBirth: DOB }])
-    );
+    self({ firstName: 'Maria Clara', lastName: 'Cruz', phone: '09171234567', dateOfBirth: DOB });
+    vi.mocked(linkCandidates).mockResolvedValue([{ _id: O, firstName: 'Maria Teresa', lastName: 'Cruz', dateOfBirth: DOB, accountId: null }]);
 
-    await linkRecordsByVerifiedPhone(String(SELF), '09171234567');
+    await linkRecordsByVerifiedPhone(S, '09171234567');
 
-    expect(Patient.updateMany).not.toHaveBeenCalled();
+    expect(setLoginGroup).not.toHaveBeenCalled();
   });
 
   it("links nothing when the code was sent to the record's contact number, not its own phone", async () => {
-    vi.mocked(Patient.findById).mockReturnValue(one({ _id: SELF, phone: '09998887777', dateOfBirth: DOB }) as any);
+    self({ phone: '09998887777', dateOfBirth: DOB });
 
-    await linkRecordsByVerifiedPhone(String(SELF), '09171234567');
+    await linkRecordsByVerifiedPhone(S, '09171234567');
 
-    expect(Patient.find).not.toHaveBeenCalled();
-    expect(Patient.updateMany).not.toHaveBeenCalled();
+    expect(linkCandidates).not.toHaveBeenCalled();
+    expect(setLoginGroup).not.toHaveBeenCalled();
+  });
+
+  it('never links a self-registered record', async () => {
+    self({ firstName: 'Ana', lastName: 'Cruz', phone: '09171234567', dateOfBirth: DOB, selfRegistered: true });
+    await linkRecordsByVerifiedPhone(S, '09171234567');
+    expect(linkCandidates).not.toHaveBeenCalled();
   });
 });
 

@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { activePatientsOnPhone } from '@/lib/data/patient-auth';
 import logger from '@/lib/logger';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { normalizePhone } from '@/lib/phone';
-import { maskPhone, phoneFilter, phoneRateKey } from '@/app/api/patients/auth/shared';
+import { maskPhone, phoneRateKey, phoneVariants } from '@/app/api/patients/auth/shared';
 import { EMCR_OTP_EXPIRY_MINUTES, sendAccountOtp } from '@/lib/emcr/session';
 import { otpAvailable } from '@/lib/otp';
 import { jsonObject } from '@/lib/api/validate';
@@ -50,9 +49,8 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-    const onFile = await Patient.exists({ ...phoneFilter(phone), active: { $ne: false } });
-    if (!onFile) return generic;
+    const onFile = await activePatientsOnPhone(phoneVariants(phone), 1);
+    if (!onFile.length) return generic;
 
     // Sent after the response, so a number on file doesn't answer slower (or fail) than one that isn't.
     after(async () => {

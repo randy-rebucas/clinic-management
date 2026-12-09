@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { recordPatientRefused } from '@/lib/audit';
 import bcrypt from 'bcryptjs';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { getSignInPatientWithPassword, setPatientPassword } from '@/lib/data/patient-auth';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
@@ -46,7 +45,6 @@ export async function POST(request: NextRequest) {
   if (limited) return limited;
 
   try {
-    await connectDB();
 
     let body: { currentPassword?: string; newPassword?: string; otp?: unknown; deviceId?: unknown };
     try {
@@ -72,7 +70,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Load patient with password field
-    const patient = await Patient.findById(session.patientId).select('+password');
+    const patient = await getSignInPatientWithPassword(session.patientId);
 
     if (!patient) {
       return NextResponse.json(
@@ -81,8 +79,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (patient.active === false) {
-      await recordPatientRefused(patient as any, request, 'access');
+    if (!patient.active) {
+      await recordPatientRefused(patient, request, 'access');
       return NextResponse.json(
         { success: false, error: 'Account is inactive.' },
         { status: 403 }
@@ -121,10 +119,7 @@ export async function POST(request: NextRequest) {
     const hashed = await bcrypt.hash(newPassword, 12);
     // A password the patient set after proving their phone is theirs: it no longer carries the
     // clinic scope of a staff-set password.
-    await Patient.updateOne(
-      { _id: patient._id },
-      phoneProven ? { $set: { password: hashed }, $unset: { passwordTenantId: 1 } } : { $set: { password: hashed } }
-    );
+    await setPatientPassword(patient._id, { hash: hashed, passwordTenantId: phoneProven ? null : 'keep' });
     await applyPatientPasswordChange(session, newPassword, { phoneProven });
 
     // Sign out every other device; the caller gets a fresh token (same clinic scope unless the

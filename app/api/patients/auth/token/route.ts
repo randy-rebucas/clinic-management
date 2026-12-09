@@ -12,10 +12,10 @@ import {
   invalidTenantResponse,
   otpFailureResponse,
   parseOptionalTenantId,
-  phoneFilter,
   phoneRateKey,
   readLoginQrToken,
   redeemPatientLoginQr,
+  type SignInPatient,
 } from '../shared';
 import { jsonObject } from '@/lib/api/validate';
 
@@ -216,7 +216,7 @@ async function handleOtpLogin(request: NextRequest, body: Record<string, unknown
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-async function tokenResponse(patient: any, claims: PatientTokenClaims): Promise<NextResponse> {
+async function tokenResponse(patient: SignInPatient, claims: PatientTokenClaims): Promise<NextResponse> {
   const token = await issuePatientToken(patient, claims);
   const refreshToken = await issueRefreshToken('patient', patient._id, patient.sessionVersion ?? 0, undefined, {
     tid: claims.tid,

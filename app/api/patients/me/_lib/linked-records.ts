@@ -5,6 +5,7 @@ import Patient from '@/models/Patient';
 import { normalizePhone } from '@/lib/phone';
 import { phoneVariants } from '@/app/api/patients/auth/shared';
 import { sameStoredName } from '@/lib/emcr/name-match';
+import { getSignInPatient, linkCandidates, setLoginGroup } from '@/lib/data/patient-auth';
 
 /**
  * One person usually has a separate patient record at each clinic they visit (clinics register
@@ -90,18 +91,7 @@ function birthDay(value: unknown): string | null {
  * number (the code went to it as an emergency contact).
  */
 export async function linkRecordsByVerifiedPhone(patientId: string, phone: string): Promise<void> {
-  await connectDB();
-  const self = await Patient.findById(patientId)
-    .select('firstName lastName phone dateOfBirth accountId selfRegistered')
-    .lean<{
-      _id: Types.ObjectId;
-      firstName?: string;
-      lastName?: string;
-      phone?: string;
-      dateOfBirth?: Date;
-      accountId?: Types.ObjectId;
-      selfRegistered?: boolean;
-    } | null>();
+  const self = await getSignInPatient(patientId);
   // Unreviewed public-form records never join a cross-clinic login (Patient.selfRegistered).
   if (!self?.phone || self.selfRegistered) return;
 
@@ -110,26 +100,14 @@ export async function linkRecordsByVerifiedPhone(patientId: string, phone: strin
   const dob = birthDay(self.dateOfBirth);
   if (!dob) return;
 
-  const candidates = await Patient.find({
-    _id: { $ne: self._id },
-    phone: { $in: phoneVariants(phone) },
-    active: { $ne: false },
-    selfRegistered: { $ne: true },
-  })
-    .select('firstName lastName dateOfBirth accountId')
-    .limit(MAX_LINKED_RECORDS)
-    .lean<{ _id: Types.ObjectId; firstName?: string; lastName?: string; dateOfBirth?: Date; accountId?: Types.ObjectId }[]>();
+  const candidates = await linkCandidates(self._id, phoneVariants(phone), MAX_LINKED_RECORDS);
 
   // Twins registered on one number share a birth date: the name tells them apart.
   const samePerson = candidates.filter((c) => birthDay(c.dateOfBirth) === dob && sameStoredName(self, c));
   if (!samePerson.length) return;
 
-  const groups = uniqueIds([self.accountId, ...samePerson.map((c) => c.accountId)]);
-  const accountId = (groups[0] as Types.ObjectId | undefined) ?? self._id;
+  const groups = uniqueIds([self.accountId, ...samePerson.map((c) => c.accountId)]).map(String);
+  const accountId = groups[0] ?? self._id;
   const members = [self._id, ...samePerson.map((c) => c._id)];
-
-  await Patient.updateMany(
-    groups.length ? { $or: [{ _id: { $in: members } }, { accountId: { $in: groups } }] } : { _id: { $in: members } },
-    { $set: { accountId } }
-  );
+  await setLoginGroup(accountId, members, groups);
 }
