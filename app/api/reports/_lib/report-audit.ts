@@ -1,6 +1,6 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import { createAuditLog, recentlyLogged } from '@/lib/audit';
+import { isHexId } from '@/lib/db/ids';
+import { createAuditLog, recentlyLogged, type AuditMatch } from '@/lib/audit';
 import type { TenantSession } from '@/lib/api/tenant-session';
 import { formatInTz } from '@/lib/tz';
 import { REPORTS, type ReportKey } from '@/lib/reports';
@@ -59,14 +59,14 @@ function entry(who: Who, request: Req, key: ReportKey, range: { start: Date | st
  * tabs back and forth or the page refetching doesn't count as opening it again.
  */
 export async function logReportOpened(who: Who, request: Req, key: ReportKey, range: { start: Date; end: Date }, tz: string) {
-  if (!Types.ObjectId.isValid(who.session.userId)) return;
+  if (!isHexId(who.session.userId) || !isHexId(String(who.tenantId))) return;
   const e = entry(who, request, key, range, tz);
-  const seen: Record<string, unknown> = {
-    userId: new Types.ObjectId(who.session.userId),
-    tenantId: new Types.ObjectId(who.tenantId),
+  const seen: AuditMatch = {
+    userId: who.session.userId,
+    tenantId: String(who.tenantId),
     action: 'view',
     resource: 'report',
-    ...Object.fromEntries(Object.entries(e.metadata).map(([k, v]) => [`metadata.${k}`, v])),
+    metadata: e.metadata,
   };
   if (await recentlyLogged(seen, 5)) return;
   await createAuditLog({ ...e, action: 'view', description: `Opened ${reportWords(key, range, tz)}` });

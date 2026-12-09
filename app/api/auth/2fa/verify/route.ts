@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { getUserTotp } from '@/lib/data/users';
 import { verifySession } from '@/app/lib/dal';
 import { unauthorizedResponse } from '@/app/lib/auth-helpers';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
@@ -35,11 +34,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: false, error: 'Token is required' }, { status: 400 });
     }
 
-    await connectDB();
-
-    const user = await User.findById(session.userId)
-      .select('+totpSecret +totpPendingSecret totpEnabled')
-      .lean<{ totpSecret?: string; totpPendingSecret?: string; totpEnabled?: boolean } | null>();
+    const user = await getUserTotp(session.userId);
     if (!user) {
       return NextResponse.json({ success: false, error: 'User not found' }, { status: 404 });
     }

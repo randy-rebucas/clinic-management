@@ -30,12 +30,13 @@ vi.mock('@/app/lib/dal', () => ({
   deriveKey: (purpose: string) => Buffer.from(`test-key-${purpose}`),
 }));
 vi.mock('@/lib/tenant', () => ({ getTenantContext: async () => ({ tenantId: 'aaaaaaaaaaaaaaaaaaaaaaaa' }) }));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/turnstile', () => ({ TURNSTILE_FAILED_MESSAGE: 'captcha', verifyTurnstile: vi.fn(async () => true) }));
 vi.mock('@/app/api/auth/2fa/totp', () => ({ verifyUserTotp: vi.fn() }));
-vi.mock('@/models/Role', () => ({ default: { findOne: vi.fn() } }));
-vi.mock('@/models/User', () => ({
-  default: { findOne: vi.fn(() => ({ select: () => ({ populate: async () => null }) })) },
+vi.mock('@/lib/data/users', () => ({
+  findStaffUserForSignIn: vi.fn(async () => null),
+  findStaffUserById: vi.fn(),
+  findUserByInviteTokenHash: vi.fn(),
+  setPasswordFromInvite: vi.fn(),
 }));
 vi.mock('@/lib/middleware/rate-limit', () => ({
   getClientIp: () => '203.0.113.9',
@@ -52,7 +53,7 @@ vi.mock('@/lib/middleware/rate-limit', () => ({
 }));
 
 import bcrypt from 'bcryptjs';
-import User from '@/models/User';
+import { findStaffUserForSignIn } from '@/lib/data/users';
 import { login } from '@/app/actions/auth';
 import { createLoginDeviceToken } from '@/lib/login-device';
 
@@ -95,18 +96,23 @@ describe('staff login when the account-wide limit is used up', () => {
 describe('staff login with an admin-issued temporary password', () => {
   const hash = bcrypt.hashSync('k7Qmz2hx', 4);
   const withUser = (fields: Record<string, unknown>) =>
-    vi.mocked(User.findOne).mockReturnValueOnce({
-      select: () => ({
-        populate: async () => ({
-          _id: { toString: () => 'u1' },
-          email: 'doc@clinic.test',
-          password: hash,
-          status: 'active',
-          role: { name: 'nurse' },
-          ...fields,
-        }),
-      }),
-    } as any);
+    vi.mocked(findStaffUserForSignIn).mockResolvedValueOnce({
+      id: 'bbbbbbbbbbbbbbbbbbbbbbbb',
+      email: 'doc@clinic.test',
+      tenantId: 'aaaaaaaaaaaaaaaaaaaaaaaa',
+      status: 'active',
+      totpEnabled: false,
+      sessionVersion: 0,
+      mustSetPassword: false,
+      roleId: 'cccccccccccccccccccccccc',
+      roleName: 'nurse',
+      roleDisplayName: 'Nurse',
+      isMedicalRep: false,
+      password: hash,
+      tempPassword: null,
+      tempPasswordExpiresAt: null,
+      ...fields,
+    });
 
   beforeEach(() => {
     jar.clear();

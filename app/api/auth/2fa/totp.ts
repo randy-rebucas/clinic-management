@@ -1,7 +1,6 @@
 import 'server-only';
 import { verify as totpVerify } from 'otplib';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { claimTotpStep, confirmTotpEnrollment, getUserTotp, setTotpSecret } from '@/lib/data/users';
 import { encryptData, decryptData, isEncrypted } from '@/lib/encryption';
 
 const TOTP_PERIOD_SECONDS = 30;
@@ -22,14 +21,7 @@ function normalizeCode(token: unknown): string | null {
   return /^\d{6}$/.test(code) ? code : null;
 }
 
-type TotpUser = {
-  totpSecret?: string;
-  totpPendingSecret?: string;
-  totpLastUsedStep?: number;
-  totpEnabled?: boolean;
-};
-
-async function matchStep(secret: string, code: string, lastStep?: number): Promise<number | null> {
+async function matchStep(secret: string, code: string, lastStep?: number | null): Promise<number | null> {
   const result = await totpVerify({
     token: code,
     secret,
@@ -42,22 +34,6 @@ async function matchStep(secret: string, code: string, lastStep?: number): Promi
     : Math.floor(Date.now() / 1000 / TOTP_PERIOD_SECONDS);
 }
 
-/** Record the accepted time step atomically; fails if the same or a later step was already used. */
-async function claimStep(userId: string, step: number): Promise<boolean> {
-  const res = await User.updateOne(
-    {
-      _id: userId,
-      $or: [
-        { totpLastUsedStep: { $exists: false } },
-        { totpLastUsedStep: null },
-        { totpLastUsedStep: { $lt: step } },
-      ],
-    },
-    { $set: { totpLastUsedStep: step } }
-  );
-  return res.modifiedCount === 1;
-}
-
 /**
  * Verify a code against the user's ACTIVE secret with replay protection: a time step
  * can be used only once. Legacy plaintext secrets are re-encrypted on first success.
@@ -66,10 +42,7 @@ export async function verifyUserTotp(userId: string, token: unknown): Promise<bo
   const code = normalizeCode(token);
   if (!code) return false;
 
-  await connectDB();
-  const user = await User.findById(userId)
-    .select('+totpSecret +totpLastUsedStep totpEnabled')
-    .lean<TotpUser | null>();
+  const user = await getUserTotp(userId);
   if (!user?.totpSecret) return false;
 
   let secret: string;
@@ -80,11 +53,11 @@ export async function verifyUserTotp(userId: string, token: unknown): Promise<bo
   }
 
   const step = await matchStep(secret, code, user.totpLastUsedStep);
-  if (step === null || !(await claimStep(userId, step))) return false;
+  if (step === null || !(await claimTotpStep(userId, step))) return false;
 
   if (!isEncrypted(user.totpSecret)) {
     try {
-      await User.updateOne({ _id: userId }, { $set: { totpSecret: sealTotpSecret(secret) } });
+      await setTotpSecret(userId, sealTotpSecret(secret));
     } catch (error) {
       // A missing/invalid ENCRYPTION_KEY must not lock the user out; retry on next login
       console.error('[2fa] Could not encrypt legacy TOTP secret:', error instanceof Error ? error.message : error);
@@ -101,10 +74,7 @@ export async function confirmPendingTotp(userId: string, token: unknown): Promis
   const code = normalizeCode(token);
   if (!code) return false;
 
-  await connectDB();
-  const user = await User.findById(userId)
-    .select('+totpPendingSecret')
-    .lean<TotpUser | null>();
+  const user = await getUserTotp(userId);
   if (!user?.totpPendingSecret) return false;
 
   let secret: string;
@@ -117,12 +87,5 @@ export async function confirmPendingTotp(userId: string, token: unknown): Promis
   const step = await matchStep(secret, code);
   if (step === null) return false;
 
-  const res = await User.updateOne(
-    { _id: userId, totpPendingSecret: user.totpPendingSecret },
-    {
-      $set: { totpSecret: sealTotpSecret(secret), totpEnabled: true, totpLastUsedStep: step },
-      $unset: { totpPendingSecret: '' },
-    }
-  );
-  return res.modifiedCount === 1;
+  return confirmTotpEnrollment(userId, user.totpPendingSecret, sealTotpSecret(secret), step);
 }

@@ -2,8 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { generateSecret, generateURI } from 'otplib';
 import QRCode from 'qrcode';
 import bcrypt from 'bcryptjs';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { getUserPasswordAndTotp, setPendingTotpSecret } from '@/lib/data/users';
 import { verifySession } from '@/app/lib/dal';
 import { unauthorizedResponse } from '@/app/lib/auth-helpers';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
@@ -36,11 +35,7 @@ export async function POST(request: NextRequest) {
       body = {};
     }
 
-    await connectDB();
-
-    const user = await User.findById(session.userId)
-      .select('+password totpEnabled')
-      .lean<{ password?: string; totpEnabled?: boolean } | null>();
+    const user = await getUserPasswordAndTotp(session.userId);
     if (!user) return unauthorizedResponse();
 
     if (user.totpEnabled) {
@@ -62,10 +57,7 @@ export async function POST(request: NextRequest) {
     const appName = process.env.NEXT_PUBLIC_APP_NAME || 'MyClinicsoftware';
     const otpauthUrl = generateURI({ secret, label: session.email, issuer: appName });
 
-    await User.updateOne(
-      { _id: session.userId },
-      { $set: { totpPendingSecret: sealTotpSecret(secret) } }
-    );
+    await setPendingTotpSecret(session.userId, sealTotpSecret(secret));
 
     const qrCodeDataUrl = await QRCode.toDataURL(otpauthUrl);
 

@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { disableTotp, getUserTotp } from '@/lib/data/users';
 import { verifySession } from '@/app/lib/dal';
 import { unauthorizedResponse } from '@/app/lib/auth-helpers';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
@@ -32,9 +31,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: false, error: 'TOTP token required to disable 2FA' }, { status: 400 });
     }
 
-    await connectDB();
-
-    const user = await User.findById(session.userId).select('+totpSecret totpEnabled').lean() as any;
+    const user = await getUserTotp(session.userId);
     if (!user) {
       return NextResponse.json({ success: false, error: 'User not found' }, { status: 404 });
     }
@@ -47,13 +44,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: false, error: 'Invalid or expired token' }, { status: 401 });
     }
 
-    await User.updateOne(
-      { _id: session.userId },
-      {
-        $unset: { totpSecret: '', totpPendingSecret: '', totpLastUsedStep: '' },
-        $set: { totpEnabled: false },
-      }
-    );
+    await disableTotp(session.userId);
     // A session taken while 2FA protected the account must not outlive it; this one carries on.
     await signOutOtherSessions(session);
 

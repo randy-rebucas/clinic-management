@@ -9,7 +9,6 @@
  */
 
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
-import mongoose, { Types } from 'mongoose';
 import bcrypt from 'bcryptjs';
 import { generateSetPasswordEmail, isEmailConfigured, sendEmail } from './email';
 
@@ -173,13 +172,27 @@ export function buildSetPasswordUrl(token: string, subdomain?: string | null): s
   return url.toString();
 }
 
-async function loadTenant(tenantId: Types.ObjectId | string | null | undefined) {
+/** An id as callers hold it: a hex string, or (from code not yet ported) a Mongo ObjectId. */
+type IdLike = string | { toString(): string };
+
+/** The clinic's subdomain and name for the email. Loaded lazily so token helpers stay DB-free. */
+async function loadTenant(tenantId: IdLike | null | undefined) {
   if (!tenantId) return null;
   try {
-    const Tenant = mongoose.models.Tenant || (await import('../models/Tenant')).default;
-    return await Tenant.findById(tenantId)
-      .select('subdomain name displayName')
-      .lean<{ subdomain?: string; name?: string; displayName?: string } | null>();
+    const id = String(tenantId);
+    const [{ getDb }, { tenants }, { eq }, { isHexId }] = await Promise.all([
+      import('./db'),
+      import('./db/schema'),
+      import('drizzle-orm'),
+      import('./db/ids'),
+    ]);
+    if (!isHexId(id)) return null;
+    const [row] = await getDb()
+      .select({ subdomain: tenants.subdomain, name: tenants.name, displayName: tenants.displayName })
+      .from(tenants)
+      .where(eq(tenants.id, id))
+      .limit(1);
+    return row ?? null;
   } catch {
     return null;
   }
@@ -195,7 +208,7 @@ export async function sendSetPasswordEmail(options: {
   email: string;
   name: string;
   token: string;
-  tenantId?: Types.ObjectId | string | null;
+  tenantId?: IdLike | null;
   kind?: 'invite' | 'reset';
 }): Promise<InviteDelivery> {
   const masked = maskEmail(options.email);

@@ -6,7 +6,13 @@ import { cookies } from 'next/headers';
 import type { NextResponse } from 'next/server';
 import { Types } from 'mongoose';
 import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import {
+  addRevokedUserSession,
+  bumpUserSessionVersion,
+  getUserSessionRow,
+  getUserSessionVersion,
+  getUserSummary,
+} from '@/lib/data/users';
 import { redisPipeline } from '@/lib/redis';
 
 const secretKey = process.env.SESSION_SECRET;
@@ -221,30 +227,17 @@ async function loadUserSessionState(userId: string): Promise<UserSessionState | 
   }
 
   const readAt = Date.now();
-  await connectDB();
-  await import('@/models/Role');
-  const user = await User.findById(userId)
-    .select('status isActive sessionVersion tenantId role revokedSessions')
-    .populate('role', 'name')
-    .lean<{
-      status?: string;
-      isActive?: boolean;
-      sessionVersion?: number;
-      tenantId?: { toString(): string };
-      role?: { _id?: { toString(): string }; name?: string } | { toString(): string };
-      revokedSessions?: { jti: string; exp: Date }[];
-    } | null>();
+  const user = await getUserSessionRow(userId);
 
   let state: UserSessionState | null = null;
   if (user) {
-    const role = user.role as { _id?: { toString(): string }; name?: string } | undefined;
     state = {
-      active: user.status === 'active' && user.isActive !== false,
-      sessionVersion: user.sessionVersion ?? 0,
-      tenantId: user.tenantId ? user.tenantId.toString() : undefined,
-      roleId: role && typeof role === 'object' && role._id ? role._id.toString() : undefined,
-      roleName: role && typeof role === 'object' && typeof role.name === 'string' ? role.name : undefined,
-      revoked: new Set((user.revokedSessions ?? []).map((r) => r.jti)),
+      active: user.status === 'active',
+      sessionVersion: user.sessionVersion,
+      tenantId: user.tenantId ?? undefined,
+      roleId: user.roleId,
+      roleName: user.roleName,
+      revoked: new Set(user.revokedJtis),
     };
   }
   rememberUserState(userId, state, readAt);
@@ -285,8 +278,7 @@ export async function verifySessionToken(token: string | undefined): Promise<Ses
  * Other server instances may accept old tokens for up to SESSION_CHECK_TTL_MS.
  */
 export async function revokeUserSessions(userId: string): Promise<void> {
-  await connectDB();
-  await User.updateOne({ _id: userId }, { $inc: { sessionVersion: 1 } });
+  await bumpUserSessionVersion(String(userId));
   await forgetUserSessionState(String(userId));
 }
 
@@ -298,10 +290,8 @@ export async function revokeSessionToken(token: string | undefined): Promise<voi
   const session = await decrypt(token);
   if (!session?.jti) return;
   const exp = typeof session.exp === 'number' ? new Date(session.exp * 1000) : new Date(Date.now() + SESSION_TTL_MS);
-  await connectDB();
   // Entries past their token's expiry are dropped as new ones are added.
-  await User.updateOne({ _id: session.userId }, { $pull: { revokedSessions: { exp: { $lt: new Date() } } } });
-  await User.updateOne({ _id: session.userId }, { $push: { revokedSessions: { jti: session.jti, exp } } });
+  await addRevokedUserSession(String(session.userId), session.jti, exp);
   await forgetUserSessionState(String(session.userId));
 }
 
@@ -321,9 +311,7 @@ export async function issueSessionToken(
 ): Promise<{ token: string; expiresAt: Date }> {
   let sv = sessionVersion;
   if (sv === undefined) {
-    await connectDB();
-    const user = await User.findById(userId).select('sessionVersion').lean<{ sessionVersion?: number } | null>();
-    sv = user?.sessionVersion ?? 0;
+    sv = (await getUserSessionVersion(userId)) ?? 0;
   }
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
   const token = await encrypt({ userId, email, role, roleId, tenantId, expiresAt, sv });
@@ -449,82 +437,24 @@ export const verifySession = cache(async (): Promise<SessionPayload | null> => {
   }
 });
 
+/**
+ * The signed-in staff user for the app shell: id, name, email, tenant and role. Secrets are
+ * never read. `role` is the role name (string), `roleData` the role's name and label.
+ */
 export const getUser = cache(async () => {
   try {
     const session = await verifySession();
     if (!session) return null;
 
-    await connectDB();
+    const user = await getUserSummary(session.userId);
+    if (!user) return null;
 
-    // First get user without populating to check role type
-    const user = await User.findById(session.userId)
-      .select('-password -totpSecret -totpLastUsedStep')
-      .lean();
-    if (!user || Array.isArray(user)) return null;
-
-    // Type assertion for lean() result
-    const userObj = user as unknown as { _id: { toString(): string }; role?: any; [key: string]: any };
-
-    // Handle role - could be ObjectId, string, or already populated object
-    let roleData: { name: string; displayName?: string } | null = null;
-
-    if (userObj.role) {
-      // If role is already an object (populated), use it directly
-      if (typeof userObj.role === 'object' && userObj.role !== null && 'name' in userObj.role) {
-        roleData = {
-          name: (userObj.role as any).name,
-          displayName: (userObj.role as any).displayName,
-        };
-      }
-      // If role is a string (legacy data or invalid ObjectId), look up by name
-      else if (typeof userObj.role === 'string') {
-        const Role = (await import('@/models/Role')).default;
-        const roleDoc = await Role.findOne({ name: userObj.role }).lean();
-        if (roleDoc && !Array.isArray(roleDoc)) {
-          const roleObj = roleDoc as unknown as { name: string; displayName?: string };
-          roleData = {
-            name: roleObj.name,
-            displayName: roleObj.displayName,
-          };
-        }
-      }
-      // If role is an ObjectId, populate it
-      else {
-        try {
-          const Role = (await import('@/models/Role')).default;
-          const roleDoc = await Role.findById(userObj.role).lean();
-          if (roleDoc && !Array.isArray(roleDoc)) {
-            const roleObj = roleDoc as unknown as { name: string; displayName?: string };
-            roleData = {
-              name: roleObj.name,
-              displayName: roleObj.displayName,
-            };
-          }
-        } catch (populateError) {
-          // If populate fails (invalid ObjectId), try to find by name from session
-          if (session.role) {
-            const Role = (await import('@/models/Role')).default;
-            const roleDoc = await Role.findOne({ name: session.role }).lean();
-            if (roleDoc && !Array.isArray(roleDoc)) {
-              const roleObj = roleDoc as unknown as { name: string; displayName?: string };
-              roleData = {
-                name: roleObj.name,
-                displayName: roleObj.displayName,
-              };
-            }
-          }
-        }
-      }
-    }
-
-    // Use role name from populated data or fallback to session role
-    const roleName = roleData?.name || session.role || 'receptionist';
-
+    const { id, roleId, roleName, roleDisplayName, ...rest } = user;
     return {
-      ...userObj,
-      _id: userObj._id.toString(),
-      role: roleName, // Return role as string for compatibility
-      roleData: roleData, // Include full role data if available
+      ...rest,
+      _id: id,
+      role: roleName || session.role || 'receptionist',
+      roleData: { name: roleName, displayName: roleDisplayName },
     };
   } catch (error) {
     console.error('Failed to get user:', error);
