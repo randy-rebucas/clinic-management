@@ -1,8 +1,6 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import EmcrAccount from '@/models/EmcrAccount';
-import EmcrAccessRequest from '@/models/EmcrAccessRequest';
+import { ensureEmcrAccountByPhone, markEmcrTermsAccepted, pendingEmcrAccessRequests } from '@/lib/data/emcr-accounts';
 import { emcrAccountSessionVersion, issuePatientToken, PATIENT_TOKEN_TTL_SECONDS } from '@/app/lib/dal';
 import { issueRefreshToken, REFRESH_TOKEN_TTL_SECONDS } from '@/app/lib/refresh-tokens';
 import { consumeOtp, OTP_EXPIRY_MINUTES, startOtp } from '@/lib/otp';
@@ -20,8 +18,7 @@ export const EMCR_OTP_EXPIRY_MINUTES = OTP_EXPIRY_MINUTES;
 export async function recordTermsAccepted(accountId: unknown, accepted: unknown): Promise<void> {
   if (accepted !== true) return;
   try {
-    await connectDB();
-    await EmcrAccount.updateOne({ _id: accountId, termsAcceptedAt: { $exists: false } }, { $set: { termsAcceptedAt: new Date() } });
+    await markEmcrTermsAccepted(String(accountId));
   } catch (error) {
     console.error('[emcr] recording terms acceptance failed:', error);
   }
@@ -48,17 +45,7 @@ export async function consumeAccountOtp(phone: string, otp: string): Promise<Acc
   const result = await consumeOtp({ scope: 'emcr', phone }, otp);
   if (!result.ok) return { ok: false, reason: result.reason };
 
-  await connectDB();
-  const upsert = () =>
-    EmcrAccount.findOneAndUpdate({ phone }, { $setOnInsert: { phone } }, { upsert: true, new: true }).lean<EmcrAccountLean>();
-  let account: EmcrAccountLean;
-  try {
-    account = (await upsert()) as EmcrAccountLean;
-  } catch (error) {
-    // Two first sign-ins raced on the unique phone index; the other one created it.
-    if ((error as { code?: number }).code !== 11000) throw error;
-    account = (await upsert()) as EmcrAccountLean;
-  }
+  const account = await ensureEmcrAccountByPhone(phone);
   if (!account.passwordTenantId) return { ok: true, account };
 
   await cancelClinicPassword(account._id);
@@ -69,8 +56,7 @@ export async function consumeAccountOtp(phone: string, otp: string): Promise<Acc
 
 /** What the app shows about the account: who it is signed in as, activation, open requests. */
 export async function accountView(account: EmcrAccountLean) {
-  await connectDB();
-  const pendingRequests = await EmcrAccessRequest.countDocuments({ accountId: account._id, status: 'pending' });
+  const pendingRequests = await pendingEmcrAccessRequests(account._id);
   return {
     id: String(account._id),
     hasOwnRecord: !!account.selfPatientId,

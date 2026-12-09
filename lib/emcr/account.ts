@@ -1,16 +1,25 @@
 import 'server-only';
 import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import EmcrAccount, { type IEmcrDependent } from '@/models/EmcrAccount';
-import Patient from '@/models/Patient';
-import Tenant from '@/models/Tenant';
+import { isHexId } from '@/lib/db/ids';
+import {
+  emcrAccountsManaging,
+  ensureEmcrAccountForSelf,
+  findEmcrAccount,
+  mergeEmcrAccountInto,
+  setEmcrSelfPatient,
+  type EmcrAccountLean,
+  type EmcrDependent,
+} from '@/lib/data/emcr-accounts';
+import { activeFamilyRecords } from '@/lib/data/patient-family';
+import { getSignInPatient, type SignInPatient } from '@/lib/data/patient-auth';
+import { clinicDisplayNames } from '@/lib/data/tenants';
 import { adulthoodDate, isMinor, personRecordIds, type FamilyAccess, type FamilyMember } from '@/lib/patient-family';
 import type { PatientSessionPayload } from '@/app/lib/dal';
 import { normalizePhone } from '@/lib/phone';
 
 /**
- * eMCR accounts (models/EmcrAccount.ts): one verified phone number holding the person's own
- * clinic records and the records they manage.
+ * eMCR accounts (lib/data/emcr-accounts.ts, Postgres): one verified phone number holding the
+ * person's own clinic records and the records they manage.
  *
  * Sessions: an eMCR sign-in is still a patient token, with `acc` naming the account. Its subject
  * (`patientId`) is the holder's own record, or for a guardian-only account one of the managed
@@ -19,30 +28,14 @@ import { normalizePhone } from '@/lib/phone';
 
 const CACHE_TTL_MS = 30 * 1000;
 
-export type EmcrAccountLean = {
-  _id: Types.ObjectId;
-  phone?: string;
-  selfPatientId?: Types.ObjectId;
-  dependents?: IEmcrDependent[];
-  activation?: { plan?: 'basic' | 'plus'; activatedAt?: Date; expiresAt?: Date; remindersSent?: string[] };
-  passwordSetAt?: Date;
-  passwordSetBy?: 'user' | 'staff';
-  mustChangePassword?: boolean;
-  passwordTenantId?: Types.ObjectId;
-  loginId?: string;
-  disabled?: boolean;
-};
-
-function toObjectId(value: unknown): Types.ObjectId {
-  return value instanceof Types.ObjectId ? value : new Types.ObjectId(String(value));
-}
+export type { EmcrAccountLean, EmcrDependent };
 
 /**
  * Whether an account-held dependent link is still in force: staff-approved links always, links
  * made by phone + birth date only while the dependent is a minor (as `Patient.guardians`).
  */
 export function accountDependentActive(
-  dependent: Pick<IEmcrDependent, 'source'>,
+  dependent: Pick<EmcrDependent, 'source'>,
   dateOfBirth: unknown,
   now = new Date()
 ): boolean {
@@ -53,15 +46,12 @@ export function accountDependentActive(
 export async function activeAccountDependents(
   account: Pick<EmcrAccountLean, 'dependents'>,
   now = new Date()
-): Promise<{ link: IEmcrDependent; recordIds: Types.ObjectId[] }[]> {
+): Promise<{ link: EmcrDependent; recordIds: Types.ObjectId[] }[]> {
   const links = account.dependents ?? [];
   if (!links.length) return [];
-  await connectDB();
-  const records = await Patient.find({ _id: { $in: links.map((d) => d.patientId) }, active: { $ne: false } })
-    .select('dateOfBirth')
-    .lean<{ _id: Types.ObjectId; dateOfBirth?: Date }[]>();
-  const dob = new Map(records.map((r) => [String(r._id), r.dateOfBirth]));
-  const active = links.filter((d) => dob.has(String(d.patientId)) && accountDependentActive(d, dob.get(String(d.patientId)), now));
+  const records = await activeFamilyRecords(links.map((d) => d.patientId));
+  const dob = new Map(records.map((r) => [r._id, r.dateOfBirth]));
+  const active = links.filter((d) => dob.has(d.patientId) && accountDependentActive(d, dob.get(d.patientId), now));
   return Promise.all(active.map(async (link) => ({ link, recordIds: await personRecordIds(link.patientId) })));
 }
 
@@ -81,13 +71,12 @@ export async function accountManages(accountId: string, patientId: string): Prom
  * only the approving clinic's records, a phone + birth date link opens all of them.
  */
 export async function accountAccess(accountId: string, patientId: string): Promise<FamilyAccess | null> {
-  if (!Types.ObjectId.isValid(accountId) || !Types.ObjectId.isValid(patientId)) return null;
+  if (!isHexId(accountId) || !isHexId(patientId)) return null;
   const key = `${accountId}:${patientId}`;
   const cached = managesCache.get(key);
   if (cached && cached.expires > Date.now()) return cached.access;
 
-  await connectDB();
-  const account = await EmcrAccount.findById(accountId).select('dependents disabled').lean<EmcrAccountLean | null>();
+  const account = await findEmcrAccount({ id: accountId });
   let access: FamilyAccess | null = null;
   if (account && !account.disabled && account.dependents?.length) {
     for (const d of await activeAccountDependents(account)) {
@@ -109,7 +98,7 @@ export async function accountAccess(accountId: string, patientId: string): Promi
 }
 
 /** The clinic scope a dependent link grants: staff and contact-number links stay at their clinic. */
-function dependentLinkScope(link: Pick<IEmcrDependent, 'source' | 'tenantId'>): FamilyAccess {
+function dependentLinkScope(link: Pick<EmcrDependent, 'source' | 'tenantId'>): FamilyAccess {
   return link.tenantId ? { tid: String(link.tenantId) } : {};
 }
 
@@ -125,14 +114,11 @@ export function forgetAccountCache(): void {
 export async function findAccountForSession(
   session: Pick<PatientSessionPayload, 'acc' | 'patientId' | 'guardianId'>
 ): Promise<EmcrAccountLean | null> {
-  await connectDB();
-  if (session.acc && Types.ObjectId.isValid(session.acc)) {
-    return EmcrAccount.findById(session.acc).lean<EmcrAccountLean | null>();
-  }
+  if (session.acc && isHexId(session.acc)) return findEmcrAccount({ id: session.acc });
   const holder = session.guardianId ?? session.patientId;
   const ids = await personRecordIds(holder);
   if (!ids.length) return null;
-  return EmcrAccount.findOne({ selfPatientId: { $in: ids } }).lean<EmcrAccountLean | null>();
+  return findEmcrAccount({ selfPatientIds: ids });
 }
 
 /**
@@ -145,15 +131,9 @@ export async function ensureAccountForSession(
 ): Promise<EmcrAccountLean | null> {
   const found = await findAccountForSession(session);
   if (found || session.acc || session.rel === 'guardian') return found;
-  const holder = toObjectId(session.guardianId ?? session.patientId);
-  try {
-    const created = await EmcrAccount.create({ selfPatientId: holder });
-    return created.toObject() as EmcrAccountLean;
-  } catch (error: any) {
-    // Another request created it first (unique selfPatientId).
-    if (error?.code === 11000) return EmcrAccount.findOne({ selfPatientId: holder }).lean<EmcrAccountLean | null>();
-    throw error;
-  }
+  const holder = String(session.guardianId ?? session.patientId);
+  if (!isHexId(holder)) return null;
+  return ensureEmcrAccountForSelf(holder);
 }
 
 /**
@@ -164,13 +144,9 @@ export async function accountManagerRecordIds(
   patientId: string,
   tenantId?: string | Types.ObjectId | null
 ): Promise<Types.ObjectId[]> {
-  await connectDB();
   const ids = await personRecordIds(patientId);
   if (!ids.length) return [];
-  const accounts = await EmcrAccount.find({ 'dependents.patientId': { $in: ids }, disabled: { $ne: true } })
-    .select('selfPatientId dependents')
-    .limit(20)
-    .lean<EmcrAccountLean[]>();
+  const accounts = await emcrAccountsManaging(ids, 20);
   const out = new Map<string, Types.ObjectId>();
   for (const account of accounts) {
     const dependents = await activeAccountDependents(account);
@@ -192,30 +168,20 @@ export async function accountManagerRecordIds(
  * from a password sign-in, without a phone), it is folded into this one: its activation and
  * dependents move over, so a voucher redeemed before the first phone sign-in is kept.
  */
-export async function attachSelf(accountId: Types.ObjectId, selfPatientId: Types.ObjectId): Promise<void> {
-  await connectDB();
-  const ids = await personRecordIds(selfPatientId);
-  const other = await EmcrAccount.findOne({ _id: { $ne: accountId }, selfPatientId: { $in: ids } }).lean<
-    (EmcrAccountLean & { activationHistory?: unknown[] }) | null
-  >();
+export async function attachSelf(accountId: unknown, selfPatientId: unknown): Promise<void> {
+  const target = String(accountId);
+  const self = String(selfPatientId);
+  const ids = await personRecordIds(self);
+  const holders = await Promise.all(ids.map((id) => findEmcrAccount({ selfPatientIds: [id] })));
+  const other = holders.find((a) => a && a._id !== target) ?? null;
   if (other) {
-    const self = await EmcrAccount.findById(accountId).lean<EmcrAccountLean | null>();
+    const current = await findEmcrAccount({ id: target });
     const keepOther =
       !!other.activation?.expiresAt &&
-      (!self?.activation?.expiresAt || new Date(other.activation.expiresAt) > new Date(self.activation.expiresAt));
-    await EmcrAccount.deleteOne({ _id: other._id });
-    await EmcrAccount.updateOne(
-      { _id: accountId },
-      {
-        $set: { selfPatientId, ...(keepOther ? { activation: other.activation } : {}) },
-        $push: {
-          dependents: { $each: other.dependents ?? [] },
-          activationHistory: { $each: (other.activationHistory as any[]) ?? [] },
-        },
-      }
-    );
+      (!current?.activation?.expiresAt || new Date(other.activation.expiresAt) > new Date(current.activation.expiresAt));
+    await mergeEmcrAccountInto(target, other._id, self, keepOther);
   } else {
-    await EmcrAccount.updateOne({ _id: accountId }, { $set: { selfPatientId } });
+    await setEmcrSelfPatient(target, self);
   }
   forgetAccountCache();
 }
@@ -229,26 +195,14 @@ export async function listAccountDependents(
   now = new Date(),
   scope: { tenantId?: string } = {}
 ): Promise<FamilyMember[]> {
-  const tenant = scope.tenantId && Types.ObjectId.isValid(scope.tenantId) ? new Types.ObjectId(scope.tenantId) : undefined;
+  const tenant = scope.tenantId && isHexId(scope.tenantId) ? scope.tenantId.toLowerCase() : undefined;
   // A clinic-scoped session sees only links and records of its clinic.
   const active = (await activeAccountDependents(account, now)).filter(
-    (d) => !tenant || !d.link.tenantId || String(d.link.tenantId) === String(tenant)
+    (d) => !tenant || !d.link.tenantId || d.link.tenantId === tenant
   );
   if (!active.length) return [];
-  const records = await Patient.find({
-    _id: { $in: active.flatMap((d) => d.recordIds) },
-    active: { $ne: false },
-    ...(tenant ? { tenantIds: tenant } : {}),
-  })
-    .select('firstName lastName dateOfBirth sex tenantIds')
-    .lean<{ _id: Types.ObjectId; firstName: string; lastName: string; dateOfBirth?: Date; sex?: string; tenantIds?: unknown[] }[]>();
-  const tenantIds = [...new Set(records.flatMap((r) => (r.tenantIds ?? []).map(String)))].filter((id) => Types.ObjectId.isValid(id));
-  const tenants = tenantIds.length
-    ? await Tenant.find({ _id: { $in: tenantIds.map((id) => new Types.ObjectId(id)) } })
-        .select('name displayName')
-        .lean<{ _id: Types.ObjectId; name?: string; displayName?: string }[]>()
-    : [];
-  const names = new Map(tenants.map((t) => [String(t._id), t.displayName || t.name || 'Clinic']));
+  const records = await activeFamilyRecords(active.flatMap((d) => d.recordIds), tenant);
+  const names = await clinicDisplayNames(records.flatMap((r) => r.tenantIds));
 
   return active.flatMap(({ link, recordIds }) => {
     const mine = records.filter((r) => recordIds.some((id) => String(id) === String(r._id)));
@@ -266,7 +220,7 @@ export async function listAccountDependents(
         relationship: link.relationship ?? null,
         source,
         accessEndsAt: source === 'phone' && adult ? adult.toISOString().slice(0, 10) : null,
-        clinics: [...new Set(mine.flatMap((r) => (r.tenantIds ?? []).map(String)))].map((id) => names.get(id)).filter((n): n is string => !!n),
+        clinics: [...new Set(mine.flatMap((r) => r.tenantIds))].map((id) => names.get(id)).filter((n): n is string => !!n),
       },
     ];
   });
@@ -278,18 +232,16 @@ export async function listAccountDependents(
  */
 export async function accountSessionSubject(
   account: EmcrAccountLean
-): Promise<{ patient: any; rel?: 'guardian' } | null> {
-  await connectDB();
-  const fields = 'patientCode firstName lastName email sessionVersion active';
+): Promise<{ patient: SignInPatient; rel?: 'guardian' } | null> {
   if (account.selfPatientId) {
-    const self = await Patient.findById(account.selfPatientId).select(`${fields} phone`);
+    const self = await getSignInPatient(account.selfPatientId);
     // Only while the record still carries the account's number: after the clinic changes it (new
     // SIM, typo fixed), whoever holds the old number must not keep signing in as this person.
     const samePhone = !!self?.phone && !!account.phone && normalizePhone(self.phone) === normalizePhone(account.phone);
     if (self && self.active !== false && samePhone) return { patient: self };
   }
   for (const { link } of await activeAccountDependents(account)) {
-    const record = await Patient.findById(link.patientId).select(fields);
+    const record = await getSignInPatient(link.patientId);
     if (record && record.active !== false) return { patient: record, rel: 'guardian' };
   }
   return null;

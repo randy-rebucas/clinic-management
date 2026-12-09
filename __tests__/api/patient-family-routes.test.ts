@@ -16,7 +16,8 @@ vi.mock('@/app/lib/patient-auth', async () => {
   };
 });
 vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn() } }));
-vi.mock('@/models/EmcrAccount', () => ({ default: { updateOne: vi.fn() } }));
+vi.mock('@/lib/data/emcr-accounts', () => ({ removeEmcrDependents: vi.fn() }));
+vi.mock('@/lib/data/patient-family', () => ({ getFamilyRecord: vi.fn().mockResolvedValue({ tenantIds: [] }) }));
 vi.mock('@/lib/patient-family', () => ({
   FAMILY_RELATIONSHIPS: ['child'],
   personRecordIds: vi.fn(async (id: unknown) => [new Types.ObjectId(String(id))]),
@@ -37,7 +38,7 @@ vi.mock('@/app/api/patients/auth/shared', () => ({
 }));
 
 import Patient from '@/models/Patient';
-import EmcrAccount from '@/models/EmcrAccount';
+import { removeEmcrDependents } from '@/lib/data/emcr-accounts';
 import { verifyPatientAuth } from '@/app/lib/patient-auth';
 import { findFamilySuggestions, listDependents, removeDependent } from '@/lib/patient-family';
 import { findAccountForSession, forgetAccountCache, listAccountDependents } from '@/lib/emcr/account';
@@ -69,13 +70,13 @@ describe('DELETE /api/patients/me/family/[id]', () => {
       _id: new Types.ObjectId(ACCOUNT),
       dependents: [{ patientId: new Types.ObjectId(CHILD), source: 'phone_dob', addedAt: new Date() }],
     } as any);
-    vi.mocked(EmcrAccount.updateOne).mockResolvedValue({ modifiedCount: 1 } as any);
+    vi.mocked(removeEmcrDependents).mockResolvedValue(1);
 
     const res = await remove();
     expect(res.status).toBe(200);
-    const [filter, update] = vi.mocked(EmcrAccount.updateOne).mock.calls[0] as any[];
-    expect(String(filter._id)).toBe(ACCOUNT);
-    expect(update.$pull.dependents.patientId.$in.map(String)).toContain(CHILD);
+    const [accountId, ids] = vi.mocked(removeEmcrDependents).mock.calls[0];
+    expect(String(accountId)).toBe(ACCOUNT);
+    expect(ids.map(String)).toContain(CHILD);
     expect(forgetAccountCache).toHaveBeenCalled();
   });
 
@@ -83,7 +84,7 @@ describe('DELETE /api/patients/me/family/[id]', () => {
     vi.mocked(removeDependent).mockResolvedValue(true);
     vi.mocked(findAccountForSession).mockResolvedValue({ _id: new Types.ObjectId(ACCOUNT), dependents: [] } as any);
     expect((await remove()).status).toBe(200);
-    expect(EmcrAccount.updateOne).not.toHaveBeenCalled();
+    expect(removeEmcrDependents).not.toHaveBeenCalled();
   });
 
   it('404 when neither kind of link exists', async () => {
@@ -92,7 +93,7 @@ describe('DELETE /api/patients/me/family/[id]', () => {
       _id: new Types.ObjectId(ACCOUNT),
       dependents: [{ patientId: new Types.ObjectId(), source: 'clinic', addedAt: new Date() }],
     } as any);
-    vi.mocked(EmcrAccount.updateOne).mockResolvedValue({ modifiedCount: 0 } as any);
+    vi.mocked(removeEmcrDependents).mockResolvedValue(0);
     expect((await remove()).status).toBe(404);
     expect(forgetAccountCache).not.toHaveBeenCalled();
   });
@@ -103,7 +104,7 @@ describe('DELETE /api/patients/me/family/[id]', () => {
       _id: new Types.ObjectId(ACCOUNT),
       dependents: [{ patientId: new Types.ObjectId(CHILD), source: 'clinic', addedAt: new Date() }],
     } as any);
-    vi.mocked(EmcrAccount.updateOne).mockResolvedValue({ modifiedCount: 1 } as any);
+    vi.mocked(removeEmcrDependents).mockResolvedValue(1);
     expect((await remove()).status).toBe(200);
     expect(removeDependent).not.toHaveBeenCalled();
   });

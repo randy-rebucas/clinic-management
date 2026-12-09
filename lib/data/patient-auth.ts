@@ -171,6 +171,29 @@ export async function setPatientPassword(
     .where(eq(patients.id, id));
 }
 
+/**
+ * Replace the password on those of `ids` that have one (records without stay without). With
+ * `onlyTenant`, only passwords tied to that clinic; `clearTenant` drops the clinic tie.
+ */
+export async function replacePatientPasswords(
+  ids: string[],
+  hash: string,
+  options: { onlyTenant?: string | null; clearTenant: boolean },
+  db: DbOrTx = getDb()
+): Promise<void> {
+  if (!ids.length) return;
+  await db
+    .update(patients)
+    .set({ password: hash, ...(options.clearTenant ? { passwordTenantId: null } : {}) })
+    .where(
+      and(
+        inArray(patients.id, ids),
+        isNotNull(patients.password),
+        options.onlyTenant ? eq(patients.passwordTenantId, options.onlyTenant) : undefined
+      )
+    );
+}
+
 // ── Login QR ─────────────────────────────────────────────────────────────────────────────
 
 /** Store a login QR's hash; it replaces the previous one. `tenantId` scopes its sessions to one clinic. */

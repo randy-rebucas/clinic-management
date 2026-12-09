@@ -3,7 +3,8 @@ import { Types } from 'mongoose';
 import { z } from 'zod';
 import connectDB from '@/lib/mongodb';
 import Patient from '@/models/Patient';
-import EmcrAccount from '@/models/EmcrAccount';
+import { anyEmcrDependentLink, ensureEmcrAccountByPhone, findEmcrAccount } from '@/lib/data/emcr-accounts';
+import { anyGuardianLinks } from '@/lib/data/patient-family';
 import EmcrInvite from '@/models/EmcrInvite';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter } from '@/lib/api/tenant-session';
@@ -22,7 +23,6 @@ import {
   sendInviteSms,
 } from '@/lib/emcr/invite';
 import { generateTempPassword, setAccountPassword } from '@/lib/emcr/password';
-import type { EmcrAccountLean } from '@/lib/emcr/account';
 import { fullLoginId } from '@/lib/emcr/login-id';
 
 type PatientRow = {
@@ -99,10 +99,8 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
 
     const ids = await personRecordIds(patient._id);
     const [ownAccount, managed, open, siblings] = await Promise.all([
-      EmcrAccount.findOne({ selfPatientId: { $in: ids } }).select('loginId').lean<{ loginId?: string } | null>(),
-      Patient.exists({ _id: { $in: ids }, 'guardians.0': { $exists: true } }).then(
-        async (hasGuardians) => !!hasGuardians || !!(await EmcrAccount.exists({ 'dependents.patientId': { $in: ids } }))
-      ),
+      findEmcrAccount({ selfPatientIds: ids }),
+      anyGuardianLinks(ids).then(async (hasGuardians) => hasGuardians || (await anyEmcrDependentLink(ids))),
       EmcrInvite.findOne({ tenantId, patientId: patient._id, usedAt: { $exists: false }, revokedAt: { $exists: false }, expiresAt: { $gt: new Date() } })
         .select('mode channel phone expiresAt')
         .lean<{ mode: string; channel: string; phone: string; expiresAt: Date } | null>(),
@@ -213,7 +211,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     let tempPassword: string | null = null;
     let loginId: string | null = null;
     if (body.tempPassword) {
-      const existing = await EmcrAccount.findOne({ phone }).lean<EmcrAccountLean | null>();
+      const existing = await findEmcrAccount({ phone });
       if (existing?.passwordSetBy === 'user') {
         await revokeInvites(tenantId, patient._id);
         return NextResponse.json(
@@ -237,9 +235,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
           { status: 409 }
         );
       }
-      const account =
-        existing ??
-        ((await EmcrAccount.findOneAndUpdate({ phone }, { $setOnInsert: { phone } }, { upsert: true, new: true }).lean()) as EmcrAccountLean);
+      const account = existing ?? (await ensureEmcrAccountByPhone(phone));
       const found = await findUsableInvite(code);
       const linked = found.ok ? await redeemInvite(found.invite, account, { phoneProven: false }) : ({ ok: false, reason: 'used' } as const);
       if (!linked.ok) {
@@ -248,7 +244,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       }
       tempPassword = generateTempPassword();
       await setAccountPassword(account._id, tempPassword, 'staff', tenantId);
-      const withId = await EmcrAccount.findById(account._id).select('loginId').lean<{ loginId?: string } | null>();
+      const withId = await findEmcrAccount({ id: account._id });
       loginId = fullLoginId(withId?.loginId);
     }
 

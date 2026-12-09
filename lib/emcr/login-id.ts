@@ -1,9 +1,10 @@
 import 'server-only';
 import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import EmcrAccount from '@/models/EmcrAccount';
-import Patient from '@/models/Patient';
-import Tenant from '@/models/Tenant';
+import { isHexId } from '@/lib/db/ids';
+import { pgError, UNIQUE_VIOLATION } from '@/lib/db/errors';
+import { emcrLoginIdsLike, findEmcrAccount, setEmcrLoginIdIfNone } from '@/lib/data/emcr-accounts';
+import { getFamilyRecord } from '@/lib/data/patient-family';
+import { tenantLocationCodes } from '@/lib/data/tenants';
 import { personRecordIds } from '@/lib/patient-family';
 
 /**
@@ -73,8 +74,6 @@ export function fullLoginId(local: string | undefined | null): string | null {
   return local ? `${local}@${LOGIN_ID_DOMAIN}` : null;
 }
 
-const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
 /**
  * Give the account its login ID if it has none yet. Needs the holder's own record (a guardian-only
  * account has no name or birth date of its own and keeps signing in with the mobile number) and a
@@ -82,48 +81,36 @@ const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
  * invite) first, then the record's clinics. Returns the local part, or null when none can be made.
  */
 export async function ensureLoginId(accountId: Types.ObjectId | string, preferTenantId?: Types.ObjectId | string): Promise<string | null> {
-  await connectDB();
-  const account = await EmcrAccount.findById(accountId)
-    .select('loginId selfPatientId')
-    .lean<{ _id: Types.ObjectId; loginId?: string; selfPatientId?: Types.ObjectId } | null>();
+  const account = await findEmcrAccount({ id: String(accountId) });
   if (!account) return null;
   if (account.loginId) return account.loginId;
   if (!account.selfPatientId) return null;
 
-  const ids = await personRecordIds(account.selfPatientId);
-  const records = await Patient.find({ _id: { $in: ids } })
-    .select('firstName lastName dateOfBirth tenantIds')
-    .lean<{ _id: Types.ObjectId; firstName?: string; lastName?: string; dateOfBirth?: Date; tenantIds?: Types.ObjectId[] }[]>();
-  const self = records.find((r) => String(r._id) === String(account.selfPatientId)) ?? records[0];
+  const ids = (await personRecordIds(account.selfPatientId)).map(String);
+  const records = (await Promise.all(ids.map((id) => getFamilyRecord(id)))).filter((r) => r !== null);
+  const self = records.find((r) => r._id === account.selfPatientId) ?? records[0];
   if (!self) return null;
 
   const order = [
-    ...(preferTenantId ? [String(preferTenantId)] : []),
-    ...(self.tenantIds ?? []).map(String),
-    ...records.flatMap((r) => (r.tenantIds ?? []).map(String)),
-  ].filter((id, i, all) => Types.ObjectId.isValid(id) && all.indexOf(id) === i);
+    ...(preferTenantId ? [String(preferTenantId).toLowerCase()] : []),
+    ...self.tenantIds,
+    ...records.flatMap((r) => r.tenantIds),
+  ].filter((id, i, all) => isHexId(id) && all.indexOf(id) === i);
   if (!order.length) return null;
-  const tenants = await Tenant.find({ _id: { $in: order.map((id) => new Types.ObjectId(id)) }, locationCode: { $type: 'string' } })
-    .select('locationCode')
-    .lean<{ _id: Types.ObjectId; locationCode?: string }[]>();
-  const code = order.map((id) => tenants.find((t) => String(t._id) === id)?.locationCode).find(Boolean);
+  const codes = await tenantLocationCodes(order);
+  const code = order.map((id) => codes.get(id)).find(Boolean);
   const base = baseLoginId(code, self);
   if (!base) return null;
 
   // The unique index settles a race between two people with the same parts: retry with the next.
   for (let attempt = 0; attempt < 5; attempt++) {
-    const taken = await EmcrAccount.find({ loginId: { $regex: `^${escape(base)}(\\.\\d+)?$` } })
-      .select('loginId')
-      .lean<{ loginId: string }[]>();
-    const loginId = nextFreeLoginId(base, taken.map((t) => t.loginId));
+    const loginId = nextFreeLoginId(base, await emcrLoginIdsLike(base));
     if (!loginId) return null;
     try {
-      const set = await EmcrAccount.updateOne({ _id: account._id, loginId: { $exists: false } }, { $set: { loginId } });
-      if (set.modifiedCount === 1) return loginId;
-      const now = await EmcrAccount.findById(account._id).select('loginId').lean<{ loginId?: string } | null>();
-      return now?.loginId ?? null;
-    } catch (error: any) {
-      if (error?.code !== 11000) throw error;
+      if (await setEmcrLoginIdIfNone(account._id, loginId)) return loginId;
+      return (await findEmcrAccount({ id: account._id }))?.loginId ?? null;
+    } catch (error) {
+      if (pgError(error)?.code !== UNIQUE_VIOLATION) throw error;
     }
   }
   return null;

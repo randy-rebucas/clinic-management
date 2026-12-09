@@ -177,7 +177,7 @@ export async function invitePreview(invite: InviteLean) {
 }
 
 export type RedeemResult =
-  | { ok: true; accountId: Types.ObjectId }
+  | { ok: true; accountId: string }
   | { ok: false; reason: 'used' | 'record_changed' | 'self_taken' };
 
 /**

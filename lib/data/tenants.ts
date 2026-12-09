@@ -135,3 +135,14 @@ export async function clinicDisplayNames(ids: unknown[], db: DbOrTx = getDb()): 
     .where(inArray(tenants.id, wanted));
   return new Map(rows.map((t) => [t.id, t.displayName || t.name || 'Clinic']));
 }
+
+/** Location codes of the clinics among `ids` that have one. */
+export async function tenantLocationCodes(ids: unknown[], db: DbOrTx = getDb()): Promise<Map<string, string>> {
+  const wanted = [...new Set(ids.map(String))].filter(isHexId);
+  if (!wanted.length) return new Map();
+  const rows = await db
+    .select({ id: tenants.id, locationCode: tenants.locationCode })
+    .from(tenants)
+    .where(and(inArray(tenants.id, wanted), sql`${tenants.locationCode} is not null`));
+  return new Map(rows.map((t) => [t.id, t.locationCode!]));
+}

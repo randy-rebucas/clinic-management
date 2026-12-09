@@ -221,3 +221,22 @@ export async function guardianSignInRecordIds(guardianIds: unknown[], limit: num
     : [];
   return [...new Set([...direct.map((g) => g.id), ...linked.map((r) => r.id)])];
 }
+
+/** Active records among `recordIds`, optionally only those at `tenantId`. */
+export async function activeFamilyRecords(recordIds: unknown[], tenantId?: string, db: DbOrTx = getDb()): Promise<FamilyRecord[]> {
+  const wanted = ids(recordIds);
+  if (!wanted.length) return [];
+  return db
+    .select(familyColumns)
+    .from(patients)
+    .where(and(inArray(patients.id, wanted), eq(patients.active, true), tenantId ? patientInTenant(tenantId) : undefined))
+    .orderBy(asc(patients.id));
+}
+
+/** Whether any of `recordIds` lists a guardian. */
+export async function anyGuardianLinks(recordIds: unknown[], db: DbOrTx = getDb()): Promise<boolean> {
+  const wanted = ids(recordIds);
+  if (!wanted.length) return false;
+  const [row] = await db.select({ id: patientGuardians.id }).from(patientGuardians).where(inArray(patientGuardians.patientId, wanted)).limit(1);
+  return !!row;
+}

@@ -2,9 +2,8 @@ import 'server-only';
 import { randomInt } from 'crypto';
 import bcrypt from 'bcryptjs';
 import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import EmcrAccount from '@/models/EmcrAccount';
-import Patient from '@/models/Patient';
+import { clearEmcrAccountPassword, findEmcrAccountWithPassword, saveEmcrAccountPassword } from '@/lib/data/emcr-accounts';
+import { replacePatientPasswords } from '@/lib/data/patient-auth';
 import { dummyPasswordHash, revokeAllPatientAccess } from '@/app/api/patients/auth/shared';
 import { personRecordIds } from '@/lib/patient-family';
 import { findAccountForSession, forgetAccountCache, type EmcrAccountLean } from '@/lib/emcr/account';
@@ -55,27 +54,17 @@ export async function setAccountPassword(
   options: { phoneProven?: boolean } = {}
 ): Promise<void> {
   if (by === 'staff' && !tenantId) throw new Error('A staff-set password needs its clinic');
-  await connectDB();
-  const previous = await EmcrAccount.findById(accountId).select('+password').lean<{ password?: string } | null>();
-  await EmcrAccount.updateOne(
-    { _id: accountId },
-    {
-      $set: {
-        password: await bcrypt.hash(password, 12),
-        passwordSetAt: new Date(),
-        passwordSetBy: by,
-        mustChangePassword: by === 'staff',
-        ...(by === 'staff' ? { passwordTenantId: tenantId } : {}),
-      },
-      ...(by === 'user' && options.phoneProven ? { $unset: { passwordTenantId: 1 } } : {}),
-    }
-  );
+  const hadPassword = await saveEmcrAccountPassword(String(accountId), {
+    hash: await bcrypt.hash(password, 12),
+    by,
+    tenant: by === 'staff' ? String(tenantId) : options.phoneProven ? null : 'keep',
+  });
   // Changing or resetting a password ends the account's guardian sessions everywhere (a caller on
   // one is given a fresh one by the password route). A first password has no password-started
   // sessions to end, and app builds before 1.1.3 don't ask for a fresh pair: a guardian creating
   // their first password there must not be signed out. The holder's own sessions are rotated by
   // the callers.
-  if (previous?.password) await revokeEmcrAccountSessions(String(accountId));
+  if (hadPassword) await revokeEmcrAccountSessions(String(accountId));
   forgetAccountCache();
   await ensureLoginId(accountId, tenantId);
 }
@@ -102,13 +91,10 @@ export async function replaceRecordPasswords(
   options: { phoneProven: boolean; exceptId?: string }
 ): Promise<void> {
   const clinic = confinedToClinic(session, options.phoneProven);
-  const ids = (await personRecordIds(holderId)).filter((id) => String(id) !== options.exceptId);
+  const ids = (await personRecordIds(holderId)).map(String).filter((id) => id !== options.exceptId);
   if (!ids.length) return;
   const hashed = await bcrypt.hash(password, 12);
-  await Patient.updateMany(
-    { _id: { $in: ids }, password: { $exists: true }, ...(clinic ? { passwordTenantId: new Types.ObjectId(clinic) } : {}) },
-    options.phoneProven ? { $set: { password: hashed }, $unset: { passwordTenantId: 1 } } : { $set: { password: hashed } }
-  );
+  await replacePatientPasswords(ids, hashed, { onlyTenant: clinic, clearTenant: options.phoneProven });
 }
 
 /** End every session on the person's other records. The caller's own record is rotated separately. */
@@ -147,11 +133,7 @@ export async function applyPatientPasswordChange(
  * asks for a new password after this sign-in.
  */
 export async function cancelClinicPassword(accountId: Types.ObjectId | string): Promise<void> {
-  await connectDB();
-  await EmcrAccount.updateOne(
-    { _id: accountId },
-    { $unset: { password: 1, passwordSetAt: 1, passwordSetBy: 1, mustChangePassword: 1, passwordTenantId: 1 } }
-  );
+  await clearEmcrAccountPassword(String(accountId));
   // Every guardian session of the account ends here, not only those started with the clinic's
   // password (a token doesn't record how it began). It happens once: the clinic password is gone
   // afterwards. The caller's new session is issued after this, with the new version.
@@ -161,13 +143,12 @@ export async function cancelClinicPassword(accountId: Types.ObjectId | string): 
 
 /** Whether `password` is the account's. False when it has none. */
 export async function accountPasswordMatches(accountId: Types.ObjectId | string, password: string): Promise<boolean> {
-  await connectDB();
-  const account = await EmcrAccount.findById(accountId).select('+password').lean<{ password?: string } | null>();
-  if (!account?.password) {
+  const found = await findEmcrAccountWithPassword({ id: String(accountId) });
+  if (!found?.password) {
     await bcrypt.compare(password, dummyPasswordHash());
     return false;
   }
-  return bcrypt.compare(password, account.password);
+  return bcrypt.compare(password, found.password);
 }
 
 /**
@@ -178,15 +159,12 @@ export async function authenticateAccountPassword(
   login: { phone: string } | { loginId: string },
   password: string
 ): Promise<EmcrAccountLean | null> {
-  await connectDB();
-  const account = await EmcrAccount.findOne(login).select('+password').lean<(EmcrAccountLean & { password?: string }) | null>();
-  if (!account?.password) {
+  const found = await findEmcrAccountWithPassword(login);
+  if (!found?.password) {
     await bcrypt.compare(password, dummyPasswordHash());
     return null;
   }
-  if (!(await bcrypt.compare(password, account.password))) return null;
-  if (account.disabled) return null;
-  const { password: _hash, ...rest } = account;
-  void _hash;
-  return rest;
+  if (!(await bcrypt.compare(password, found.password))) return null;
+  if (found.account.disabled) return null;
+  return found.account;
 }

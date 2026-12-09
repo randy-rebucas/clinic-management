@@ -1,12 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import EmcrAccount from '@/models/EmcrAccount';
+import { findEmcrAccount } from '@/lib/data/emcr-accounts';
 import logger from '@/lib/logger';
 import { applyAuthRateLimits } from '@/lib/middleware/rate-limit';
 import { phoneRateKey } from '@/app/api/patients/auth/shared';
 import { accountSessionFields, accountView, consumeAccountOtp, otpFailure, recordTermsAccepted } from '@/lib/emcr/session';
 import { redeemInvite } from '@/lib/emcr/invite';
-import type { EmcrAccountLean } from '@/lib/emcr/account';
 import { inviteFailure, readInvite } from '../_shared';
 
 const MESSAGES = {
@@ -44,8 +42,7 @@ export async function POST(request: NextRequest) {
     }
 
     await recordTermsAccepted(result.accountId, body.termsAccepted);
-    await connectDB();
-    const account = await EmcrAccount.findById(result.accountId).lean<EmcrAccountLean | null>();
+    const account = await findEmcrAccount({ id: result.accountId });
     if (!account) return NextResponse.json({ success: false, error: 'Please try again.' }, { status: 500 });
     const [session, view] = await Promise.all([accountSessionFields(account), accountView(account)]);
     logger.info('eMCR invite redeemed', { inviteId: String(invite._id), accountId: String(account._id), mode: invite.mode });

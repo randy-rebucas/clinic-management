@@ -14,7 +14,7 @@ vi.mock('@/lib/data/patient-auth', () => ({
 }));
 vi.mock('@/models/MobileDevice', () => ({ default: { updateMany: vi.fn() } }));
 vi.mock('@/models/HealthSummaryShareLink', () => ({ default: { updateMany: vi.fn() } }));
-vi.mock('@/models/EmcrAccount', () => ({ default: { findById: vi.fn(), findByIdAndUpdate: vi.fn() } }));
+vi.mock('@/lib/data/emcr-accounts', () => ({ emcrAccountSessionRow: vi.fn(), bumpEmcrAccountSessionVersion: vi.fn() }));
 vi.mock('@/app/lib/refresh-tokens', () => ({ issueRefreshToken: vi.fn().mockResolvedValue('rt'), REFRESH_TOKEN_TTL_SECONDS: 60 }));
 
 import { SignJWT } from 'jose';
@@ -26,7 +26,7 @@ import {
   setPatientLoginQr,
 } from '@/lib/data/patient-auth';
 import HealthSummaryShareLink from '@/models/HealthSummaryShareLink';
-import EmcrAccount from '@/models/EmcrAccount';
+import { bumpEmcrAccountSessionVersion, emcrAccountSessionRow } from '@/lib/data/emcr-accounts';
 import { isFreshOtpSession, issuePatientToken, revokeEmcrAccountSessions, revokePatientToken, verifyPatientSession } from '@/app/lib/dal';
 import {
   authenticatePatientPassword,
@@ -95,7 +95,7 @@ describe('guardian sessions follow the eMCR account session version (av)', () =>
   beforeEach(() => vi.clearAllMocks());
   const ACC = '507f1f77bcf86cd799439077';
   const accountVersion = (sessionVersion: number) =>
-    vi.mocked(EmcrAccount.findById).mockReturnValue({ select: vi.fn().mockReturnValue(lean({ sessionVersion })) } as any);
+    vi.mocked(emcrAccountSessionRow).mockResolvedValue({ sessionVersion, disabled: null, mustChangePassword: null, passwordSetAt: null });
 
   it("ends guardian tokens on a bump, keeps the holder's own, and reads a token without av as 0", async () => {
     patientState({ active: true, sessionVersion: 2 });
@@ -111,14 +111,10 @@ describe('guardian sessions follow the eMCR account session version (av)', () =>
     expect(await verifyPatientSession(guardian)).toMatchObject({ rel: 'guardian', av: 0 });
     expect(await verifyPatientSession(legacy)).not.toBeNull();
 
-    vi.mocked(EmcrAccount.findByIdAndUpdate).mockReturnValue(lean({ sessionVersion: 1 }) as any);
-    vi.mocked(HealthSummaryShareLink.updateMany).mockClear();
-    await revokeEmcrAccountSessions(ACC);
-    // Share links made through the account (a family member's summary) end with its sessions.
-    const [shareFilter, shareUpdate] = vi.mocked(HealthSummaryShareLink.updateMany).mock.calls[0] as any[];
-    expect(String(shareFilter.account)).toBe(ACC);
-    expect(shareFilter).toMatchObject({ revokedAt: null, expiresAt: { $gt: expect.any(Date) } });
-    expect(shareUpdate).toEqual({ $set: { revokedAt: expect.any(Date) } });
+    vi.mocked(bumpEmcrAccountSessionVersion).mockResolvedValue(1);
+    // The bump also ends share links made through the account (integration test: emcr-accounts).
+    expect(await revokeEmcrAccountSessions(ACC)).toBe(1);
+    expect(bumpEmcrAccountSessionVersion).toHaveBeenCalledWith(ACC);
     accountVersion(1);
     expect(await verifyPatientSession(guardian)).toBeNull();
     expect(await verifyPatientSession(legacy)).toBeNull();

@@ -93,7 +93,7 @@ describe('redeemInvite', () => {
 
   it('guardian invite without own record: adds every child as a clinic dependent on the account', async () => {
     vi.mocked(Patient.find).mockReturnValue(selectLean([{ _id: CHILD, phone: PHONE }, { _id: SIBLING, phone: PHONE }]) as any);
-    const account = { _id: new Types.ObjectId(), phone: PHONE, dependents: [] };
+    const account = { _id: String(new Types.ObjectId()), phone: PHONE, dependents: [] };
     expect(await redeemInvite(invite(), account)).toEqual({ ok: true, accountId: account._id });
     const push = (vi.mocked(EmcrAccount.updateOne).mock.calls[0] as any[])[1];
     expect(push.$push.dependents.$each).toEqual([
@@ -104,15 +104,15 @@ describe('redeemInvite', () => {
 
   it('guardian invite with own record: links on the children’s records at this clinic', async () => {
     vi.mocked(Patient.find).mockReturnValue(selectLean([{ _id: CHILD, phone: PHONE }]) as any);
-    const account = { _id: new Types.ObjectId(), phone: PHONE, selfPatientId: PARENT };
+    const account = { _id: String(new Types.ObjectId()), phone: PHONE, selfPatientId: String(PARENT) };
     await redeemInvite(invite({ dependentIds: [] }), account);
-    expect(addClinicGuardian).toHaveBeenCalledWith({ dependentId: CHILD, guardianId: PARENT, tenantId: TENANT, relationship: 'child' });
+    expect(addClinicGuardian).toHaveBeenCalledWith({ dependentId: CHILD, guardianId: String(PARENT), tenantId: TENANT, relationship: 'child' });
     expect(EmcrAccount.updateOne).not.toHaveBeenCalled();
   });
 
   it('self invite: attaches the record as the holder', async () => {
     vi.mocked(Patient.find).mockReturnValue(selectLean([{ _id: PARENT, phone: '09171234567' }]) as any);
-    const account = { _id: new Types.ObjectId(), phone: PHONE };
+    const account = { _id: String(new Types.ObjectId()), phone: PHONE };
     expect(await redeemInvite(invite({ mode: 'self', patientId: PARENT, dependentIds: [] }), account)).toMatchObject({ ok: true });
     expect(linkRecordsByVerifiedPhone).toHaveBeenCalledTimes(1);
     vi.mocked(linkRecordsByVerifiedPhone).mockClear();
@@ -126,7 +126,7 @@ describe('redeemInvite', () => {
 
   it('self invite: refuses once the clinic changed the record’s phone', async () => {
     vi.mocked(Patient.find).mockReturnValue(selectLean([{ _id: PARENT, phone: '+639189999999' }]) as any);
-    const result = await redeemInvite(invite({ mode: 'self', patientId: PARENT }), { _id: new Types.ObjectId(), phone: PHONE });
+    const result = await redeemInvite(invite({ mode: 'self', patientId: PARENT }), { _id: String(new Types.ObjectId()), phone: PHONE });
     expect(result).toEqual({ ok: false, reason: 'record_changed' });
     expect(EmcrInvite.updateOne).not.toHaveBeenCalled();
   });
@@ -134,9 +134,9 @@ describe('redeemInvite', () => {
   it('self invite: refuses an account that already holds someone else', async () => {
     vi.mocked(Patient.find).mockReturnValue(selectLean([{ _id: PARENT, phone: PHONE }]) as any);
     const result = await redeemInvite(invite({ mode: 'self', patientId: PARENT }), {
-      _id: new Types.ObjectId(),
+      _id: String(new Types.ObjectId()),
       phone: PHONE,
-      selfPatientId: new Types.ObjectId(),
+      selfPatientId: String(new Types.ObjectId()),
     });
     expect(result).toEqual({ ok: false, reason: 'self_taken' });
   });
@@ -144,7 +144,7 @@ describe('redeemInvite', () => {
   it('spends the invite once', async () => {
     vi.mocked(Patient.find).mockReturnValue(selectLean([{ _id: CHILD, phone: PHONE }]) as any);
     vi.mocked(EmcrInvite.updateOne).mockResolvedValue({ modifiedCount: 0 } as any);
-    expect(await redeemInvite(invite(), { _id: new Types.ObjectId(), phone: PHONE })).toEqual({ ok: false, reason: 'used' });
+    expect(await redeemInvite(invite(), { _id: String(new Types.ObjectId()), phone: PHONE })).toEqual({ ok: false, reason: 'used' });
     expect(EmcrAccount.updateOne).not.toHaveBeenCalled();
   });
 });

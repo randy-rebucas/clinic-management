@@ -14,7 +14,8 @@ vi.mock('@/lib/api/tenant-session', () => ({
 }));
 vi.mock('@/models/Patient', () => ({ default: { findOne: vi.fn() } }));
 vi.mock('@/models/EmcrInvite', () => ({ default: {} }));
-vi.mock('@/models/EmcrAccount', () => ({ default: { findOne: vi.fn(), findOneAndUpdate: vi.fn(), findById: vi.fn() } }));
+vi.mock('@/lib/data/emcr-accounts', () => ({ findEmcrAccount: vi.fn(), ensureEmcrAccountByPhone: vi.fn(), anyEmcrDependentLink: vi.fn() }));
+vi.mock('@/lib/data/patient-family', () => ({ anyGuardianLinks: vi.fn() }));
 vi.mock('@/lib/patient-family', () => ({ FAMILY_RELATIONSHIPS: ['child'], isMinor: vi.fn(), personRecordIds: vi.fn() }));
 vi.mock('@/app/api/patients/auth/shared', () => ({ maskPhone: (p: string) => p, phoneVariants: (p: string) => [p] }));
 vi.mock('@/lib/emcr/login-id', () => ({ fullLoginId: () => null }));
@@ -33,7 +34,7 @@ vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
 
 import { Types } from 'mongoose';
 import Patient from '@/models/Patient';
-import EmcrAccount from '@/models/EmcrAccount';
+import { ensureEmcrAccountByPhone, findEmcrAccount } from '@/lib/data/emcr-accounts';
 import { requireTenantSession } from '@/lib/api/tenant-session';
 import { redeemInvite, revokeInvites } from '@/lib/emcr/invite';
 import { setAccountPassword } from '@/lib/emcr/password';
@@ -42,7 +43,7 @@ import { POST } from '@/app/api/patients/[id]/app-invite/route';
 const CLINIC_A = new Types.ObjectId();
 const CLINIC_B = new Types.ObjectId();
 const PATIENT = new Types.ObjectId();
-const ACCOUNT = new Types.ObjectId();
+const ACCOUNT = String(new Types.ObjectId());
 const PHONE = '+639171234567';
 
 const lean = (value: unknown) => ({ lean: vi.fn().mockResolvedValue(value) });
@@ -69,12 +70,14 @@ describe('POST /api/patients/[id]/app-invite with a temporary password', () => {
     } as any);
     const patient = { _id: PATIENT, firstName: 'A', phone: PHONE, active: true };
     vi.mocked(Patient.findOne).mockReturnValue({ ...selectLean(patient), ...lean(patient) } as any);
-    vi.mocked(EmcrAccount.findOneAndUpdate).mockReturnValue(lean({ _id: ACCOUNT, phone: PHONE }) as any);
-    vi.mocked(EmcrAccount.findById).mockReturnValue(selectLean({ loginId: 'x' }) as any);
+    vi.mocked(ensureEmcrAccountByPhone).mockResolvedValue({ _id: ACCOUNT, phone: PHONE });
     vi.mocked(redeemInvite).mockResolvedValue({ ok: true, accountId: ACCOUNT });
   });
 
-  const existing = (account: unknown) => vi.mocked(EmcrAccount.findOne).mockReturnValue(lean(account) as any);
+  /** findEmcrAccount({ phone }) answers `account`; the login-ID read after the password answers one with an ID. */
+  const existing = (account: unknown) =>
+    vi.mocked(findEmcrAccount).mockImplementation((async (by: { phone?: string }) =>
+      by.phone ? account : { _id: ACCOUNT, loginId: 'x' }) as any);
 
   it('starts a new account tied to this clinic, without phone-proven linking', async () => {
     existing(null);

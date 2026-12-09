@@ -5,7 +5,7 @@ vi.mock('server-only', () => ({}));
 vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), info: vi.fn(), warn: vi.fn() } }));
 vi.mock('@/lib/middleware/rate-limit', () => ({ applyRateLimit: vi.fn().mockResolvedValue(null), rateLimiters: { authAccount: {} } }));
-vi.mock('@/models/EmcrAccount', () => ({ default: { findById: vi.fn() } }));
+vi.mock('@/lib/data/emcr-accounts', () => ({ findEmcrAccount: vi.fn() }));
 vi.mock('@/app/lib/patient-auth', () => ({ verifyPatientAuth: vi.fn(), patientAuthError: vi.fn() }));
 vi.mock('@/app/lib/dal', () => ({
   isFreshOtpSession: vi.fn(),
@@ -15,7 +15,7 @@ vi.mock('@/app/lib/dal', () => ({
   PATIENT_TOKEN_TTL_SECONDS: 60,
 }));
 vi.mock('@/app/lib/refresh-tokens', () => ({ issueRefreshToken: vi.fn().mockResolvedValue('guardian-refresh'), REFRESH_TOKEN_TTL_SECONDS: 60 }));
-vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn() } }));
+vi.mock('@/lib/data/patient-auth', () => ({ getSignInPatient: vi.fn() }));
 vi.mock('@/lib/emcr/account', () => ({ findAccountForSession: vi.fn() }));
 vi.mock('@/lib/emcr/session', () => ({ accountView: vi.fn().mockResolvedValue({ id: 'view' }) }));
 vi.mock('@/lib/emcr/password', () => ({
@@ -33,11 +33,11 @@ vi.mock('@/app/api/patients/auth/shared', () => ({
   })),
 }));
 
-import EmcrAccount from '@/models/EmcrAccount';
+import { findEmcrAccount } from '@/lib/data/emcr-accounts';
 import { verifyPatientAuth } from '@/app/lib/patient-auth';
 import { isFreshOtpSession, issuePatientToken } from '@/app/lib/dal';
 import { issueRefreshToken } from '@/app/lib/refresh-tokens';
-import Patient from '@/models/Patient';
+import { getSignInPatient } from '@/lib/data/patient-auth';
 import { findAccountForSession } from '@/lib/emcr/account';
 import { accountPasswordMatches, passwordProblem, replaceRecordPasswords, signOutOtherRecords } from '@/lib/emcr/password';
 import { accountView } from '@/lib/emcr/session';
@@ -58,7 +58,7 @@ const account = (extra: Record<string, unknown> = {}) =>
 describe('POST /api/emcr/account/password', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(EmcrAccount.findById).mockReturnValue({ lean: vi.fn().mockResolvedValue({ _id: 'acc' }) } as any);
+    vi.mocked(findEmcrAccount).mockResolvedValue({ _id: 'acc' });
     vi.mocked(isFreshOtpSession).mockReturnValue(false);
     vi.mocked(accountPasswordMatches).mockResolvedValue(true);
     vi.mocked(passwordProblem).mockReturnValue(null);
@@ -98,7 +98,7 @@ describe('POST /api/emcr/account/password', () => {
   it('never rotates a guardian-only session: it sits on a record it only manages', async () => {
     as({ rel: 'guardian', acc: 'acc' });
     account({ passwordSetAt: new Date(), selfPatientId: undefined });
-    vi.mocked(Patient.findById).mockReturnValue({ select: vi.fn().mockResolvedValue({ _id: PATIENT, sessionVersion: 2 }) } as any);
+    vi.mocked(getSignInPatient).mockResolvedValue({ _id: PATIENT, sessionVersion: 2 } as any);
     const res = await call({ currentPassword: 'old-password', rotate: true });
     expect(res.status).toBe(200);
     expect(rotatePatientSessionAfterPasswordChange).not.toHaveBeenCalled();

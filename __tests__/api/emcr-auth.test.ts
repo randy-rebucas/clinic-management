@@ -16,7 +16,8 @@ vi.mock('@/lib/data/patient-auth', () => ({
 }));
 vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn(), find: vi.fn(), updateOne: vi.fn().mockResolvedValue({ modifiedCount: 1 }) } }));
 vi.mock('@/models/Tenant', () => ({ default: { findOne: vi.fn(), find: vi.fn() } }));
-vi.mock('@/models/EmcrAccount', () => ({ default: { findById: vi.fn() } }));
+vi.mock('@/lib/data/emcr-accounts', () => ({ findEmcrAccount: vi.fn(), emcrAccountSessionRow: vi.fn() }));
+vi.mock('@/lib/data/patient-family', () => ({ activeFamilyRecords: vi.fn() }));
 vi.mock('@/models/EmcrAccessRequest', () => ({ default: { updateOne: vi.fn() } }));
 vi.mock('@/lib/emcr/notify', () => ({ sendSignInInstructions: vi.fn() }));
 vi.mock('@/lib/middleware/rate-limit', () => ({
@@ -32,7 +33,8 @@ vi.mock('@/lib/patient-family', async () => {
 import { Types } from 'mongoose';
 import Patient from '@/models/Patient';
 import Tenant from '@/models/Tenant';
-import EmcrAccount from '@/models/EmcrAccount';
+import { emcrAccountSessionRow, findEmcrAccount } from '@/lib/data/emcr-accounts';
+import { activeFamilyRecords } from '@/lib/data/patient-family';
 import EmcrAccessRequest from '@/models/EmcrAccessRequest';
 import { sendSignInInstructions } from '@/lib/emcr/notify';
 import { issuePatientToken, verifyPatientSession } from '@/app/lib/dal';
@@ -49,19 +51,23 @@ const subject = { _id: CHILD, patientCode: 'P-1', email: 'c@x.y', sessionVersion
 
 const selectLean = (value: unknown) => ({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(value) }) });
 
-/** Patient.findById: session state for any id; Patient.find: the minors' birth dates. */
+/** Patient.findById: session state for any id; activeFamilyRecords: the minors' birth dates. */
 function patients() {
   vi.mocked(Patient.findById).mockImplementation((() => selectLean({ active: true, sessionVersion: 0 })) as any);
-  vi.mocked(Patient.find).mockReturnValue(
-    selectLean([
-      { _id: new Types.ObjectId(CHILD), dateOfBirth: new Date('2016-01-01') },
-      { _id: new Types.ObjectId(SIBLING), dateOfBirth: new Date('2018-01-01') },
-    ]) as any
-  );
+  vi.mocked(activeFamilyRecords).mockResolvedValue([
+    { _id: CHILD, dateOfBirth: new Date('2016-01-01') },
+    { _id: SIBLING, dateOfBirth: new Date('2018-01-01') },
+  ] as any);
 }
 
-function account(value: unknown) {
-  vi.mocked(EmcrAccount.findById).mockReturnValue(selectLean(value) as any);
+function account(value: { disabled?: boolean } & Record<string, unknown>) {
+  vi.mocked(findEmcrAccount).mockResolvedValue(value as any);
+  vi.mocked(emcrAccountSessionRow).mockResolvedValue({
+    sessionVersion: 0,
+    disabled: value.disabled ?? null,
+    mustChangePassword: null,
+    passwordSetAt: null,
+  });
 }
 
 function request(token: string, profile?: string) {
@@ -100,8 +106,8 @@ describe('guardian-only sessions', () => {
   const links = {
     _id: ACCOUNT,
     dependents: [
-      { patientId: new Types.ObjectId(CHILD), source: 'phone_dob' },
-      { patientId: new Types.ObjectId(SIBLING), source: 'phone_dob' },
+      { patientId: CHILD, source: 'phone_dob' },
+      { patientId: SIBLING, source: 'phone_dob' },
     ],
   };
 

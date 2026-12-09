@@ -6,16 +6,21 @@ vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 // Every record is active at session version 0 (the subject's tokens carry pv 0).
 vi.mock('@/lib/data/patient-auth', () => ({
   patientSessionState: vi.fn(async () => ({ active: true, sessionVersion: 0, revoked: [] })),
+  getSignInPatient: vi.fn(),
 }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), info: vi.fn(), warn: vi.fn() } }));
 vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn(), find: vi.fn() } }));
-vi.mock('@/models/EmcrAccount', () => ({ default: { findById: vi.fn(), findOne: vi.fn() } }));
-vi.mock('@/models/EmcrAccessRequest', () => ({ default: { countDocuments: vi.fn().mockResolvedValue(0) } }));
+vi.mock('@/lib/data/emcr-accounts', () => ({
+  emcrAccountSessionRow: vi.fn(),
+  findEmcrAccount: vi.fn(),
+  pendingEmcrAccessRequests: vi.fn().mockResolvedValue(0),
+}));
 vi.mock('@/app/lib/refresh-tokens', () => ({ issueRefreshToken: vi.fn().mockResolvedValue('rt'), REFRESH_TOKEN_TTL_SECONDS: 60 }));
 
 import { decodeJwt } from 'jose';
 import Patient from '@/models/Patient';
-import EmcrAccount from '@/models/EmcrAccount';
+import { emcrAccountSessionRow, findEmcrAccount } from '@/lib/data/emcr-accounts';
+import { getSignInPatient } from '@/lib/data/patient-auth';
 import { issuePatientToken, verifyPatientSession } from '@/app/lib/dal';
 import { issueRefreshToken } from '@/app/lib/refresh-tokens';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
@@ -57,7 +62,14 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(Patient.findById).mockImplementation((() =>
     chain({ ...subject, active: true, phone: PHONE, firstName: 'Ana', lastName: 'Cruz' })) as any);
-  vi.mocked(EmcrAccount.findById).mockImplementation((() => chain({ ...tempAccount, sessionVersion: 0 })) as any);
+  vi.mocked(getSignInPatient).mockResolvedValue({ ...subject, active: true, phone: PHONE, firstName: 'Ana', lastName: 'Cruz' } as any);
+  vi.mocked(findEmcrAccount).mockResolvedValue({ ...tempAccount, sessionVersion: 0 });
+  vi.mocked(emcrAccountSessionRow).mockResolvedValue({
+    sessionVersion: 0,
+    disabled: null,
+    mustChangePassword: true,
+    passwordSetAt: tempAccount.passwordSetAt,
+  });
 });
 
 describe('pending password change claim (pwc)', () => {

@@ -4,8 +4,6 @@ import { createHmac } from 'crypto';
 import { SignJWT, jwtVerify, JWTPayload } from 'jose';
 import { cookies } from 'next/headers';
 import type { NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
 import {
   addRevokedUserSession,
   bumpUserSessionVersion,
@@ -675,11 +673,8 @@ const emcrAccountCache = new Map<string, { state: EmcrAccountState; expires: num
 async function loadEmcrAccountState(accountId: string, options: { fresh?: boolean } = {}): Promise<EmcrAccountState> {
   const cached = emcrAccountCache.get(accountId);
   if (!options.fresh && cached && cached.expires > Date.now()) return cached.state;
-  await connectDB();
-  const EmcrAccount = (await import('@/models/EmcrAccount')).default;
-  const account = await EmcrAccount.findById(accountId)
-    .select('disabled sessionVersion')
-    .lean<{ disabled?: boolean; sessionVersion?: number } | null>();
+  const { emcrAccountSessionRow } = await import('@/lib/data/emcr-accounts');
+  const account = await emcrAccountSessionRow(accountId);
   const state = { ok: !!account && !account.disabled, sessionVersion: account?.sessionVersion ?? 0 };
   emcrAccountCache.set(accountId, { state, expires: Date.now() + SESSION_CHECK_TTL_MS });
   if (emcrAccountCache.size > 5000) {
@@ -696,11 +691,8 @@ async function loadEmcrAccountState(accountId: string, options: { fresh?: boolea
  * password) or no account.
  */
 export async function emcrAccountPasswordChange(accountId: string): Promise<'pending' | 'done' | 'gone'> {
-  await connectDB();
-  const EmcrAccount = (await import('@/models/EmcrAccount')).default;
-  const account = await EmcrAccount.findById(accountId)
-    .select('mustChangePassword passwordSetAt disabled')
-    .lean<{ mustChangePassword?: boolean; passwordSetAt?: Date; disabled?: boolean } | null>();
+  const { emcrAccountSessionRow } = await import('@/lib/data/emcr-accounts');
+  const account = await emcrAccountSessionRow(accountId);
   if (!account || account.disabled || !account.passwordSetAt) return 'gone';
   return account.mustChangePassword ? 'pending' : 'done';
 }
@@ -715,9 +707,8 @@ export async function emcrAccountRefreshState(accountId: string): Promise<EmcrAc
 
 /** The account's current session version, read fresh (for issuing tokens; never cached). */
 export async function emcrAccountSessionVersion(accountId: string): Promise<number> {
-  await connectDB();
-  const EmcrAccount = (await import('@/models/EmcrAccount')).default;
-  const account = await EmcrAccount.findById(accountId).select('sessionVersion').lean<{ sessionVersion?: number } | null>();
+  const { emcrAccountSessionRow } = await import('@/lib/data/emcr-accounts');
+  const account = await emcrAccountSessionRow(accountId);
   return account?.sessionVersion ?? 0;
 }
 
@@ -727,25 +718,12 @@ export async function emcrAccountSessionVersion(accountId: string): Promise<numb
  * Patient.sessionVersion bumps of those flows never reach them. Returns the new version.
  */
 export async function revokeEmcrAccountSessions(accountId: string): Promise<number> {
-  await connectDB();
-  const EmcrAccount = (await import('@/models/EmcrAccount')).default;
-  const updated = await EmcrAccount.findByIdAndUpdate(
-    accountId,
-    { $inc: { sessionVersion: 1 } },
-    { new: true, projection: { sessionVersion: 1 } }
-  ).lean<{ sessionVersion?: number } | null>();
+  // Also revokes the live share links made through this account (a family member's summary),
+  // as a patient's own links end in revokeAllPatientAccess.
+  const { bumpEmcrAccountSessionVersion } = await import('@/lib/data/emcr-accounts');
+  const version = await bumpEmcrAccountSessionVersion(String(accountId));
   emcrAccountCache.delete(String(accountId));
-  // Share links made through this account (a family member's summary) end with its sessions,
-  // as a patient's own links do in revokeAllPatientAccess.
-  if (Types.ObjectId.isValid(accountId)) {
-    const HealthSummaryShareLink = (await import('@/models/HealthSummaryShareLink')).default;
-    const now = new Date();
-    await HealthSummaryShareLink.updateMany(
-      { account: new Types.ObjectId(accountId), revokedAt: null, expiresAt: { $gt: now } },
-      { $set: { revokedAt: now } }
-    );
-  }
-  return updated?.sessionVersion ?? 0;
+  return version;
 }
 
 /** Invalidate every patient token issued so far (e.g. after a password change). Returns the new version. */

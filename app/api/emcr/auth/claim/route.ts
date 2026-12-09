@@ -1,13 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import EmcrAccount from '@/models/EmcrAccount';
+import { findEmcrAccount } from '@/lib/data/emcr-accounts';
 import logger from '@/lib/logger';
 import { applyAuthRateLimits, applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { FAMILY_RELATIONSHIPS } from '@/lib/patient-family';
 import { claimProfile, readClaimToken } from '@/lib/emcr/claim';
 import { accountSessionFields, accountView } from '@/lib/emcr/session';
-import type { EmcrAccountLean } from '@/lib/emcr/account';
 
 const ClaimSchema = z
   .object({
@@ -75,8 +73,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: false, code: result.status.toUpperCase(), error: MESSAGES[result.status] }, { status: 400 });
     }
 
-    await connectDB();
-    const account = await EmcrAccount.findById(proof.accountId).lean<EmcrAccountLean | null>();
+    const account = await findEmcrAccount({ id: String(proof.accountId) });
     if (!account) return NextResponse.json({ success: false, code: 'CLAIM_EXPIRED', error: 'Please sign in again.' }, { status: 401 });
     const [session, view] = await Promise.all([accountSessionFields(account), accountView(account)]);
     logger.info('eMCR profile claim', { accountId: proof.accountId, status: result.status, relation: body.relation });

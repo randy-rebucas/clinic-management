@@ -109,7 +109,7 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 
 ### Behavior changes in the sign-in port
 - None intended. A `tenantId` in a sign-in body is compared in lower case; a token whose `patientId` isn't an id is refused before any lookup (Mongo threw a CastError, which ended the same way).
-- **Must move together before cutover:** the eMCR account sign-in (`lib/emcr/session.ts`, `lib/emcr/account.ts`, `lib/emcr/password.ts`, `app/api/emcr/account/password`) still reads the patient's session version from Mongo when it issues tokens, and the patient app `me` route reads `hasPassword` from Mongo. They move with the eMCR account part, next.
+- **Must move together before cutover:** the patient app `me` route reads `hasPassword` from Mongo (moves with `me/*`). The eMCR account sign-in now reads the session version from Postgres.
 
 - **Phone codes** (`lib/otp.ts`, storage in `lib/data/otp-challenges.ts`, `otp_challenges`): every flow's codes (patient, eMCR, public booking and registration, rep sign-up and sign-in). The provider logic (Twilio Verify or a local hash) is unchanged; only storage moved. The attempt count is raised under a row lock, so parallel guesses still can't pass the limit, and a right code is spent once (delete only if no other attempt has counted since).
   - No comparison on the copy: challenges live 10 minutes and nothing reads old ones.
@@ -127,6 +127,16 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - Guardian links on a record are read in the order they were added (`added_at`, then id); Mongo used array order, which was the same thing.
 - A staff link's `addedBy` that isn't an id is stored as null (it was dropped before too).
 
+- **eMCR accounts, part 1: the account core** (`lib/data/emcr-accounts.ts`, `emcr_accounts`, `emcr_account_dependents`): `lib/emcr/account.ts` (account lookups, dependents and who they open, attachSelf with the merge of a password-made account, the session subject), `session.ts` (phone-code sign-in, terms, the account view), `password.ts` (account password, the person's other patient passwords, clinic tie), `login-id.ts`, and the account half of `app/lib/dal.ts` (state, password-change check, session version, sign-out everywhere). `app/lib/dal.ts` no longer imports Mongo.
+  - Routes: `emcr/account/password` (also the guardian session reissue, which read the patient's session version from Mongo), the account reads in `emcr/auth/claim` and `emcr/invite/redeem`, the account-dependent removal in `me/family/[id]`, and the account parts of `[id]/app-invite`.
+  - **Check on the copied data:** the 5 local accounts read the same, and the session subject matches for the 3 with a holder record (13 checks). No local account has dependents or a password, so `emcr-accounts.int.test.ts` is the real check.
+  - **Fixed on the way:** a `Date` inside a raw `sql` template isn't serialized by postgres.js (it throws); use the `gt()`/`lt()` helpers or `.toISOString()`.
+
+### Behavior changes in the eMCR account port
+- **Merging accounts** (attachSelf, a password-made account folded into the phone account) now moves the invites, access requests, activation codes and share links that named the folded account to the surviving one. Mongo left them pointing at a deleted account; the foreign keys don't allow that.
+- `revokeEmcrAccountSessions` revokes the account's share links in Postgres. Share links are still written to Mongo until they move (next part); before cutover the two don't meet.
+- `consumeOtp`, the account reads and `redeemInvite` return ids as strings.
+
 ## Still on Mongo in these files
 - `app/lib/dal.ts`: the patient and eMCR session functions (Patient, EmcrAccount, HealthSummaryShareLink). They move with the patients domain.
 - `lib/audit-log.ts`, `lib/audit-log-query.ts`, `lib/audit-archive.ts`, and `lib/account.ts` `loadAccountActivity` (audit reads). They move with platform.
@@ -138,7 +148,7 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - Specialty reads in `app/api/patients/_lib/doctor-summary.ts`, `app/api/patients/me/referrals/_lib/referral-view.ts`, `app/api/referrals/form-context`, `lib/appointments-page.ts`, `lib/clinic-website.ts` and `lib/referral-letter.ts`.
 
 ## Next
-- **Patients, next parts:** eMCR accounts (`lib/emcr/*`, `app/api/emcr/*`, the EmcrAccount half of `app/lib/dal.ts`, EmcrInvite; it needs the activation codes and voucher batches of `lib/emcr/activation.ts` and `vouchers.ts`), then mobile devices and health-summary share links (the rest of `revokeAllPatientAccess`, `lib/push-notifications.ts`, `lib/health-summary-share.ts`), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
+- **Patients, next parts:** eMCR part 2, activation codes and voucher batches (`lib/emcr/activation.ts`, `vouchers.ts`, `emcr/activation/redeem`, `platform/emcr-accounts`, `lib/automations/emcr-renewal.ts`); part 3, claims, invites and access requests (`lib/emcr/claim.ts`, `invite.ts`, `emcr/invite/*`, `emcr/access-requests`, `emcr-requests/*`, the rest of `[id]/app-invite`); then mobile devices and health-summary share links (the rest of `revokeAllPatientAccess`, `lib/push-notifications.ts`, `lib/health-summary-share.ts`), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
 - `models/staff-user-link.ts` is still used by the Doctor and Admin models (seed scripts) and the rep app sign-up (`INITIAL_PASSWORD_LOCAL`). Remove it when the reps domain moves.
 - `user_permissions.permission_id` has no ON DELETE CASCADE (see the roles port).
 - **Cleanup cron** for the tables whose Mongo TTL index is gone (the `// TTL:` comments in `lib/db/schema`), starting with `refresh_tokens` and `otp_challenges`.
