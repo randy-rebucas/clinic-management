@@ -93,6 +93,12 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - **Bad dates** in an edit or registration get a 400 naming the field; a blank birth date gets "Invalid patient data" (NOT NULL), as Mongoose's validator did.
 - **Codes:** a skipped legacy code stays used (the counter isn't rolled back), as with Mongo.
 
+- **Mobile refresh tokens** (`app/lib/refresh-tokens.ts`, `refresh_tokens`): issue, spend (single use, 60 s grace for a lost reply, reuse revokes the family), sign-out and the subject lookup, for both patients and reps. The module keeps its API; only its storage changed.
+
+### Behavior changes in the refresh-token port
+- **Expired rows are no longer removed by the database.** Mongo's TTL index deleted them; `refresh_tokens` waits for the cleanup cron (`delete where expires_at < now()`, see "Next"). Expired rows are already refused by every query, so this only affects table size.
+- A subject that isn't a 24-hex id is refused with an error at issue, as `new Types.ObjectId` threw before.
+
 ## Still on Mongo in these files
 - `app/lib/dal.ts`: the patient and eMCR session functions (Patient, EmcrAccount, HealthSummaryShareLink). They move with the patients domain.
 - `lib/audit-log.ts`, `lib/audit-log-query.ts`, `lib/audit-archive.ts`, and `lib/account.ts` `loadAccountActivity` (audit reads). They move with platform.
@@ -107,3 +113,4 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - **Patients, next parts:** patient sign-in and sessions (`app/lib/dal.ts` patient half, `app/api/patients/auth/*`, EmcrAccount, HealthSummaryShareLink, MobileDevice), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
 - `models/staff-user-link.ts` is still used by the Doctor and Admin models (seed scripts) and the rep app sign-up (`INITIAL_PASSWORD_LOCAL`). Remove it when the reps domain moves.
 - `user_permissions.permission_id` has no ON DELETE CASCADE (see the roles port).
+- **Cleanup cron** for the tables whose Mongo TTL index is gone (the `// TTL:` comments in `lib/db/schema`), starting with `refresh_tokens`.

@@ -8,17 +8,13 @@ vi.mock('@/models/Patient', () => ({
 vi.mock('@/models/MobileDevice', () => ({ default: { updateMany: vi.fn() } }));
 vi.mock('@/models/HealthSummaryShareLink', () => ({ default: { updateMany: vi.fn() } }));
 vi.mock('@/models/EmcrAccount', () => ({ default: { findById: vi.fn(), findByIdAndUpdate: vi.fn() } }));
-vi.mock('@/models/RefreshToken', () => ({
-  default: { create: vi.fn(), findOneAndUpdate: vi.fn(), findOne: vi.fn(), updateMany: vi.fn() },
-}));
+vi.mock('@/app/lib/refresh-tokens', () => ({ issueRefreshToken: vi.fn().mockResolvedValue('rt'), REFRESH_TOKEN_TTL_SECONDS: 60 }));
 
 import { SignJWT } from 'jose';
 import Patient from '@/models/Patient';
-import RefreshToken from '@/models/RefreshToken';
 import HealthSummaryShareLink from '@/models/HealthSummaryShareLink';
 import EmcrAccount from '@/models/EmcrAccount';
 import { isFreshOtpSession, issuePatientToken, revokeEmcrAccountSessions, revokePatientToken, verifyPatientSession } from '@/app/lib/dal';
-import { consumeRefreshToken, issueRefreshToken } from '@/app/lib/refresh-tokens';
 import {
   authenticatePatientPassword,
   hashLoginQrToken,
@@ -129,26 +125,7 @@ describe('guardian sessions follow the eMCR account session version (av)', () =>
   });
 });
 
-describe('refresh tokens carry the clinic scope', () => {
-  beforeEach(() => vi.clearAllMocks());
-
-  it('stores tid on the row and returns it when spent', async () => {
-    await issueRefreshToken('patient', PATIENT_ID, 1, 'fam', { tid: TENANT_A });
-    const row = vi.mocked(RefreshToken.create).mock.calls[0][0] as any;
-    expect(String(row.scopeTenantId)).toBe(TENANT_A);
-
-    vi.mocked(RefreshToken.findOneAndUpdate).mockReturnValue(
-      lean({ subjectId: PATIENT_ID, sessionVersion: 1, family: 'fam', scopeTenantId: TENANT_A }) as any
-    );
-    const consumed = await consumeRefreshToken('a'.repeat(43), 'patient');
-    expect(consumed).toEqual({ ok: true, value: { subjectId: PATIENT_ID, sessionVersion: 1, family: 'fam', tid: TENANT_A } });
-  });
-
-  it('unscoped rows have no tid', async () => {
-    await issueRefreshToken('patient', PATIENT_ID, 1);
-    expect((vi.mocked(RefreshToken.create).mock.calls[0][0] as any).scopeTenantId).toBeUndefined();
-  });
-});
+// The refresh-token scope (tid, acc, rel, av, pwc) round trip: __tests__/integration/refresh-tokens.int.test.ts.
 
 describe('login QR', () => {
   beforeEach(() => vi.clearAllMocks());

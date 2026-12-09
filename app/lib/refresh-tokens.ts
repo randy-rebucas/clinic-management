@@ -1,8 +1,9 @@
 import 'server-only';
 import { createHash, randomBytes, randomUUID } from 'crypto';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import RefreshToken from '@/models/RefreshToken';
+import { and, eq, gt, isNotNull, isNull } from 'drizzle-orm';
+import { getDb } from '@/lib/db';
+import { isHexId, newId } from '@/lib/db/ids';
+import { refreshTokens } from '@/lib/db/schema';
 
 /** Refresh tokens live 60 days; each use rotates to a fresh 60-day token. */
 export const REFRESH_TOKEN_TTL_SECONDS = 60 * 24 * 60 * 60;
@@ -28,24 +29,27 @@ function hashToken(token: string): string {
  */
 export async function issueRefreshToken(
   subjectType: RefreshSubjectType,
-  subjectId: string | Types.ObjectId,
+  subjectId: string | { toString(): string },
   sessionVersion: number,
   family: string = randomUUID(),
   scope: { tid?: string | null; acc?: string | null; rel?: 'guardian' | null; av?: number; pwc?: boolean } = {}
 ): Promise<string> {
-  await connectDB();
+  const subject = String(subjectId);
+  if (!isHexId(subject)) throw new Error('Refresh token subject must be a 24-hex id');
   const token = randomBytes(32).toString('base64url');
-  await RefreshToken.create({
+  const acc = scope.acc ? String(scope.acc) : null;
+  await getDb().insert(refreshTokens).values({
+    id: newId(),
     tokenHash: hashToken(token),
     family,
     subjectType,
-    subjectId: new Types.ObjectId(String(subjectId)),
+    subjectId: subject,
     sessionVersion,
-    ...(scope.tid ? { scopeTenantId: new Types.ObjectId(String(scope.tid)) } : {}),
-    ...(scope.acc ? { scopeAccountId: new Types.ObjectId(String(scope.acc)) } : {}),
-    ...(scope.acc && scope.rel === 'guardian' ? { scopeRel: 'guardian' } : {}),
-    ...(scope.acc && typeof scope.av === 'number' ? { scopeAccountVersion: scope.av } : {}),
-    ...(scope.acc && scope.pwc ? { scopePasswordChange: true } : {}),
+    scopeTenantId: scope.tid ? String(scope.tid) : null,
+    scopeAccountId: acc,
+    scopeRel: acc && scope.rel === 'guardian' ? 'guardian' : null,
+    scopeAccountVersion: acc && typeof scope.av === 'number' ? scope.av : null,
+    scopePasswordChange: acc && scope.pwc ? true : null,
     expiresAt: new Date(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000),
   });
   return token;
@@ -83,33 +87,33 @@ export async function consumeRefreshToken(
   if (typeof rawToken !== 'string' || !TOKEN_FORMAT.test(rawToken)) {
     return { ok: false, code: 'REFRESH_INVALID' };
   }
-  await connectDB();
+  const db = getDb();
   const tokenHash = hashToken(rawToken);
   const now = new Date();
+  const byToken = and(eq(refreshTokens.tokenHash, tokenHash), eq(refreshTokens.subjectType, subjectType));
 
-  const row = await RefreshToken.findOneAndUpdate(
-    { tokenHash, subjectType, usedAt: null, revokedAt: null, expiresAt: { $gt: now } },
-    { $set: { usedAt: now } },
-    { new: true }
-  ).lean<RefreshTokenRow | null>();
-
+  const [row] = await db
+    .update(refreshTokens)
+    .set({ usedAt: now })
+    .where(and(byToken, isNull(refreshTokens.usedAt), isNull(refreshTokens.revokedAt), gt(refreshTokens.expiresAt, now)))
+    .returning();
   if (row) return { ok: true, value: consumedValue(row) };
 
-  const spent = await RefreshToken.findOne({ tokenHash, subjectType, usedAt: { $ne: null } })
-    .select('family usedAt revokedAt expiresAt subjectId sessionVersion scopeTenantId scopeAccountId scopeRel scopeAccountVersion scopePasswordChange')
-    .lean<(RefreshTokenRow & { usedAt?: Date; revokedAt?: Date; expiresAt?: Date }) | null>();
+  const [spent] = await db.select().from(refreshTokens).where(and(byToken, isNotNull(refreshTokens.usedAt)));
   if (spent) {
     // The app lost the reply to its last refresh (dropped connection, app killed before it
     // saved) and is retrying with the token it still holds. Within the grace period that isn't
     // theft: cancel the successor it never received and let it rotate again.
     const withinGrace =
       !spent.revokedAt &&
-      spent.usedAt instanceof Date &&
+      !!spent.usedAt &&
       now.getTime() - spent.usedAt.getTime() < REFRESH_REUSE_GRACE_MS &&
-      spent.expiresAt instanceof Date &&
       spent.expiresAt > now;
     if (withinGrace) {
-      await RefreshToken.updateMany({ family: spent.family, usedAt: null, revokedAt: null }, { $set: { revokedAt: now } });
+      await db
+        .update(refreshTokens)
+        .set({ revokedAt: now })
+        .where(and(eq(refreshTokens.family, spent.family), isNull(refreshTokens.usedAt), isNull(refreshTokens.revokedAt)));
       return { ok: true, value: consumedValue(spent) };
     }
     await revokeRefreshFamily(spent.family);
@@ -118,32 +122,25 @@ export async function consumeRefreshToken(
   return { ok: false, code: 'REFRESH_INVALID' };
 }
 
-type RefreshTokenRow = {
-  subjectId: Types.ObjectId;
-  sessionVersion?: number;
-  family: string;
-  scopeTenantId?: Types.ObjectId;
-  scopeAccountId?: Types.ObjectId;
-  scopeRel?: 'guardian';
-  scopeAccountVersion?: number;
-  scopePasswordChange?: boolean;
-};
+type RefreshTokenRow = typeof refreshTokens.$inferSelect;
 
 function consumedValue(row: RefreshTokenRow): ConsumedRefreshToken {
   return {
-    subjectId: row.subjectId.toString(),
+    subjectId: row.subjectId,
     sessionVersion: row.sessionVersion ?? 0,
     family: row.family,
-    ...(row.scopeTenantId ? { tid: row.scopeTenantId.toString() } : {}),
-    ...(row.scopeAccountId ? { acc: row.scopeAccountId.toString(), av: row.scopeAccountVersion ?? 0 } : {}),
+    ...(row.scopeTenantId ? { tid: row.scopeTenantId } : {}),
+    ...(row.scopeAccountId ? { acc: row.scopeAccountId, av: row.scopeAccountVersion ?? 0 } : {}),
     ...(row.scopeAccountId && row.scopeRel === 'guardian' ? { rel: 'guardian' as const } : {}),
     ...(row.scopeAccountId && row.scopePasswordChange ? { pwc: true as const } : {}),
   };
 }
 
 export async function revokeRefreshFamily(family: string): Promise<void> {
-  await connectDB();
-  await RefreshToken.updateMany({ family, revokedAt: null }, { $set: { revokedAt: new Date() } });
+  await getDb()
+    .update(refreshTokens)
+    .set({ revokedAt: new Date() })
+    .where(and(eq(refreshTokens.family, family), isNull(refreshTokens.revokedAt)));
 }
 
 /**
@@ -155,10 +152,10 @@ export async function revokeRefreshToken(
   subjectType: RefreshSubjectType
 ): Promise<void> {
   if (typeof rawToken !== 'string' || !TOKEN_FORMAT.test(rawToken)) return;
-  await connectDB();
-  const row = await RefreshToken.findOne({ tokenHash: hashToken(rawToken), subjectType })
-    .select('family')
-    .lean<{ family: string } | null>();
+  const [row] = await getDb()
+    .select({ family: refreshTokens.family })
+    .from(refreshTokens)
+    .where(and(eq(refreshTokens.tokenHash, hashToken(rawToken)), eq(refreshTokens.subjectType, subjectType)));
   if (row) await revokeRefreshFamily(row.family);
 }
 
@@ -172,22 +169,30 @@ export async function findRefreshTokenSubject(
   subjectType: RefreshSubjectType
 ): Promise<{ subjectId: string; sessionVersion: number; rel?: 'guardian'; acc?: string } | null> {
   if (typeof rawToken !== 'string' || !TOKEN_FORMAT.test(rawToken)) return null;
-  await connectDB();
-  const row = await RefreshToken.findOne({
-    tokenHash: hashToken(rawToken),
-    subjectType,
-    usedAt: null,
-    revokedAt: null,
-    expiresAt: { $gt: new Date() },
-  })
-    .select('subjectId sessionVersion scopeRel scopeAccountId')
-    .lean<{ subjectId: Types.ObjectId; sessionVersion?: number; scopeRel?: 'guardian'; scopeAccountId?: Types.ObjectId } | null>();
+  const now = new Date();
+  const [row] = await getDb()
+    .select({
+      subjectId: refreshTokens.subjectId,
+      sessionVersion: refreshTokens.sessionVersion,
+      scopeRel: refreshTokens.scopeRel,
+      scopeAccountId: refreshTokens.scopeAccountId,
+    })
+    .from(refreshTokens)
+    .where(
+      and(
+        eq(refreshTokens.tokenHash, hashToken(rawToken)),
+        eq(refreshTokens.subjectType, subjectType),
+        isNull(refreshTokens.usedAt),
+        isNull(refreshTokens.revokedAt),
+        gt(refreshTokens.expiresAt, now)
+      )
+    );
   return row
     ? {
-        subjectId: row.subjectId.toString(),
+        subjectId: row.subjectId,
         sessionVersion: row.sessionVersion ?? 0,
         ...(row.scopeRel ? { rel: row.scopeRel } : {}),
-        ...(row.scopeAccountId ? { acc: row.scopeAccountId.toString() } : {}),
+        ...(row.scopeAccountId ? { acc: row.scopeAccountId } : {}),
       }
     : null;
 }

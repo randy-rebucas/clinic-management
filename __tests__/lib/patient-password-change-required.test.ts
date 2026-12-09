@@ -7,16 +7,13 @@ vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), info: vi.fn(), warn:
 vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn(), find: vi.fn() } }));
 vi.mock('@/models/EmcrAccount', () => ({ default: { findById: vi.fn(), findOne: vi.fn() } }));
 vi.mock('@/models/EmcrAccessRequest', () => ({ default: { countDocuments: vi.fn().mockResolvedValue(0) } }));
-vi.mock('@/models/RefreshToken', () => ({
-  default: { create: vi.fn(), findOneAndUpdate: vi.fn(), findOne: vi.fn(), updateMany: vi.fn() },
-}));
+vi.mock('@/app/lib/refresh-tokens', () => ({ issueRefreshToken: vi.fn().mockResolvedValue('rt'), REFRESH_TOKEN_TTL_SECONDS: 60 }));
 
 import { decodeJwt } from 'jose';
 import Patient from '@/models/Patient';
 import EmcrAccount from '@/models/EmcrAccount';
-import RefreshToken from '@/models/RefreshToken';
 import { issuePatientToken, verifyPatientSession } from '@/app/lib/dal';
-import { consumeRefreshToken } from '@/app/lib/refresh-tokens';
+import { issueRefreshToken } from '@/app/lib/refresh-tokens';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
 import { accountSessionFields } from '@/lib/emcr/session';
 import { GET as getAccount } from '@/app/api/emcr/account/route';
@@ -71,7 +68,7 @@ describe('pending password change claim (pwc)', () => {
     const fields = await accountSessionFields(tempAccount as any, 'password');
     expect(fields?.passwordChangeRequired).toBe(true);
     expect(decodeJwt(fields!.token as string)).toMatchObject({ pwc: true, acc: ACCOUNT_ID, tid: TENANT });
-    expect(vi.mocked(RefreshToken.create).mock.calls[0][0]).toMatchObject({ scopePasswordChange: true });
+    expect(vi.mocked(issueRefreshToken).mock.calls[0][4]).toMatchObject({ pwc: true });
   });
 
   it('own password or SMS-code sign-ins carry no claim', async () => {
@@ -80,16 +77,10 @@ describe('pending password change claim (pwc)', () => {
     expect(decodeJwt(own!.token as string).pwc).toBeUndefined();
     const otp = await accountSessionFields(tempAccount as any, 'otp');
     expect(decodeJwt(otp!.token as string).pwc).toBeUndefined();
-    for (const [row] of vi.mocked(RefreshToken.create).mock.calls) expect((row as any).scopePasswordChange).toBeUndefined();
+    for (const call of vi.mocked(issueRefreshToken).mock.calls) expect(call[4]?.pwc).toBeFalsy();
   });
 
-  it('a refresh token row hands the claim back to the refresh route', async () => {
-    vi.mocked(RefreshToken.findOneAndUpdate).mockReturnValue(
-      chain({ subjectId: PATIENT_ID, sessionVersion: 0, family: 'f', scopeAccountId: ACCOUNT_ID, scopePasswordChange: true }) as any
-    );
-    const consumed = await consumeRefreshToken('a'.repeat(43), 'patient');
-    expect(consumed).toMatchObject({ ok: true, value: { acc: ACCOUNT_ID, pwc: true } });
-  });
+  // A refresh token row handing the claim back: __tests__/integration/refresh-tokens.int.test.ts.
 
   it('verifyPatientAuth refuses the session with 403 PASSWORD_CHANGE_REQUIRED', async () => {
     const token = await issuePatientToken(subject, { acc: ACCOUNT_ID, pwc: true });
