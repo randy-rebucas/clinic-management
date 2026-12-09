@@ -1,3 +1,4 @@
+vi.mock('server-only', () => ({}));
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { checkSubscriptionLimit } from '@/lib/subscription-limits';
 import { Types } from 'mongoose';

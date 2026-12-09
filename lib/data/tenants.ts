@@ -1,8 +1,9 @@
 import 'server-only';
 
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { getDb, type DbOrTx } from '@/lib/db';
 import { tenants } from '@/lib/db/schema';
+import { isHexId } from '@/lib/db/ids';
 
 /**
  * Tenant reads (Postgres). Replaces the Tenant model queries in lib/tenant.ts.
@@ -89,4 +90,37 @@ export async function findActiveTenantBySubdomain(subdomain: string, db: DbOrTx 
 export async function findTenantSubdomain(tenantId: string, db: DbOrTx = getDb()): Promise<string | null> {
   const [row] = await db.select({ subdomain: tenants.subdomain }).from(tenants).where(eq(tenants.id, tenantId)).limit(1);
   return row?.subdomain ?? null;
+}
+
+/** The clinic record's time zone, location code and subdomain (the settings page and route). */
+export async function getTenantZoneAndCode(
+  tenantId: string,
+  db: DbOrTx = getDb()
+): Promise<{ timezone: string | null; locationCode: string | null; subdomain: string } | null> {
+  if (!isHexId(tenantId)) return null;
+  const [row] = await db
+    .select({ settings: tenants.settings, locationCode: tenants.locationCode, subdomain: tenants.subdomain })
+    .from(tenants)
+    .where(eq(tenants.id, tenantId))
+    .limit(1);
+  return row ? { timezone: row.settings?.timezone ?? null, locationCode: row.locationCode, subdomain: row.subdomain } : null;
+}
+
+/** Set the clinic's time zone (tenants.settings.timezone), keeping the other settings. */
+export async function setTenantTimezone(tenantId: string, timezone: string, db: DbOrTx = getDb()): Promise<void> {
+  await db
+    .update(tenants)
+    .set({ settings: sql`jsonb_set(coalesce(${tenants.settings}, '{}'::jsonb), '{timezone}', to_jsonb(${timezone}::text))` })
+    .where(eq(tenants.id, tenantId));
+}
+
+/** Set (or clear with null) the clinic's location code. A code another clinic has fails with 23505. */
+export async function setTenantLocationCode(tenantId: string, code: string | null, db: DbOrTx = getDb()): Promise<void> {
+  await db.update(tenants).set({ locationCode: code }).where(eq(tenants.id, tenantId));
+}
+
+/** Whether any clinic, active or not, has this subdomain. */
+export async function subdomainTaken(subdomain: string, db: DbOrTx = getDb()): Promise<boolean> {
+  const [row] = await db.select({ id: tenants.id }).from(tenants).where(eq(tenants.subdomain, subdomain)).limit(1);
+  return !!row;
 }

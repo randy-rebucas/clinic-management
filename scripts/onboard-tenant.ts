@@ -2,17 +2,14 @@ import { config } from 'dotenv';
 import { resolve } from 'path';
 import mongoose from 'mongoose';
 import readline from 'readline';
-import connectDB from '../lib/mongodb';
-import Tenant from '../models/Tenant';
-import User from '../models/User';
-import Role from '../models/Role';
-import Permission from '../models/Permission';
-import Medicine from '../models/Medicine';
-import Settings from '../models/Settings';
-import Admin from '../models/Admin';
 import bcrypt from 'bcryptjs';
-import { DEFAULT_ROLE_PERMISSIONS } from '../lib/permissions';
-import { DATE_FORMATS, PH_DEFAULTS, formatClinicAddress, formatPhPhone, isPhZipCode, normalizePhPhone, subdomainError } from '../lib/tenant-onboarding';
+import connectDB from '../lib/mongodb';
+// Medicines are still on Mongo until the inventory domain moves (docs/postgres-migration/PROGRESS.md).
+import Medicine from '../models/Medicine';
+import { closeDb } from '../lib/db';
+import { CLINIC_ROLES, createClinic, emailHasAccount } from '../lib/data/clinics';
+import { subdomainTaken } from '../lib/data/tenants';
+import { DATE_FORMATS, PH_DEFAULTS, isPhZipCode, normalizePhPhone, subdomainError } from '../lib/tenant-onboarding';
 
 // Load environment variables
 config({ path: resolve(process.cwd(), '.env.local') });
@@ -43,171 +40,7 @@ function validateSubdomain(subdomain: string): { valid: boolean; error?: string 
 }
 
 async function checkSubdomainExists(subdomain: string): Promise<boolean> {
-  await connectDB();
-  const existing = await Tenant.findOne({ subdomain: subdomain.toLowerCase() });
-  return !!existing;
-}
-
-async function createRolesWithPermissions(tenantId: mongoose.Types.ObjectId) {
-  const rolesToCreate = [
-    {
-      name: 'admin',
-      displayName: 'Administrator',
-      description: 'Full system access with all permissions',
-      level: 100,
-      defaultPermissions: DEFAULT_ROLE_PERMISSIONS.admin,
-    },
-    {
-      name: 'doctor',
-      displayName: 'Doctor',
-      description: 'Clinical staff with access to patient care, visits, and prescriptions',
-      level: 80,
-      defaultPermissions: DEFAULT_ROLE_PERMISSIONS.doctor,
-    },
-    {
-      name: 'nurse',
-      displayName: 'Nurse',
-      description: 'Clinical staff with access to patient care and lab results',
-      level: 60,
-      defaultPermissions: DEFAULT_ROLE_PERMISSIONS.nurse,
-    },
-    {
-      name: 'receptionist',
-      displayName: 'Receptionist',
-      description: 'Front desk staff with access to appointments and patient management',
-      level: 40,
-      defaultPermissions: DEFAULT_ROLE_PERMISSIONS.receptionist,
-    },
-    {
-      name: 'accountant',
-      displayName: 'Accountant',
-      description: 'Financial staff with access to billing and invoices',
-      level: 30,
-      defaultPermissions: DEFAULT_ROLE_PERMISSIONS.accountant,
-    },
-    {
-      name: 'medical-technologist',
-      displayName: 'Medical technologist',
-      description: 'Laboratory staff who receive lab requests and enter results',
-      level: 50,
-      defaultPermissions: DEFAULT_ROLE_PERMISSIONS['medical-technologist'],
-    },
-    {
-      name: 'medical-representative',
-      displayName: 'Medical Representative',
-      description: 'External medical representatives with limited access',
-      level: 20,
-      defaultPermissions: DEFAULT_ROLE_PERMISSIONS['medical-representative'],
-    },
-  ];
-
-  const createdRoles: any[] = [];
-  for (const roleData of rolesToCreate) {
-    let role;
-    try {
-      // First, try to find existing role with tenantId
-      role = await Role.findOne({ name: roleData.name, tenantId });
-      
-      if (!role) {
-        // If not found, check for role without tenantId (backward compatibility)
-        const existingRoleWithoutTenant = await Role.findOne({ 
-          name: roleData.name,
-          $or: [{ tenantId: { $exists: false } }, { tenantId: null }]
-        });
-        
-        if (existingRoleWithoutTenant) {
-          // Update existing role to include tenantId
-          existingRoleWithoutTenant.tenantId = tenantId;
-          existingRoleWithoutTenant.displayName = roleData.displayName;
-          existingRoleWithoutTenant.description = roleData.description;
-          existingRoleWithoutTenant.level = roleData.level;
-          existingRoleWithoutTenant.isActive = true;
-          existingRoleWithoutTenant.defaultPermissions = roleData.defaultPermissions;
-          await existingRoleWithoutTenant.save();
-          role = existingRoleWithoutTenant;
-        } else {
-          // Create new role
-          role = await Role.create({
-            name: roleData.name,
-            tenantId,
-            displayName: roleData.displayName,
-            description: roleData.description,
-            level: roleData.level,
-            isActive: true,
-            defaultPermissions: roleData.defaultPermissions,
-          });
-        }
-      } else {
-        // Update existing role
-        role.displayName = roleData.displayName;
-        role.description = roleData.description;
-        role.level = roleData.level;
-        role.isActive = true;
-        role.defaultPermissions = roleData.defaultPermissions;
-        await role.save();
-      }
-    } catch (error: any) {
-      // Handle duplicate key errors
-      if (error.code === 11000 || error.message?.includes('duplicate key')) {
-        log(`Duplicate key error for role ${roleData.name}, attempting to find existing role...`, 'warning');
-        // Try to find the existing role
-        role = await Role.findOne({ name: roleData.name, tenantId });
-        if (!role) {
-          // Try without tenantId
-          role = await Role.findOne({ 
-            name: roleData.name,
-            $or: [{ tenantId: { $exists: false } }, { tenantId: null }]
-          });
-          if (role) {
-            // Update to include tenantId
-            role.tenantId = tenantId;
-            await role.save();
-          }
-        }
-        
-        if (!role) {
-          throw new Error(`Failed to create or find role ${roleData.name}: ${error.message}`);
-        }
-        
-        // Update role properties
-        role.displayName = roleData.displayName;
-        role.description = roleData.description;
-        role.level = roleData.level;
-        role.isActive = true;
-        role.defaultPermissions = roleData.defaultPermissions;
-        await role.save();
-      } else {
-        throw error;
-      }
-    }
-
-    // Clear existing permissions for this role
-    await Permission.deleteMany({ role: role._id, tenantId });
-
-    // Create Permission documents for this role
-    const permissions = [];
-    try {
-      for (const perm of role.defaultPermissions || []) {
-        const permission = await Permission.create({
-          role: role._id,
-          tenantId,
-          resource: perm.resource,
-          actions: perm.actions,
-        });
-        permissions.push(permission._id);
-      }
-      // Update role with Permission document references
-      role.permissions = permissions;
-      await role.save();
-    } catch (error: any) {
-      log(`Error creating permissions for ${roleData.name} role: ${error.message}`, 'error');
-    }
-
-    createdRoles.push(role);
-    log(`Created/updated ${roleData.name} role with ${permissions.length} permissions`, 'success');
-  }
-
-  return createdRoles;
+  return subdomainTaken(subdomain.toLowerCase());
 }
 
 async function onboardTenant() {
@@ -301,12 +134,7 @@ async function onboardTenant() {
     }
 
     // Check if admin email already exists (within any tenant)
-    await connectDB();
-    const existingUser = await User.findOne({ 
-      email: adminEmail.toLowerCase().trim(),
-    });
-    
-    if (existingUser) {
+    if (await emailHasAccount(adminEmail)) {
       log('Error: This email is already registered. Please use a different email.', 'error');
       rl.close();
       process.exit(1);
@@ -319,142 +147,39 @@ async function onboardTenant() {
       process.exit(1);
     }
 
-    // Step 7: Create Tenant
-    log('\nCreating tenant...', 'info');
-    await connectDB();
-
-    // Create tenant with 7-day trial subscription
+    // Step 7: Create the clinic: record, roles, admin login and profile, settings (one transaction)
+    log('\nCreating clinic...', 'info');
+    const address: Record<string, string> = { country: PH_DEFAULTS.country };
+    if (street.trim()) address.street = street.trim();
+    if (city.trim()) address.city = city.trim();
+    if (state.trim()) address.state = state.trim();
+    if (zipCode.trim()) address.zipCode = zipCode.trim();
+    const trialDays = 7;
     const trialExpiresAt = new Date();
-    trialExpiresAt.setDate(trialExpiresAt.getDate() + 7); // 7 days from now
-
-    const tenantData: any = {
-      name: tenantName.trim(),
+    trialExpiresAt.setDate(trialExpiresAt.getDate() + trialDays);
+    const created = await createClinic({
+      name: tenantName,
       subdomain: subdomain!,
-      status: 'active',
-      settings: {
-        timezone: PH_DEFAULTS.timezone,
-        currency: PH_DEFAULTS.currency,
-        dateFormat,
-      },
-      subscription: {
-        plan: 'trial',
-        status: 'active',
-        expiresAt: trialExpiresAt,
-      },
-    };
-
-    if (displayName && displayName.trim()) {
-      tenantData.displayName = displayName.trim();
-    }
-
-    if (email && email.trim()) {
-      tenantData.email = email.trim().toLowerCase();
-    }
-
-    if (phone) {
-      tenantData.phone = phone;
-    }
-
-    tenantData.address = { country: PH_DEFAULTS.country };
-    if (street.trim()) tenantData.address.street = street.trim();
-    if (city.trim()) tenantData.address.city = city.trim();
-    if (state.trim()) tenantData.address.state = state.trim();
-    if (zipCode.trim()) tenantData.address.zipCode = zipCode.trim();
-
-    const tenant = await Tenant.create(tenantData);
-    const tenantId = tenant._id;
-    log(`Tenant "${tenant.name}" created successfully`, 'success');
-    log(`Trial subscription expires: ${trialExpiresAt.toLocaleDateString()}`, 'info');
-
-    // Step 8: Create Roles with Permissions
-    log('\nCreating roles and permissions...', 'info');
-    const createdRoles = await createRolesWithPermissions(tenantId);
-    log(`Created ${createdRoles.length} roles with permissions`, 'success');
-
-    // Get admin role for user creation
-    const adminRole = createdRoles.find(r => r.name === 'admin');
-    if (!adminRole) {
-      log('Admin role not found after creation', 'error');
+      displayName: displayName.trim() || undefined,
+      email: email.trim() || undefined,
+      phone: phone || undefined,
+      address,
+      dateFormat,
+      trialDays,
+      admin: { name: adminName, email: adminEmail, phone: phone || undefined, passwordHash: await bcrypt.hash(adminPassword, 10) },
+    });
+    if (!created.ok) {
+      log(created.reason === 'email-in-use' ? 'That admin email already has an account.' : 'That subdomain was just taken.', 'error');
       rl.close();
       process.exit(1);
     }
+    const tenantId = new mongoose.Types.ObjectId(created.tenantId);
+    const tenant = { name: tenantName.trim(), displayName: displayName.trim(), subdomain: subdomain!, status: 'active' };
+    const adminUser = { name: adminName.trim(), email: adminEmail.toLowerCase().trim() };
+    log(`Clinic "${tenant.name}" created with ${CLINIC_ROLES.length} roles, its admin and settings`, 'success');
+    log(`Trial subscription expires: ${trialExpiresAt.toLocaleDateString()}`, 'info');
 
-    // Step 9: Create Admin Profile and User
-    log('\nCreating admin profile and user...', 'info');
-    
-    // Split admin name into first and last name
-    const nameParts = adminName.trim().split(/\s+/);
-    const firstName = nameParts[0] || 'Admin';
-    const lastName = nameParts.slice(1).join(' ') || 'User';
-
-    // Check if Admin already exists (from Tenant post-save hook)
-    let adminProfile = await Admin.findOne({ 
-      tenantId: tenant._id,
-      email: adminEmail.toLowerCase().trim(),
-    });
-
-    if (!adminProfile) {
-      // Create Admin profile first
-      log('Creating Admin profile...', 'info');
-      try {
-        adminProfile = await Admin.create({
-          tenantId: tenant._id,
-          firstName: firstName,
-          lastName: lastName,
-          email: adminEmail.toLowerCase().trim(),
-          phone: phone || undefined,
-          department: 'Administration',
-          accessLevel: 'full',
-          status: 'active',
-        });
-        log('Admin profile created successfully', 'success');
-      } catch (adminError: any) {
-        log(`Error creating Admin profile: ${adminError.message}`, 'error');
-        rl.close();
-        process.exit(1);
-      }
-    } else {
-      log('Admin profile already exists', 'info');
-    }
-
-    // Check if User already exists (might have been created by Admin post-save hook)
-    let adminUser = await User.findOne({ 
-      email: adminEmail.toLowerCase().trim(),
-    });
-
-    if (!adminUser) {
-      // Create User manually with the provided password
-      log('Creating User account...', 'info');
-      try {
-        const hashedPassword = await bcrypt.hash(adminPassword, 10);
-        adminUser = await User.create({
-          name: adminName.trim(),
-          email: adminEmail.toLowerCase().trim(),
-          password: hashedPassword,
-          role: adminRole._id,
-          tenantId: tenant._id,
-          adminProfile: adminProfile._id,
-          status: 'active',
-        });
-        log(`Admin user "${adminUser.name}" created successfully`, 'success');
-      } catch (userError: any) {
-        log(`Error creating User: ${userError.message}`, 'error');
-        rl.close();
-        process.exit(1);
-      }
-    } else {
-      // User exists, update password and link to admin profile if needed
-      log('User already exists, updating password and profile link...', 'info');
-      const hashedPassword = await bcrypt.hash(adminPassword, 10);
-      adminUser.password = hashedPassword;
-      adminUser.role = adminRole._id;
-      adminUser.tenantId = tenant._id;
-      adminUser.adminProfile = adminProfile._id;
-      adminUser.status = 'active';
-      await adminUser.save();
-      log('User updated successfully', 'success');
-    }
-
+    await connectDB();
     // Step 10: Create Default Medicines
     log('\nCreating default medicines...', 'info');
     const medicinesData = [
@@ -480,38 +205,6 @@ async function onboardTenant() {
     }
     log(`Created ${medicinesData.length} default medicines`, 'success');
 
-    // Step 11: Create Tenant Settings
-    log('\nCreating tenant settings...', 'info');
-    const clinicAddress = formatClinicAddress(tenant.address);
-    
-    await Settings.create({
-      tenantId,
-      clinicName: tenant.displayName || tenant.name,
-      clinicAddress: clinicAddress,
-      clinicPhone: tenant.phone ? formatPhPhone(tenant.phone) : '',
-      clinicEmail: tenant.email || '',
-      clinicWebsite: '',
-      taxId: '',
-      licenseNumber: '',
-      generalSettings: {
-        timezone: tenant.settings?.timezone || PH_DEFAULTS.timezone,
-        dateFormat: tenant.settings?.dateFormat || PH_DEFAULTS.dateFormat,
-        timeFormat: '12h',
-        itemsPerPage: 20,
-        enableAuditLog: true,
-        sessionTimeoutMinutes: 480,
-      },
-      billingSettings: {
-        currency: tenant.settings?.currency || PH_DEFAULTS.currency,
-        taxRate: 0,
-        paymentTerms: 30,
-        lateFeePercentage: 0,
-        invoicePrefix: 'INV',
-        allowPartialPayments: true,
-      },
-    });
-    log('Tenant settings created successfully', 'success');
-
     // Step 12: Summary
     console.log('\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
     console.log('🎉 Tenant Onboarding Complete!');
@@ -529,17 +222,15 @@ async function onboardTenant() {
     console.log(`  Subdomain: ${tenant.subdomain}`);
     console.log(`  Status: ${tenant.status}`);
     console.log(`  Access URL: ${protocol}://${tenant.subdomain}.${rootDomain}${port}`);
-    console.log(`  Subscription: ${tenant.subscription?.plan || 'trial'} (expires: ${trialExpiresAt.toLocaleDateString()})`);
+    console.log(`  Subscription: trial (expires: ${trialExpiresAt.toLocaleDateString()})`);
     
     console.log('\nAdmin User:');
     console.log(`  Name: ${adminUser.name}`);
     console.log(`  Email: ${adminUser.email}`);
     console.log(`  Role: admin`);
     
-    const totalPermissions = createdRoles.reduce((sum, role) => sum + (role.permissions?.length || 0), 0);
     console.log('\nSeed Data Created:');
-    console.log(`  Roles: ${createdRoles.length} (admin, doctor, nurse, receptionist, accountant, medical-representative)`);
-    console.log(`  Permissions: ${totalPermissions}`);
+    console.log(`  Roles: ${CLINIC_ROLES.length} (${CLINIC_ROLES.join(', ')})`);
     console.log(`  Medicines: ${medicinesData.length}`);
     console.log(`  Settings: ✓`);
     
@@ -555,6 +246,8 @@ async function onboardTenant() {
     console.log('\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n');
 
     rl.close();
+    await closeDb();
+    await mongoose.disconnect();
     process.exit(0);
   } catch (error: any) {
     log(`Error during onboarding: ${error.message}`, 'error');

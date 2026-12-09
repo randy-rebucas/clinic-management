@@ -1,20 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
-import User from '@/models/User';
-import Role from '@/models/Role';
-import Permission from '@/models/Permission';
-import Medicine from '@/models/Medicine';
-import Settings from '@/models/Settings';
-import Admin from '@/models/Admin';
-import { DEFAULT_ROLE_PERMISSIONS } from '@/lib/permissions';
+import { createClinic, emailHasAccount } from '@/lib/data/clinics';
+import { subdomainTaken } from '@/lib/data/tenants';
+import { pgError } from '@/lib/db/errors';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
-import { buildSetPasswordUrl, generateInviteToken, inviteUpdate, randomUnusablePasswordHash, sendSetPasswordEmail } from '@/lib/user-invite';
+import { buildSetPasswordUrl, sendSetPasswordEmail } from '@/lib/user-invite';
 import { turnstileRejection } from '@/lib/turnstile';
 import { sendEmail } from '@/lib/email';
 import { lookupReferralCode, redeemReferralCode } from '@/lib/rep-referral';
 import { extractSubdomain } from '@/lib/subdomain';
-import { DATE_FORMATS, PH_DEFAULTS, formatClinicAddress, formatPhPhone, isPhZipCode, normalizePhPhone, subdomainError } from '@/lib/tenant-onboarding';
+import { DATE_FORMATS, PH_DEFAULTS, isPhZipCode, normalizePhPhone, subdomainError } from '@/lib/tenant-onboarding';
 
 function validateSubdomain(subdomain: string): { valid: boolean; error?: string } {
   const error = subdomainError(subdomain);
@@ -146,12 +140,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    await connectDB();
-
-    // Check if subdomain already exists
-    const existingTenant = await Tenant.findOne({ subdomain: subdomain.toLowerCase() });
-    if (existingTenant) {
-      return NextResponse.json(
+    const subdomainInUse = () =>
+      NextResponse.json(
         {
           success: false,
           message: 'Subdomain already exists',
@@ -161,6 +151,10 @@ export async function POST(request: NextRequest) {
         },
         { status: 400 }
       );
+
+    // Check if subdomain already exists
+    if (await subdomainTaken(subdomain.toLowerCase().trim())) {
+      return subdomainInUse();
     }
 
     const adminEmail = admin.email.toLowerCase().trim();
@@ -183,8 +177,8 @@ export async function POST(request: NextRequest) {
       return checkEmail();
     };
 
-    // Fast path; the authoritative check is the atomic insert below
-    if (await User.exists({ email: adminEmail })) {
+    // Fast path; the authoritative check is in the clinic transaction below
+    if (await emailHasAccount(adminEmail)) {
       return await emailInUse();
     }
 
@@ -235,300 +229,43 @@ export async function POST(request: NextRequest) {
       if (!referral.ok) return badRequest(referral.error, 'referralCode', referral.error);
     }
 
-    // Create tenant with 14-day trial subscription
-    const trialExpiresAt = new Date();
-    trialExpiresAt.setDate(trialExpiresAt.getDate() + 14); // 14 days from now
-
-    const tenantData: any = {
-      name: name.trim(),
-      subdomain: subdomain.toLowerCase().trim(),
-      status: 'active',
-      settings: {
-        timezone: PH_DEFAULTS.timezone,
-        currency: PH_DEFAULTS.currency,
-        dateFormat: settings?.dateFormat || PH_DEFAULTS.dateFormat,
-      },
-      subscription: {
-        plan: 'trial',
-        status: 'active',
-        expiresAt: trialExpiresAt,
-      },
-    };
-
-    if (displayName) {
-      tenantData.displayName = displayName.trim();
+    // The clinic, its roles, the admin's login and profile, and its settings: all or nothing.
+    const clinicAddress: Record<string, string> = { country: PH_DEFAULTS.country };
+    for (const key of ['street', 'city', 'state', 'zipCode'] as const) {
+      if (address?.[key]?.trim()) clinicAddress[key] = address[key].trim();
     }
-
-    if (email) {
-      tenantData.email = email.toLowerCase().trim();
-    }
-
-    if (clinicPhone) {
-      tenantData.phone = clinicPhone;
-    }
-
-    tenantData.address = { country: PH_DEFAULTS.country };
-    if (address?.street?.trim()) tenantData.address.street = address.street.trim();
-    if (address?.city?.trim()) tenantData.address.city = address.city.trim();
-    if (address?.state?.trim()) tenantData.address.state = address.state.trim();
-    if (address?.zipCode?.trim()) tenantData.address.zipCode = address.zipCode.trim();
-
-    const tenant = await Tenant.create(tenantData);
-    const tenantId = tenant._id;
-
-    // Create all roles with permissions
-    const rolesToCreate = [
-      {
-        name: 'admin',
-        displayName: 'Administrator',
-        description: 'Full system access with all permissions',
-        level: 100,
-        defaultPermissions: DEFAULT_ROLE_PERMISSIONS.admin,
-      },
-      {
-        name: 'doctor',
-        displayName: 'Doctor',
-        description: 'Clinical staff with access to patient care, visits, and prescriptions',
-        level: 80,
-        defaultPermissions: DEFAULT_ROLE_PERMISSIONS.doctor,
-      },
-      {
-        name: 'nurse',
-        displayName: 'Nurse',
-        description: 'Clinical staff with access to patient care and lab results',
-        level: 60,
-        defaultPermissions: DEFAULT_ROLE_PERMISSIONS.nurse,
-      },
-      {
-        name: 'receptionist',
-        displayName: 'Receptionist',
-        description: 'Front desk staff with access to appointments and patient management',
-        level: 40,
-        defaultPermissions: DEFAULT_ROLE_PERMISSIONS.receptionist,
-      },
-      {
-        name: 'accountant',
-        displayName: 'Accountant',
-        description: 'Financial staff with access to billing and invoices',
-        level: 30,
-        defaultPermissions: DEFAULT_ROLE_PERMISSIONS.accountant,
-      },
-      {
-        name: 'medical-technologist',
-        displayName: 'Medical technologist',
-        description: 'Laboratory staff who receive lab requests and enter results',
-        level: 50,
-        defaultPermissions: DEFAULT_ROLE_PERMISSIONS['medical-technologist'],
-      },
-    ];
-
-    // Every tenant gets its own role documents. Shared/global roles are never re-assigned
-    // to a tenant, which would silently move other tenants' users into this one.
-    const createdRoles: any[] = [];
-    for (const roleData of rolesToCreate) {
-      let role;
-      try {
-        role = await Role.create({
-          name: roleData.name,
-          tenantId,
-          displayName: roleData.displayName,
-          description: roleData.description,
-          level: roleData.level,
-          isActive: true,
-          defaultPermissions: roleData.defaultPermissions,
-        });
-      } catch (error: any) {
-        if (error.code === 11000 || error.message?.includes('duplicate key')) {
-          role = await Role.findOne({ name: roleData.name, tenantId });
-          if (!role) {
-            // A legacy unique index on `name` alone prevents tenant-scoped roles
-            throw new Error(`Failed to create role ${roleData.name} for tenant (duplicate key on a non-tenant index)`);
-          }
-        } else {
-          throw error;
-        }
-      }
-
-      // Clear existing permissions for this role
-      await Permission.deleteMany({ role: role._id, tenantId });
-
-      // Create Permission documents for this role
-      const permissions = [];
-      try {
-        for (const perm of role.defaultPermissions || []) {
-          const permission = await Permission.create({
-            role: role._id,
-            tenantId,
-            resource: perm.resource,
-            actions: perm.actions,
-          });
-          permissions.push(permission._id);
-        }
-        // Update role with Permission document references
-        role.permissions = permissions;
-        await role.save();
-      } catch (error: any) {
-        console.error(`Error creating permissions for ${roleData.name} role:`, error.message);
-      }
-
-      createdRoles.push(role);
-    }
-
-    // Get admin role for user creation
-    const adminRole = createdRoles.find(r => r.name === 'admin');
-    if (!adminRole) {
-      throw new Error('Admin role not found after creation');
-    }
-
-    // Split admin name into first and last name
-    const nameParts = admin.name.trim().split(/\s+/);
-    const firstName = nameParts[0] || 'Admin';
-    const lastName = nameParts.slice(1).join(' ') || 'User';
-
-    const rollbackTenant = async () => {
-      await Promise.allSettled([
-        Permission.deleteMany({ tenantId }),
-        Role.deleteMany({ tenantId }),
-        Admin.deleteMany({ tenantId }),
-        Tenant.deleteOne({ _id: tenantId }),
-      ]);
-    };
-
-    // Create the admin user only if no user with this email exists. $setOnInsert never
-    // touches an existing document, so a concurrent signup or pre-existing account
-    // can't have its password, role or tenant overwritten.
-    // The account can't be used until its owner sets a password from the emailed link, which
-    // also proves they hold the address.
-    const invite = generateInviteToken();
-    const upsert = await User.findOneAndUpdate(
-      { email: adminEmail },
-      {
-        $setOnInsert: {
-          name: admin.name.trim(),
-          email: adminEmail,
-          password: await randomUnusablePasswordHash(),
-          mustSetPassword: true,
-          ...inviteUpdate(invite),
-          role: adminRole._id,
-          tenantId: tenant._id,
-          status: 'active',
-          sessionVersion: 0,
-        },
-      },
-      { upsert: true, new: true, includeResultMetadata: true, runValidators: true, setDefaultsOnInsert: true }
-    );
-    const insertedUser = upsert.lastErrorObject?.updatedExisting === false ? upsert.value : null;
-    if (!insertedUser) {
-      await rollbackTenant();
-      return await emailInUse();
-    }
-    const adminUser = insertedUser;
-
-    // The Admin post-save hook links to the existing user by email instead of creating one
-    let adminProfile;
-    try {
-      adminProfile = await Admin.create({
-        tenantId: tenant._id,
-        firstName: firstName,
-        lastName: lastName,
-        email: adminEmail,
-        phone: adminPhone,
-        department: 'Administration',
-        accessLevel: 'full',
-        status: 'active',
-      });
-    } catch (adminError: any) {
-      console.error('Error creating Admin profile:', adminError);
-      await User.deleteOne({ _id: adminUser._id });
-      await rollbackTenant();
-      throw new Error('Failed to create Admin profile');
-    }
-
-    await User.updateOne(
-      { _id: adminUser._id, tenantId: tenant._id },
-      { $set: { adminProfile: adminProfile._id } }
-    );
-
-    // Verify user can be retrieved
-    const verifyUser = await User.findById(adminUser._id)
-      .populate('role', 'name')
-      .populate('adminProfile');
-    if (!verifyUser) {
-      throw new Error('User was created but cannot be retrieved from database');
-    }
-
-    // Create tenant settings
-    const clinicAddress = formatClinicAddress(tenant.address);
-
-    await Settings.create({
-      tenantId,
-      clinicName: tenant.displayName || tenant.name,
-      clinicAddress: clinicAddress,
-      clinicPhone: tenant.phone ? formatPhPhone(tenant.phone) : '',
-      clinicEmail: tenant.email || '',
-      clinicWebsite: '',
-      taxId: '',
-      licenseNumber: '',
-      ptr: '',
-      generalSettings: {
-        timezone: tenant.settings?.timezone || PH_DEFAULTS.timezone,
-        dateFormat: tenant.settings?.dateFormat || PH_DEFAULTS.dateFormat,
-        timeFormat: '12h',
-        itemsPerPage: 20,
-        enableAuditLog: true,
-        sessionTimeoutMinutes: 480,
-      },
-      billingSettings: {
-        currency: tenant.settings?.currency || PH_DEFAULTS.currency,
-        taxRate: 0,
-        paymentTerms: 30,
-        lateFeePercentage: 0,
-        invoicePrefix: 'INV',
-        allowPartialPayments: true,
-      },
+    const created = await createClinic({
+      name,
+      subdomain,
+      displayName: displayName || undefined,
+      email: email || undefined,
+      phone: clinicPhone || undefined,
+      address: clinicAddress,
+      dateFormat: settings?.dateFormat || PH_DEFAULTS.dateFormat,
+      trialDays: 14,
+      admin: { name: admin.name, email: adminEmail, phone: adminPhone || undefined },
     });
+    if (!created.ok) return created.reason === 'email-in-use' ? await emailInUse() : subdomainInUse();
+    const { tenantId, inviteToken } = created;
+    const tenantSubdomain = subdomain.toLowerCase().trim();
 
     if (referralCode && referralCode.trim()) {
       // Checked above; a code used up in the meantime only skips the link, never the signup.
-      const linked = await redeemReferralCode(tenant._id, referralCode).catch((e) => ({ ok: false as const, error: String(e?.message ?? e) }));
+      const linked = await redeemReferralCode(tenantId, referralCode).catch((e) => ({ ok: false as const, error: String(e?.message ?? e) }));
       if (!linked.ok) console.warn('[onboard] Referral code not applied:', linked.error);
     }
 
-    const delivery = await sendSetPasswordEmail({ email: adminEmail, name: admin.name.trim(), token: invite.token, tenantId: tenant._id, kind: 'invite' });
+    const delivery = await sendSetPasswordEmail({ email: adminEmail, name: admin.name.trim(), token: inviteToken!, tenantId, kind: 'invite' });
     if (delivery !== 'sent' && process.env.NODE_ENV !== 'production') {
       // Local setups often have no email; the link is the only way into the new clinic.
-      console.info(`[onboard] Set-password link for the new clinic admin: ${buildSetPasswordUrl(invite.token, tenant.subdomain)}`);
+      console.info(`[onboard] Set-password link for the new clinic admin: ${buildSetPasswordUrl(inviteToken!, tenantSubdomain)}`);
     }
 
     return checkEmail();
   } catch (error: any) {
-    // Type guard for MongoDB errors
-    const isMongoError = error && typeof error === 'object' && 'code' in error;
-    const mongoError = isMongoError ? error as { code?: number; keyPattern?: Record<string, unknown>; keyValue?: Record<string, unknown> } : null;
-
-    // No key values or messages: a duplicate-key error carries the email or subdomain entered.
-    console.error('Error creating tenant:', {
-      name: error?.name,
-      code: mongoError?.code,
-      keyPattern: mongoError?.keyPattern,
-      stack: mongoError?.code === 11000 ? undefined : error?.stack,
-    });
-
-    // Handle duplicate key errors
-    if (mongoError?.code === 11000 || error.message?.includes('duplicate key')) {
-      const field = mongoError?.keyPattern ? Object.keys(mongoError.keyPattern)[0] : 'field';
-
-      return NextResponse.json(
-        {
-          success: false,
-          message: `That ${field} is already taken`,
-          errors: {
-            [field]: [`This ${field} is already taken`],
-          },
-        },
-        { status: 400 }
-      );
-    }
+    // No messages or details: a constraint error carries the email or subdomain entered.
+    const pg = pgError(error);
+    console.error('Error creating tenant:', { name: error?.name, code: pg?.code, constraint: pg?.constraint, stack: pg ? undefined : error?.stack });
 
     return NextResponse.json(
       {

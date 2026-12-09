@@ -11,7 +11,7 @@ import LabResult from '@/models/LabResult';
 import { checkSubscriptionStatus } from '@/lib/subscription';
 import { getSubscriptionLimitations, checkLimit } from '@/lib/subscription-packages';
 import { Types } from 'mongoose';
-import Settings from '@/models/Settings';
+import { displayAdBytes } from '@/lib/data/settings';
 
 export interface StorageUsage {
   totalBytes: number;
@@ -116,11 +116,7 @@ export async function calculateStorageUsage(
     }
 
     // 3. Waiting-room ad images (always on Cloudinary), recorded by the ad upload route.
-    const [adAgg] = await Settings.aggregate([
-      { $match: { tenantId: tenantIdObj } },
-      { $project: { bytes: { $sum: { $map: { input: { $ifNull: ['$queueSettings.displayAdFiles', []] }, as: 'f', in: { $ifNull: ['$$f.bytes', 0] } } } } } },
-    ]);
-    const displayAdsBytes: number = adAgg?.bytes || 0;
+    const displayAdsBytes = await displayAdBytes(String(tenantIdObj));
     cloudinaryBytes += displayAdsBytes;
 
     // Total storage

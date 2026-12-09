@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { isCloudinaryConfigured, ownedUploadOptions, uploadToCloudinary } from '@/lib/cloudinary';
 import { getTenantSubdomain } from '@/lib/tenant';
 import { checkStorageLimit } from '@/lib/storage-tracking';
 import { validateUpload } from '@/lib/upload-validation';
-import connectDB from '@/lib/mongodb';
-import Settings from '@/models/Settings';
+import { addDisplayAdFile, ensureSettings } from '@/lib/data/settings';
 
 const AD_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const;
 
@@ -54,12 +53,8 @@ export async function POST(request: NextRequest) {
     }
 
     // Not a settings change, so the settings version (updatedAt) the open form holds stays valid.
-    await connectDB();
-    await Settings.updateOne(
-      tenantFilter(ctx.tenantId),
-      { $push: { 'queueSettings.displayAdFiles': { url: uploaded.data.secure_url, bytes: uploaded.data.bytes, uploadedAt: new Date() } } },
-      { timestamps: false }
-    );
+    await ensureSettings(ctx.tenantId);
+    await addDisplayAdFile(ctx.tenantId, { url: uploaded.data.secure_url, bytes: uploaded.data.bytes });
 
     return NextResponse.json({ success: true, data: { url: uploaded.data.secure_url } });
   } catch (error) {

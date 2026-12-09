@@ -1,5 +1,5 @@
 import { Types } from 'mongoose';
-import Tenant from '@/models/Tenant';
+import { getTenantZoneAndCode } from '@/lib/data/tenants';
 import { resolveTimezone } from '@/lib/tz';
 
 // Per instance, like the settings cache and as short, since other instances can't be cleared.
@@ -14,8 +14,8 @@ export async function getTenantTimezone(tenantId: string | Types.ObjectId | null
   const hit = zones.get(key);
   if (hit && Date.now() - hit.at < CACHE_MS) return hit.zone;
   try {
-    const tenant = await Tenant.findById(tenantId).select('settings.timezone').lean() as any;
-    const zone = resolveTimezone(tenant?.settings?.timezone);
+    const tenant = await getTenantZoneAndCode(key);
+    const zone = resolveTimezone(tenant?.timezone);
     if (zones.size >= CACHE_MAX) zones.clear();
     zones.set(key, { zone, at: Date.now() });
     return zone;

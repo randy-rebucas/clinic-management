@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import connectDB from '@/lib/mongodb';
-import Settings from '@/models/Settings';
+import { listRepBookableSettings } from '@/lib/data/settings';
 import Tenant from '@/models/Tenant';
 import MedicalRepresentative from '@/models/MedicalRepresentative';
 import RepAccessRequest from '@/models/RepAccessRequest';
@@ -99,13 +99,8 @@ export async function GET(request: NextRequest) {
     const profile = await MedicalRepresentative.findOne(repProfileFilter(rep)).select('tenantIds').lean<{ tenantIds?: unknown[] } | null>();
     const linkedIds = (profile?.tenantIds ?? []).map(String);
 
-    const open = await Settings.find({
-      'repVisitSettings.enabled': true,
-      ...(all ? {} : { $or: [{ 'repVisitSettings.openToAllReps': true }, { tenantId: { $in: profile?.tenantIds ?? [] } }] }),
-    })
-      .select('tenantId clinicAddress repVisitSettings')
-      .lean<any[]>();
-    const settingsByTenant = new Map(open.filter((s) => s.tenantId).map((s) => [String(s.tenantId), s]));
+    const open = await listRepBookableSettings({ all, linkedTenantIds: linkedIds });
+    const settingsByTenant = new Map(open.map((s) => [s.tenantId, s]));
 
     const ids = [...settingsByTenant.keys()].filter((id) => !onlyId || id === onlyId);
     const tenantQuery: Record<string, unknown> = { _id: { $in: ids }, status: 'active' };

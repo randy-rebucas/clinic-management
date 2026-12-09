@@ -18,13 +18,13 @@ vi.mock('@/lib/cloudinary', () => ({
 }));
 vi.mock('@/lib/tenant', () => ({ getTenantSubdomain: vi.fn(async () => 'sunrise-clinic') }));
 vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Settings', () => ({ default: { updateOne: vi.fn() } }));
+vi.mock('@/lib/data/settings', () => ({ ensureSettings: vi.fn(), addDisplayAdFile: vi.fn() }));
 vi.mock('@/lib/storage-tracking', () => ({ checkStorageLimit: vi.fn() }));
 
 import { isAdmin } from '@/app/lib/auth-helpers';
 import { isCloudinaryConfigured, uploadToCloudinary } from '@/lib/cloudinary';
 import { checkStorageLimit } from '@/lib/storage-tracking';
-import Settings from '@/models/Settings';
+import { addDisplayAdFile } from '@/lib/data/settings';
 import { POST } from '@/app/api/queue/display/ads/route';
 
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
@@ -76,9 +76,7 @@ describe('POST /api/queue/display/ads', () => {
 
   it('records the stored file and its size without touching the settings version', async () => {
     await send(png());
-    const [filter, update, opts] = vi.mocked(Settings.updateOne).mock.calls[0] as any[];
-    expect(filter).toEqual({ tenantId: '507f1f77bcf86cd799439011' });
-    expect(update.$push['queueSettings.displayAdFiles']).toMatchObject({ url: 'https://res.cloudinary.com/demo/image/upload/v1/a.png', bytes: 1234 });
-    expect(opts).toEqual({ timestamps: false });
+    // A row of its own (settings_display_ad_files): the settings row, and its version, stay as they are.
+    expect(addDisplayAdFile).toHaveBeenCalledWith('507f1f77bcf86cd799439011', { url: 'https://res.cloudinary.com/demo/image/upload/v1/a.png', bytes: 1234 });
   });
 });

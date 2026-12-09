@@ -35,7 +35,8 @@ describe('findOrCreateStandardRole', () => {
     const access = [{ resource: 'lab-results', actions: ['read', 'update'] }];
     expect(createRoleWithGrants).toHaveBeenCalledWith(
       expect.objectContaining({ tenantId: TENANT, name: 'medical-technologist', defaultPermissions: access }),
-      access
+      access,
+      undefined
     );
   });
 

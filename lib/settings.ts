@@ -1,5 +1,4 @@
-import connectDB from './mongodb';
-import Settings from '@/models/Settings';
+import { ensureSettings, findSettings, findSettingsMany } from '@/lib/data/settings';
 import { BIR_DEFAULTS } from './bir';
 import { PHILHEALTH_DEFAULTS } from './philhealth';
 
@@ -23,38 +22,14 @@ export async function getSettings(tenantIdInput?: string | { toString(): string 
   }
 
   try {
-    await connectDB();
-    
-    // Get tenant-specific settings if tenantId provided
-    let settings;
-    if (tenantId) {
-      const { Types } = await import('mongoose');
-      settings = await Settings.findOne({ tenantId: new Types.ObjectId(tenantId) });
-    } else {
-      // Get settings without tenant (for backward compatibility)
-      settings = await Settings.findOne({ 
-        $or: [{ tenantId: { $exists: false } }, { tenantId: null }] 
-      });
-    }
-    
-    if (!settings) {
-      // Create default settings if none exist - use full default values
-      const defaultSettingsData = getDefaultSettings();
-      const settingsData: any = {
-        ...defaultSettingsData,
-      };
-      if (tenantId) {
-        const { Types } = await import('mongoose');
-        settingsData.tenantId = new Types.ObjectId(tenantId);
-      }
-      settings = await Settings.create(settingsData);
-    }
-    
+    // The clinic's settings (or the tenant-less legacy row), created from defaults when missing.
+    const settings = (await findSettings(tenantId)) ?? (await ensureSettings(tenantId));
+
     // Merge with defaults to ensure all fields are present (in case schema changed)
     const defaultSettingsData = getDefaultSettings();
     const settingsObj = {
       ...defaultSettingsData,
-      ...settings.toObject(),
+      ...settings,
     };
     
     settingsCache.set(cacheKey, { value: settingsObj, at: now });
@@ -76,13 +51,10 @@ export async function preloadSettings(tenantIds: string[]): Promise<Map<string, 
   const found = new Map<string, any>();
   if (!tenantIds.length) return found;
   try {
-    await connectDB();
-    const { Types } = await import('mongoose');
-    const docs = await Settings.find({ tenantId: { $in: tenantIds.map((id) => new Types.ObjectId(id)) } });
+    const docs = await findSettingsMany(tenantIds);
     const now = Date.now();
-    for (const doc of docs) {
-      const tenantId = String(doc.tenantId);
-      const settingsObj = { ...getDefaultSettings(), ...doc.toObject() };
+    for (const [tenantId, doc] of docs) {
+      const settingsObj = { ...getDefaultSettings(), ...doc };
       settingsCache.set(tenantId, { value: settingsObj, at: now });
       found.set(tenantId, settingsObj);
     }

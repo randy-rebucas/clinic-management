@@ -12,7 +12,7 @@ const chain = (value: unknown) => {
   const q: any = { select: () => q, sort: () => q, skip: () => q, limit: () => q, lean: async () => value };
   return q;
 };
-vi.mock('@/models/Settings', () => ({ default: { find: vi.fn() } }));
+vi.mock('@/lib/data/settings', () => ({ listRepBookableSettings: vi.fn() }));
 vi.mock('@/models/Tenant', () => ({ default: { find: vi.fn(), countDocuments: vi.fn() } }));
 vi.mock('@/models/MedicalRepresentative', () => ({ default: { findOne: vi.fn() } }));
 vi.mock('@/models/RepAccessRequest', () => ({ default: { find: vi.fn() } }));
@@ -20,7 +20,7 @@ vi.mock('@/models/MedicalRepresentativeVisit', () => ({ default: { aggregate: vi
 
 import { Types } from 'mongoose';
 import { requireRepSession } from '@/app/api/medical-representatives/_lib/rep-session';
-import Settings from '@/models/Settings';
+import { listRepBookableSettings } from '@/lib/data/settings';
 import Tenant from '@/models/Tenant';
 import MedicalRepresentative from '@/models/MedicalRepresentative';
 import Visit from '@/models/MedicalRepresentativeVisit';
@@ -37,12 +37,10 @@ describe('GET /api/medical-representatives/clinics visit history', () => {
     vi.setSystemTime(new Date('2026-11-13T02:00:00.000Z')); // Fri 13 Nov, 10:00 Manila
     vi.mocked(requireRepSession).mockResolvedValue({ userObjectId: USER, ownerFilter: { userId: USER } } as any);
     vi.mocked(MedicalRepresentative.findOne).mockReturnValue(chain({ tenantIds: [A] }) as any);
-    vi.mocked(Settings.find).mockReturnValue(
-      chain([
-        { tenantId: A, repVisitSettings: { enabled: true } },
-        { tenantId: B, repVisitSettings: { enabled: true, openToAllReps: true } },
-      ]) as any
-    );
+    vi.mocked(listRepBookableSettings).mockResolvedValue([
+      { tenantId: String(A), clinicAddress: null, repVisitSettings: { enabled: true } },
+      { tenantId: String(B), clinicAddress: null, repVisitSettings: { enabled: true, openToAllReps: true } },
+    ]);
     vi.mocked(Tenant.find).mockReturnValue(chain([{ _id: A, name: 'Alpha Clinic' }, { _id: B, name: 'Beta Clinic' }]) as any);
     vi.mocked(Tenant.countDocuments).mockResolvedValue(2 as any);
   });

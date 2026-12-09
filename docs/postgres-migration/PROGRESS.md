@@ -60,15 +60,33 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - **Specialty typed twice at once:** the second request reuses the first one's row (unique name, `ON CONFLICT DO NOTHING`) instead of failing.
 - **Performance snapshot:** `performanceMetrics` is merged into the jsonb, so a stored `averageRating` survives, as with Mongo's dotted `$set`.
 
+- **Clinic settings** (`lib/data/settings.ts`):
+  - `lib/settings.ts` (getSettings, preloadSettings), `app/api/settings` (GET and PUT, with the version check), `lib/clinic-settings-page.ts`, `lib/clinic-timezone.ts`.
+  - Queue display ads (`app/api/queue/display/ads`, the `settings_display_ad_files` child table) and their storage count in `lib/storage-tracking.ts`.
+  - Rep visit settings (`app/api/rep-visits/settings`, `lib/rep-visits.ts`) and the bookable-clinic list in `app/api/medical-representatives/clinics`.
+  - Tenant helpers in `lib/data/tenants.ts`: timezone, location code, subdomain check.
+- **Tenant onboarding** (`lib/data/clinics.ts` createClinic): `app/api/tenants/onboard` and `scripts/onboard-tenant.ts` (`pnpm tenant:onboard`, now run with `--conditions=react-server`).
+- **Check on the copied data:** every settings document, tenant timezone, location code and subdomain, and the rep-bookable list match Mongo (157 checks, 6 settings documents).
+
+### Behavior changes in the settings and onboarding port
+- **One transaction:** the tenant, its six standard roles, the admin profile, the admin login and the settings row are created together. The manual rollback after a failed step is gone.
+- **Same email at once:** an advisory lock on the email serialises sign-ups, so two requests with one email can't both create a clinic. The second gets "email in use". A subdomain race ends on `tenants_subdomain_uq` and gets "subdomain taken".
+- **Settings version:** a save is refused when `updatedAt` moved since the form loaded, including a save with no changed fields. Before, a no-op save skipped the check.
+- **Ad files:** they live in a child table, so adding or removing one no longer bumps the settings version.
+- **New settings rows** get the column defaults, including the default rep visit settings. The documents match Mongo after defaults are applied.
+- **Referral code:** `redeemReferralCode` still runs on Mongo after commit, so it won't find a clinic that exists only in Postgres until the reps domain moves.
+- **CLI wizard:** the sample medicines it creates still go to Mongo.
+
 ## Still on Mongo in these files
 - `app/lib/dal.ts`: the patient and eMCR session functions (Patient, EmcrAccount, HealthSummaryShareLink). They move with the patients domain.
 - `lib/audit-log.ts`, `lib/audit-log-query.ts`, `lib/audit-archive.ts`, and `lib/account.ts` `loadAccountActivity` (audit reads). They move with platform.
 - **Doctor reads in other domains** still populate Doctor from Mongo: appointments, queue, invoices, referrals, waitlist, patient-app routes, reports, automations, `lib/clinic-website.ts`, `lib/rooms-page.ts`, `lib/payments/accounts.ts`, `app/(app)/admin/payment-accounts`. They move with their domains. Until then, a doctor added through the API exists only in Postgres and those screens don't list them; this is expected before cutover.
 - `app/api/doctors/[id]` DELETE counts appointments, visits and prescriptions in Mongo before removing a doctor.
+- **Tenant model:** about 50 files still read `models/Tenant` (subscription, platform console, patient app, emcr, reps, automations, public tenant lookups). They move with their domains; a clinic onboarded now is missing from them before cutover.
+- `lib/clinic-settings-page.ts`: AuditLog, Counter and Invoice reads. `app/api/medical-representatives/clinics`: the Tenant query.
 - Specialty reads in `app/api/patients/_lib/doctor-summary.ts`, `app/api/patients/me/referrals/_lib/referral-view.ts`, `app/api/referrals/form-context`, `lib/appointments-page.ts`, `lib/clinic-website.ts` and `lib/referral-letter.ts`.
 
 ## Next
-- **Tenant onboarding** (`app/api/tenants/onboard`, `scripts/onboard-tenant.ts`): tenant, permissions, roles, admin profile, admin login and settings in one transaction, with the admin profile through `ensureProfileAccount`. Settings are not ported yet, so they come into this slice.
+- **Patients** (`app/lib/dal.ts` patient half, Patient, EmcrAccount, HealthSummaryShareLink).
 - `models/staff-user-link.ts` is still used by the Doctor and Admin models (seed scripts) and the rep app sign-up (`INITIAL_PASSWORD_LOCAL`). Remove it when the reps domain moves.
 - `user_permissions.permission_id` has no ON DELETE CASCADE (see the roles port).
-- Then patients (`app/lib/dal.ts` patient half).

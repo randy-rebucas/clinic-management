@@ -1,18 +1,18 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Settings from '@/models/Settings';
-import Tenant from '@/models/Tenant';
+import { ensureSettings, removeDisplayAdFiles, updateSettings } from '@/lib/data/settings';
+import { getTenantZoneAndCode, setTenantLocationCode, setTenantTimezone } from '@/lib/data/tenants';
+import { UNIQUE_VIOLATION, pgError } from '@/lib/db/errors';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { createAuditLog } from '@/lib/audit';
 import { resolveTimezone } from '@/lib/tz';
 import { CURRENCY_CODES, INVOICE_PREFIX, WEEKDAYS, minutesOf } from '@/lib/clinic-settings';
-import { clearSettingsCache, getDefaultSettings, getSettings } from '@/lib/settings';
+import { clearSettingsCache, getDefaultSettings } from '@/lib/settings';
 import { clearTimezoneCache } from '@/lib/clinic-timezone';
 import { isSMSConfigured } from '@/lib/sms';
 import { isEmailConfigured } from '@/lib/email';
 import { deleteFromCloudinary, isCloudinaryConfigured, ownAdImageRef } from '@/lib/cloudinary';
-import { requireTenantSession, isTenantSessionError, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { BRANCH_CODE, SERIAL_PREFIX, birSettingsOf, birSetupProblems } from '@/lib/bir';
 import { philhealthSettingsOf } from '@/lib/philhealth';
@@ -170,7 +170,10 @@ const settingsUpdateSchema = z.object({
     .optional(),
 });
 
-/** Flatten nested plain objects to dot paths so a partial sub-object doesn't wipe its siblings. */
+/**
+ * Flatten nested plain objects to dot paths: what the change touches, for the audit log. (The
+ * save merges each section the same way, so a partial sub-object doesn't wipe its siblings.)
+ */
 function toSetPaths(obj: Record<string, unknown>, prefix = '', out: Record<string, unknown> = {}) {
   for (const [key, value] of Object.entries(obj)) {
     if (value === undefined) continue;
@@ -215,11 +218,7 @@ async function removeAdImages(tenantId: string, tenantSlug: string, urls: string
     else console.error(`Ad image not removed from Cloudinary: ${ref.publicId}`);
   }
   if (removed.length) {
-    await Settings.updateOne(
-      tenantFilter(tenantId),
-      { $pull: { 'queueSettings.displayAdFiles': { url: { $in: removed } } } },
-      { timestamps: false }
-    ).catch((error) => console.error('Error updating ad image records:', error));
+    await removeDisplayAdFiles(tenantId, removed).catch((error) => console.error('Error updating ad image records:', error));
   }
 }
 
@@ -229,26 +228,19 @@ export async function GET() {
   if (isTenantSessionError(ctx)) return ctx;
 
   try {
-    await connectDB();
-
-    let settings = await Settings.findOne(tenantFilter(ctx.tenantId));
-    if (!settings) {
-      settings = await Settings.create({ ...getDefaultSettings(), tenantId: ctx.tenantObjectId });
-    }
+    const settings = await ensureSettings(ctx.tenantId);
 
     const settingsObj: Record<string, any> = {
       ...getDefaultSettings(),
-      ...settings.toObject(),
+      ...settings,
     };
     if (typeof settingsObj.prescriptionDigitalSignatureEnabled === 'undefined') {
       settingsObj.prescriptionDigitalSignatureEnabled = true;
     }
 
     // The clinic's zone lives on the clinic record; the copy in generalSettings is only a mirror.
-    const tenant = await Tenant.findById(ctx.tenantObjectId)
-      .select('settings.timezone locationCode')
-      .lean<{ settings?: { timezone?: string }; locationCode?: string } | null>();
-    settingsObj.generalSettings = { ...settingsObj.generalSettings, timezone: resolveTimezone(tenant?.settings?.timezone) };
+    const tenant = await getTenantZoneAndCode(ctx.tenantId);
+    settingsObj.generalSettings = { ...settingsObj.generalSettings, timezone: resolveTimezone(tenant?.timezone) };
     settingsObj.locationCode = tenant?.locationCode ?? '';
 
     settingsObj.integrationStatus = {
@@ -281,12 +273,8 @@ export async function PUT(request: NextRequest) {
   const { timezone, version, locationCode, ...fields } = parsed.data;
 
   try {
-    await connectDB();
-
-    // Ensures the tenant's settings document exists (created from defaults if missing).
-    await getSettings(ctx.tenantId);
-
-    const before = await Settings.findOne(tenantFilter(ctx.tenantId)).lean<Record<string, any> | null>();
+    // The tenant's settings document, created from defaults if missing.
+    const before: Record<string, any> | null = await ensureSettings(ctx.tenantId);
     if (!before) return NextResponse.json({ success: false, error: 'Settings not found' }, { status: 404 });
     if (version && before.updatedAt && new Date(before.updatedAt).toISOString() !== version) {
       return NextResponse.json(
@@ -321,10 +309,8 @@ export async function PUT(request: NextRequest) {
     }
 
     const $set = toSetPaths(fields as Record<string, unknown>);
-    const tenant = timezone
-      ? await Tenant.findById(ctx.tenantObjectId).select('settings.timezone').lean<{ settings?: { timezone?: string } } | null>()
-      : null;
-    const oldZone = resolveTimezone(tenant?.settings?.timezone);
+    const tenant = timezone || locationCode !== undefined ? await getTenantZoneAndCode(ctx.tenantId) : null;
+    const oldZone = resolveTimezone(tenant?.timezone);
     if (timezone) $set['generalSettings.timezone'] = timezone;
 
     // What actually changes, for the audit log.
@@ -337,16 +323,12 @@ export async function PUT(request: NextRequest) {
 
     // The location code is unique across clinics: written first, so a taken code saves nothing.
     if (locationCode !== undefined) {
-      const current = await Tenant.findById(ctx.tenantObjectId).select('locationCode').lean<{ locationCode?: string } | null>();
-      const oldCode = current?.locationCode ?? '';
+      const oldCode = tenant?.locationCode ?? '';
       if (locationCode !== oldCode) {
         try {
-          await Tenant.updateOne(
-            { _id: ctx.tenantObjectId },
-            locationCode ? { $set: { locationCode } } : { $unset: { locationCode: 1 } }
-          );
+          await setTenantLocationCode(ctx.tenantId, locationCode || null);
         } catch (error: any) {
-          if (error?.code === 11000) {
+          if (pgError(error)?.code === UNIQUE_VIOLATION) {
             return NextResponse.json({ success: false, error: 'That location code is taken by another clinic. Choose another.' }, { status: 409 });
           }
           throw error;
@@ -358,29 +340,30 @@ export async function PUT(request: NextRequest) {
     // The clinic's zone is written first: if it fails, nothing is saved and the page's version stays good.
     const zoneChanged = Boolean(timezone && timezone !== oldZone);
     if (zoneChanged) {
-      await Tenant.updateOne({ _id: ctx.tenantObjectId }, { $set: { 'settings.timezone': timezone } });
+      await setTenantTimezone(ctx.tenantId, timezone!);
       clearTenantCache();
       clearTimezoneCache(ctx.tenantObjectId);
     }
 
     // The version check is part of the write, so two saves at the same moment can't both pass it.
-    const unchangedSince = version && before.updatedAt ? { updatedAt: before.updatedAt } : {};
-    const settings = Object.keys($set).length
-      ? await Settings.findOneAndUpdate({ ...tenantFilter(ctx.tenantId), ...unchangedSince }, { $set }, { new: true, runValidators: true })
-      : await Settings.findOne(tenantFilter(ctx.tenantId));
+    const updatedAt = await updateSettings(
+      ctx.tenantId,
+      { ...fields, ...(timezone ? { generalSettings: { ...(fields.generalSettings ?? {}), timezone } } : {}) },
+      { unchangedSince: version && before.updatedAt ? new Date(before.updatedAt) : undefined }
+    );
 
-    if (!settings && zoneChanged) {
-      await Tenant.updateOne({ _id: ctx.tenantObjectId }, { $set: { 'settings.timezone': oldZone } });
+    if (!updatedAt && zoneChanged) {
+      await setTenantTimezone(ctx.tenantId, oldZone);
       clearTenantCache();
       clearTimezoneCache(ctx.tenantObjectId);
     }
-    if (!settings && version) {
+    if (!updatedAt && version) {
       return NextResponse.json(
         { success: false, error: 'Someone else saved the settings while you were editing. Reload to see their changes, then make yours again.' },
         { status: 409 }
       );
     }
-    if (!settings) {
+    if (!updatedAt) {
       return NextResponse.json(
         { success: false, error: 'Settings not found' },
         { status: 404 }
@@ -406,7 +389,7 @@ export async function PUT(request: NextRequest) {
       });
     }
 
-    return NextResponse.json({ success: true, data: { version: new Date(settings.updatedAt).toISOString(), changed: changes.length } }, { status: 200 });
+    return NextResponse.json({ success: true, data: { version: updatedAt.toISOString(), changed: changes.length } }, { status: 200 });
   } catch (error: any) {
     console.error('Error updating settings:', error);
     if (error?.name === 'ValidationError' || error?.name === 'CastError') {

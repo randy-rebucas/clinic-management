@@ -1,6 +1,7 @@
 import { DEFAULT_ROLE_PERMISSIONS } from '@/lib/permissions';
 import { STANDARD_ROLE, isStandardRole, type StandardRole } from '@/lib/roles';
 import { createRoleWithGrants, findTenantRoleByName, type RoleRecord } from '@/lib/data/roles';
+import type { DbOrTx } from '@/lib/db';
 
 /** A role row with the Mongo-era `_id` alias, which callers (staff-user-link) still read. */
 export type StandardRoleRecord = RoleRecord & { _id: string };
@@ -14,7 +15,8 @@ const withId = (role: RoleRecord): StandardRoleRecord => ({ ...role, _id: role.i
 export async function createStandardRole(
   tenantId: string | { toString(): string },
   name: StandardRole,
-  overrides: { displayName?: string; description?: string } = {}
+  overrides: { displayName?: string; description?: string } = {},
+  db?: DbOrTx
 ): Promise<{ role: StandardRoleRecord; created: boolean }> {
   const standard = STANDARD_ROLE[name];
   const access = DEFAULT_ROLE_PERMISSIONS[name] ?? [];
@@ -27,7 +29,8 @@ export async function createStandardRole(
       level: standard.level,
       defaultPermissions: access,
     },
-    access
+    access,
+    db
   );
   return { role: withId(role), created };
 }

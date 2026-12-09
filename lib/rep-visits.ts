@@ -1,7 +1,7 @@
 import 'server-only';
 import { Types } from 'mongoose';
 import connectDB from '@/lib/mongodb';
-import Settings from '@/models/Settings';
+import { findSettings } from '@/lib/data/settings';
 import Tenant from '@/models/Tenant';
 import MedicalRepresentative from '@/models/MedicalRepresentative';
 import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
@@ -46,7 +46,7 @@ export async function getClinicForReps(tenantId: string | Types.ObjectId): Promi
   const tid = new Types.ObjectId(String(tenantId));
   const [tenant, settings] = await Promise.all([
     Tenant.findOne({ _id: tid, status: 'active' }).select('name displayName address').lean<any>(),
-    Settings.findOne({ tenantId: tid }).select('clinicName clinicAddress repVisitSettings generalSettings.timezone').lean<any>(),
+    findSettings(String(tid)) as Promise<any>,
   ]);
   if (!tenant) return null;
   return {
