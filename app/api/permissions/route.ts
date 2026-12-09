@@ -1,9 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Permission from '@/models/Permission';
+import {
+  createTenantPermission,
+  getTenantPermission,
+  listTenantPermissions,
+  roleInTenant,
+  userInTenant,
+} from '@/lib/data/roles';
 import { isAdmin, refuseAccess, forgetGrantedPermissions } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter, isValidId } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId, asString } from '@/lib/api/validate';
 
 const createPermissionSchema = z.object({
@@ -24,31 +29,19 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
     const searchParams = request.nextUrl.searchParams;
     const userId = searchParams.get('userId');
     const roleId = searchParams.get('roleId');
     const resource = asString(searchParams.get('resource'));
 
-    const query: Record<string, unknown> = {};
-    if (userId) {
-      if (!isValidId(userId)) return NextResponse.json({ success: true, data: [] });
-      query.user = userId;
-    }
-    if (roleId) {
-      if (!isValidId(roleId)) return NextResponse.json({ success: true, data: [] });
-      query.role = roleId;
-    }
-    if (resource) {
-      query.resource = resource;
-    }
+    if (userId && !isValidId(userId)) return NextResponse.json({ success: true, data: [] });
+    if (roleId && !isValidId(roleId)) return NextResponse.json({ success: true, data: [] });
 
-    const permissions = await Permission.find(tenantFilter(tenantId, query))
-      .populate('user', 'name email')
-      .populate('role', 'name displayName')
-      .sort({ createdAt: -1 })
-      .lean();
+    const permissions = await listTenantPermissions(tenantId, {
+      userId: userId || undefined,
+      roleId: roleId || undefined,
+      resource: resource || undefined,
+    });
 
     return NextResponse.json({ success: true, data: permissions });
   } catch (error: any) {
@@ -64,14 +57,13 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   if (!isAdmin(session)) {
     return refuseAccess(session, 'Admin access required');
   }
 
   try {
-    await connectDB();
     const parsed = await parseBody(request, createPermissionSchema);
     if (isValidationError(parsed)) return parsed;
     const body = parsed.data;
@@ -90,33 +82,20 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const User = (await import('@/models/User')).default;
-    const Role = (await import('@/models/Role')).default;
-
-    // The target user/role must belong to the caller's clinic.
-    if (body.user && !(await User.exists(tenantFilter(tenantId, { _id: body.user })))) {
+    if (body.user && !(await userInTenant(tenantId, body.user))) {
       return NextResponse.json({ success: false, error: 'User not found' }, { status: 404 });
     }
-    if (body.role && !(await Role.exists(tenantFilter(tenantId, { _id: body.role })))) {
+    if (body.role && !(await roleInTenant(tenantId, body.role))) {
       return NextResponse.json({ success: false, error: 'Role not found' }, { status: 404 });
     }
 
-    const permission = await Permission.create({ ...body, tenantId: tenantObjectId });
+    const id = await createTenantPermission(
+      tenantId,
+      body.user ? { userId: body.user } : { roleId: body.role! },
+      { resource: body.resource, actions: body.actions }
+    );
     forgetGrantedPermissions();
-    await permission.populate('user', 'name email');
-    await permission.populate('role', 'name displayName');
-
-    if (body.user) {
-      await User.updateOne(tenantFilter(tenantId, { _id: body.user }), {
-        $addToSet: { permissions: permission._id },
-      });
-    }
-
-    if (body.role) {
-      await Role.updateOne(tenantFilter(tenantId, { _id: body.role }), {
-        $addToSet: { permissions: permission._id },
-      });
-    }
+    const permission = await getTenantPermission(tenantId, id);
 
     return NextResponse.json({ success: true, data: permission }, { status: 201 });
   } catch (error: any) {

@@ -1,13 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Permission', () => ({ default: { find: vi.fn() } }));
+vi.mock('@/lib/data/roles', () => ({ listGrantedPermissions: vi.fn() }));
 vi.mock('@/app/lib/dal', () => ({ verifySession: vi.fn() }));
 vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
 
 import { Types } from 'mongoose';
-import Permission from '@/models/Permission';
+import { listGrantedPermissions } from '@/lib/data/roles';
 import { forgetGrantedPermissions, hasPermission } from '@/app/lib/auth-helpers';
 
 const id = () => String(new Types.ObjectId());
@@ -17,7 +16,7 @@ const USER = id();
 const ROLE = id();
 
 function granted(docs: { resource: string; actions: string[] }[]) {
-  vi.mocked(Permission.find).mockReturnValue({ select: () => ({ lean: vi.fn().mockResolvedValue(docs) }) } as any);
+  vi.mocked(listGrantedPermissions).mockResolvedValue(docs);
 }
 
 const staff = (overrides: Record<string, string> = {}) => ({ userId: USER, role: 'custom', roleId: ROLE, tenantId: TENANT_A, ...overrides });
@@ -36,7 +35,7 @@ describe('granted permissions cache', () => {
   it('reads once for repeated checks', async () => {
     expect(await canRead()).toBe(true);
     expect(await canRead()).toBe(true);
-    expect(Permission.find).toHaveBeenCalledTimes(1);
+    expect(listGrantedPermissions).toHaveBeenCalledTimes(1);
   });
 
   it('a revoked permission is gone at once on this instance', async () => {
@@ -61,7 +60,7 @@ describe('granted permissions cache', () => {
     await canRead(staff({ tenantId: TENANT_B }));
     await canRead(staff({ userId: id() }));
     await canRead(staff({ roleId: id() }));
-    expect(Permission.find).toHaveBeenCalledTimes(4);
+    expect(listGrantedPermissions).toHaveBeenCalledTimes(4);
   });
 
   it('moving someone to another role does not wait for the cache', async () => {
@@ -71,11 +70,9 @@ describe('granted permissions cache', () => {
   });
 
   it('does not keep a failed read, and a failed read grants nothing', async () => {
-    vi.mocked(Permission.find).mockReturnValueOnce({
-      select: () => ({ lean: vi.fn().mockRejectedValue(new Error('throttled')) }),
-    } as any);
+    vi.mocked(listGrantedPermissions).mockRejectedValueOnce(new Error('throttled'));
     expect(await canRead()).toBe(false);
     expect(await canRead()).toBe(true);
-    expect(Permission.find).toHaveBeenCalledTimes(2);
+    expect(listGrantedPermissions).toHaveBeenCalledTimes(2);
   });
 });

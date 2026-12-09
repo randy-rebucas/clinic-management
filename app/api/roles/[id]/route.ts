@@ -1,12 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import mongoose from 'mongoose';
-import Role from '@/models/Role';
-import Permission from '@/models/Permission'; // Import to register model for populate
+import {
+  countUsersWithRole,
+  deleteTenantRole,
+  findTenantRole,
+  getTenantRoleWithPermissions,
+  updateTenantRole,
+} from '@/lib/data/roles';
 import { isAdmin, refuseAccess, forgetGrantedPermissions } from '@/app/lib/auth-helpers';
 import { createAuditLog } from '@/lib/audit';
-import { requireTenantSession, isTenantSessionError, tenantFilter, isValidId, notFound } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zShortText } from '@/lib/api/validate';
 
 const updateRoleSchema = z.object({
@@ -28,12 +31,6 @@ const updateRoleSchema = z.object({
     .optional(),
 });
 
-function ensurePermissionModel() {
-  if (!mongoose.models.Permission) {
-    void Permission;
-  }
-}
-
 // GET single role - admin only
 export async function GET(
   request: NextRequest,
@@ -48,15 +45,11 @@ export async function GET(
   }
 
   try {
-    await connectDB();
-    ensurePermissionModel();
 
     const { id } = await params;
     if (!isValidId(id)) return notFound('Role');
 
-    const role = await Role.findOne(tenantFilter(tenantId, { _id: id }))
-      .populate({ path: 'permissions', select: 'resource actions', match: tenantFilter(tenantId) })
-      .lean();
+    const role = await getTenantRoleWithPermissions(tenantId, id);
 
     if (!role) return notFound('Role');
 
@@ -84,8 +77,6 @@ export async function PUT(
   }
 
   try {
-    await connectDB();
-    ensurePermissionModel();
 
     const { id } = await params;
     if (!isValidId(id)) return notFound('Role');
@@ -94,7 +85,7 @@ export async function PUT(
     if (isValidationError(parsed)) return parsed;
     const { name, ...updates } = parsed.data;
 
-    const role = await Role.findOne(tenantFilter(tenantId, { _id: id }));
+    const role = await findTenantRole(tenantId, id);
     if (!role) return notFound('Role');
 
     if (name !== undefined && name !== role.name) {
@@ -111,11 +102,8 @@ export async function PUT(
       );
     }
 
-    const updatedRole = await Role.findOneAndUpdate(
-      tenantFilter(tenantId, { _id: id }),
-      { $set: updates },
-      { new: true, runValidators: true }
-    ).populate({ path: 'permissions', select: 'resource actions', match: tenantFilter(tenantId) });
+    await updateTenantRole(tenantId, id, updates);
+    const updatedRole = await getTenantRoleWithPermissions(tenantId, id);
 
     const changes = Object.entries(updates)
       .map(([field, newValue]) => ({ field, oldValue: (role as unknown as Record<string, unknown>)[field], newValue }))
@@ -164,11 +152,10 @@ export async function DELETE(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Role');
 
-    const role = await Role.findOne(tenantFilter(tenantId, { _id: id }));
+    const role = await findTenantRole(tenantId, id);
     if (!role) return notFound('Role');
 
     if (role.name === 'admin') {
@@ -178,8 +165,7 @@ export async function DELETE(
       );
     }
 
-    const User = (await import('@/models/User')).default;
-    const usersWithRole = await User.countDocuments({ role: role._id });
+    const usersWithRole = await countUsersWithRole(role.id);
 
     if (usersWithRole > 0) {
       return NextResponse.json(
@@ -188,8 +174,7 @@ export async function DELETE(
       );
     }
 
-    await Role.deleteOne(tenantFilter(tenantId, { _id: id }));
-    await Permission.deleteMany(tenantFilter(tenantId, { role: role._id }));
+    await deleteTenantRole(tenantId, role.id);
     forgetGrantedPermissions();
 
     await createAuditLog({

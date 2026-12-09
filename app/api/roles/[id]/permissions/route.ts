@@ -1,12 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Role from '@/models/Role';
-import Permission from '@/models/Permission';
+import { findTenantRole, replaceRoleGrants } from '@/lib/data/roles';
 import { isAdmin, refuseAccess, forgetGrantedPermissions } from '@/app/lib/auth-helpers';
 import { createAuditLog } from '@/lib/audit';
-import { requireTenantSession, isTenantSessionError, tenantFilter, isValidId, notFound } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { ACCESS_KEYS, ACCESS_LABEL, ACCESS_RESOURCES, allowedKeys, isAdminRole } from '@/lib/roles';
 import { grantKeys, grantsVersion, loadRoleGrantDocs } from '@/lib/roles-page';
@@ -26,14 +23,13 @@ const schema = z.object({
 export async function PUT(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   if (!isAdmin(session)) {
     return refuseAccess(session, 'Admin access required');
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Role');
 
@@ -44,7 +40,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       return NextResponse.json({ success: false, error: `Not a permission this clinic uses: ${unknown.join(', ')}` }, { status: 400 });
     }
 
-    const role = await Role.findOne(tenantFilter(tenantId, { _id: id }));
+    const role = await findTenantRole(tenantId, id);
     if (!role) return notFound('Role');
     if (isAdminRole(role.name)) {
       return NextResponse.json(
@@ -53,7 +49,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       );
     }
 
-    const docs = await loadRoleGrantDocs(tenantObjectId, role._id);
+    const docs = await loadRoleGrantDocs(tenantId, role.id);
     if (grantsVersion(docs) !== parsed.data.version) {
       return NextResponse.json(
         { success: false, error: 'Someone else changed this role while you were editing. Reload to see their changes, then make yours again.' },
@@ -78,20 +74,16 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       }
     }
 
-    const managed = docs.filter((d) => ACCESS_RESOURCES.has(d.resource)).map((d) => d._id);
-    const created = await Permission.insertMany(
-      [...byResource]
+    // Rows for resources the page manages are replaced; the others are kept with their links.
+    await replaceRoleGrants(tenantId, role.id, {
+      removeIds: docs.filter((d) => ACCESS_RESOURCES.has(d.resource)).map((d) => d.id),
+      create: [...byResource]
         .filter(([, actions]) => actions.size > 0)
-        .map(([resource, actions]) => ({ tenantId: tenantObjectId, role: role._id, resource, actions: [...actions].sort() }))
-    );
-    if (managed.length > 0) await Permission.deleteMany({ tenantId: tenantObjectId, _id: { $in: managed } });
+        .map(([resource, actions]) => ({ resource, actions: [...actions].sort() })),
+    });
     forgetGrantedPermissions();
 
-    const kept = docs.filter((d) => !ACCESS_RESOURCES.has(d.resource)).map((d) => d._id);
-    role.permissions = [...kept, ...created.map((c) => c._id as Types.ObjectId)];
-    await role.save();
-
-    const after = await loadRoleGrantDocs(tenantObjectId, role._id);
+    const after = await loadRoleGrantDocs(tenantId, role.id);
     const now = allowedKeys({ name: role.name, grants: grantKeys(after) });
     const added = [...now].filter((k) => !before.has(k));
     const removed = [...before].filter((k) => !now.has(k));
@@ -104,7 +96,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
         tenantId,
         action: 'permission_change',
         resource: 'user',
-        resourceId: role._id,
+        resourceId: role.id,
         description: `Changed what the ${role.displayName || role.name} role allows`,
         changes: [
           ...added.map((k) => ({ field: k, oldValue: 'not allowed', newValue: ACCESS_LABEL[k] })),

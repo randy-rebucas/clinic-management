@@ -2,9 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { cache } from 'react';
 import { createHmac } from 'crypto';
 import { redirect } from 'next/navigation';
-import connectDB from '@/lib/mongodb';
-import Permission from '@/models/Permission';
-import { Types } from 'mongoose';
+import { listGrantedPermissions } from '@/lib/data/roles';
 import { verifySession, verifySessionToken, deriveKey } from './dal';
 import { safeEqual } from '@/lib/cron-auth';
 import { BUILT_IN } from '@/lib/roles';
@@ -138,19 +136,7 @@ export function forgetGrantedPermissions(): void {
 }
 
 async function readGrantedPermissions(userId: string, roleId: string, tenantId: string): Promise<Set<string>> {
-  const owners: Record<string, Types.ObjectId>[] = [];
-  if (userId && Types.ObjectId.isValid(userId)) owners.push({ user: new Types.ObjectId(userId) });
-  if (roleId && Types.ObjectId.isValid(roleId)) owners.push({ role: new Types.ObjectId(roleId) });
-  if (owners.length === 0) return new Set();
-
-  await connectDB();
-  const tenantClause = tenantId && Types.ObjectId.isValid(tenantId)
-    ? { tenantId: new Types.ObjectId(tenantId) }
-    : { $or: [{ tenantId: { $exists: false } }, { tenantId: null }] };
-
-  const docs = await Permission.find({ $and: [tenantClause, { $or: owners }] })
-    .select('resource actions')
-    .lean<{ resource: string; actions?: string[] }[]>();
+  const docs = await listGrantedPermissions(userId, roleId, tenantId || null);
 
   const granted = new Set<string>();
   for (const doc of docs) {

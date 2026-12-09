@@ -17,10 +17,21 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - **Audit ids:** an id that isn't 24-hex (userId, tenantId, resourceId, dataSubject) is stored as null. Mongo threw a CastError for these and lost the whole entry.
 - **Inactive users:** the `isActive` check is gone. `users` has no such column and the Mongoose model had none; `status` alone decides.
 
+- **Roles and permissions** (`lib/data/roles.ts`, no `server-only` because model hooks load it):
+  - The per-request permission check (`app/lib/auth-helpers.ts` readGrantedPermissions). Checked against Mongo on the copied data: all 18 users get the same grants.
+  - `lib/roles-page.ts` (/admin/roles), `lib/standard-roles.ts`, `app/api/roles/*` and `app/api/permissions/*`.
+  - `lib/permissions.ts` is now pure role defaults. Its database functions (getUserPermissions, hasPermission, canAccess/canModify/canDelete) had no callers and were deleted.
+
+### Behavior changes in the roles port
+- `PUT /api/permissions/[id]` now clears the permission cache on success. Before, it only did so on the error path, so an edit took up to a minute to apply.
+- `GET /api/roles` for a non-admin session: the database admin check no longer reads the role through Mongoose populate. It now joins users to roles, so the result is the same.
+- `user_permissions.permission_id` has no ON DELETE CASCADE (`role_permissions` has one). `deleteTenantPermission` removes the link itself. Consider adding the cascade in the next migration.
+
 ## Still on Mongo in these files
 - `app/lib/dal.ts`: the patient and eMCR session functions (Patient, EmcrAccount, HealthSummaryShareLink). They move with the patients domain.
 - `lib/audit-log.ts`, `lib/audit-log-query.ts`, `lib/audit-archive.ts`, and `lib/account.ts` `loadAccountActivity` (audit reads). They move with platform.
 
 ## Next
-- **Tenancy unit:** `lib/account.ts`, staff and user management, roles and permissions (`lib/permissions.ts`, `models/staff-user-link.ts`).
+- **Rest of tenancy:** `lib/account.ts`, staff and user management (`app/api/staff`, `app/api/users`), staff profiles and the staff→User hook (`models/staff-user-link.ts`). `findOrCreateStandardRole` already returns a Postgres row with `_id`.
+- Tenant onboarding (`app/api/tenants/onboard`) still creates roles through the Role model.
 - 92 files still import `models/User`.
