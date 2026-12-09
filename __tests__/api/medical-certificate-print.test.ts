@@ -12,12 +12,11 @@ vi.mock('@/lib/api/tenant-session', async (orig) => ({
   ...(await orig<typeof import('@/lib/api/tenant-session')>()),
   requireTenantSession: vi.fn(),
 }));
-vi.mock('@/models/User', () => ({ default: { findOne: vi.fn() } }));
+vi.mock('@/lib/data/doctors', () => ({ myDoctorProfileId: vi.fn(async () => null) }));
 vi.mock('@/models/Visit', () => ({ default: { findOne: vi.fn() } }));
 vi.mock('@/lib/document-seal', () => ({ issueSeal: vi.fn(), tenantScopedQuery: vi.fn(() => null) }));
 
 import { requireTenantSession } from '@/lib/api/tenant-session';
-import User from '@/models/User';
 import { tenantScopedQuery } from '@/lib/document-seal';
 import { GET } from '@/app/api/visits/[id]/print/medical-certificate/route';
 
@@ -37,9 +36,6 @@ const print = () =>
 describe('printing a medical certificate', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    const q: any = { lean: vi.fn().mockResolvedValue(null) };
-    q.select = vi.fn().mockReturnValue(q);
-    vi.mocked(User.findOne).mockReturnValue(q);
   });
 
   it('is refused to staff who aren’t doctors or admins, before any record is read', async () => {

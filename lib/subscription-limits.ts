@@ -9,7 +9,7 @@ import { getSubscriptionLimitations, checkLimit, hasFeature } from '@/lib/subscr
 import { checkGracePeriod, isActionAllowed } from '@/lib/subscription-grace-period';
 import Patient from '@/models/Patient';
 import { countOpenTenantUsers } from '@/lib/data/users';
-import Doctor from '@/models/Doctor';
+import { countActiveDoctors } from '@/lib/data/doctors';
 import Appointment from '@/models/Appointment';
 import Visit from '@/models/Visit';
 import SmsUsage from '@/models/SmsUsage';
@@ -132,7 +132,7 @@ export async function checkSubscriptionLimit(
       
       case 'createDoctor':
         limitType = 'doctors';
-        currentCount = await Doctor.countDocuments({ tenantId: tid(tenantId), status: 'active' });
+        currentCount = await countActiveDoctors(String(tenantId));
         break;
       
       case 'createAppointment': {
@@ -258,7 +258,7 @@ export async function getSubscriptionUsage(tenantId: string | Types.ObjectId): P
     ] = await Promise.all([
       Patient.countDocuments({ tenantIds: tenantObjectId }),
       countOpenTenantUsers(String(tenantId)),
-      Doctor.countDocuments({ tenantId: tenantObjectId, status: 'active' }),
+      countActiveDoctors(String(tenantId)),
       Appointment.countDocuments({
         tenantId: tenantObjectId,
         createdAt: { $gte: startOfMonth },

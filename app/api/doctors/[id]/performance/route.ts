@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import connectDB from '@/lib/mongodb';
-import Doctor from '@/models/Doctor';
+import { getDoctor, setDoctorPerformanceMetrics } from '@/lib/data/doctors';
 import Appointment from '@/models/Appointment';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import {
@@ -39,10 +39,7 @@ export async function GET(
       return NextResponse.json({ success: false, error: 'Invalid date range' }, { status: 400 });
     }
 
-    const doctor = await Doctor.findOne(tenantFilter(tenantId, { _id: id }))
-      .select('firstName lastName specializationId performanceMetrics')
-      .populate('specializationId', 'name description category')
-      .lean() as any;
+    const doctor = await getDoctor(tenantId, id);
     if (!doctor) {
       return notFound('Doctor');
     }
@@ -82,14 +79,11 @@ export async function GET(
       : 0;
 
     // Update doctor's performance metrics
-    await Doctor.updateOne(tenantFilter(tenantId, { _id: doctor._id }), {
-      $set: {
-        'performanceMetrics.totalAppointments': totalAppointments,
-        'performanceMetrics.completedAppointments': completedAppointments,
-        'performanceMetrics.cancelledAppointments': cancelledAppointments,
-        'performanceMetrics.noShowAppointments': noShowAppointments,
-        'performanceMetrics.lastUpdated': new Date(),
-      },
+    await setDoctorPerformanceMetrics(tenantId, doctor._id, {
+      totalAppointments,
+      completedAppointments,
+      cancelledAppointments,
+      noShowAppointments,
     });
 
     return NextResponse.json({

@@ -1,11 +1,8 @@
 import { NextResponse } from 'next/server';
 import { verifySession } from '@/app/lib/dal';
 import { unauthorizedResponse } from '@/app/lib/auth-helpers';
-import connectDB from '@/lib/mongodb';
 import { getTenantContext } from '@/lib/tenant';
-import { Types } from 'mongoose';
-import User from '@/models/User';
-import Admin from '@/models/Admin';
+import { getAccountWithRole, hasActiveAdminProfile } from '@/lib/data/admins';
 
 export async function GET() {
   const session = await verifySession();
@@ -15,17 +12,12 @@ export async function GET() {
   }
 
   try {
-    await connectDB();
-    
     // Get tenant context for multi-tenant support
     const tenantContext = await getTenantContext();
     const contextTenantId = session.tenantId || tenantContext.tenantId;
     
     // Get user with email, role, and tenantId
-    const user = await User.findById(session.userId)
-      .select('email role adminProfile tenantId')
-      .populate('role', 'name tenantId')
-      .lean() as any;
+    const user = await getAccountWithRole(session.userId);
     
     if (!user || !user.email) {
       return NextResponse.json({ 
@@ -36,7 +28,7 @@ export async function GET() {
     }
     
     // Get user's tenantId (from user record or session)
-    const userTenantId = user.tenantId?.toString() || session.tenantId || contextTenantId;
+    const userTenantId = user.tenantId || session.tenantId || contextTenantId;
     
     // Ensure tenant matching: user's tenant must match the context tenant
     if (contextTenantId && userTenantId && userTenantId !== contextTenantId) {
@@ -52,10 +44,9 @@ export async function GET() {
     
     // Check if user has admin role (tenant-scoped)
     let hasAdminRole = false;
-    if (user.role) {
-      const roleName = user.role?.name || (typeof user.role === 'string' ? user.role : null);
-      const roleTenantId = user.role?.tenantId?.toString() || (typeof user.role === 'object' && user.role?.tenantId ? user.role.tenantId.toString() : null);
-      
+    if (user.roleName) {
+      const { roleName, roleTenantId } = user;
+
       // If tenantId exists, ensure role belongs to same tenant
       if (roleName === 'admin') {
         if (tenantId) {
@@ -73,33 +64,17 @@ export async function GET() {
     }
     
     // Check if Admin profile exists with this email (tenant-scoped)
-    const adminQuery: any = { 
-      email: user.email.toLowerCase().trim(),
-      status: 'active'
-    };
-    
-    if (tenantId) {
-      // Ensure admin profile belongs to the same tenant as the user
-      adminQuery.tenantId = new Types.ObjectId(tenantId);
-    } else {
-      // If no tenant, check for admins without tenantId (backward compatibility)
-      // But also ensure user doesn't have a tenantId
-      if (!userTenantId) {
-        adminQuery.$or = [
-          { tenantId: { $exists: false } },
-          { tenantId: null }
-        ];
-      } else {
-        // User has tenantId but context doesn't - this shouldn't happen, but be safe
-        return NextResponse.json({ 
-          success: false, 
-          isAdmin: false,
-          error: 'Tenant context required' 
-        });
-      }
+    // Ensure the admin profile belongs to the same tenant as the user (or, with no tenant, is
+    // tenant-less too: backward compatibility).
+    if (!tenantId && userTenantId) {
+      // User has tenantId but context doesn't - this shouldn't happen, but be safe
+      return NextResponse.json({
+        success: false,
+        isAdmin: false,
+        error: 'Tenant context required'
+      });
     }
-    
-    const adminProfile = await Admin.findOne(adminQuery).lean();
+    const adminProfile = await hasActiveAdminProfile(user.email, tenantId || null);
     
     // User is admin if they have admin role OR admin profile exists
     // Both must be in the same tenant as the user

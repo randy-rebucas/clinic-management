@@ -10,22 +10,16 @@ vi.mock('@/app/lib/auth-helpers', () => ({
   denyPage: vi.fn(),
   isAdmin: (s: { role?: string } | null) => s?.role === 'admin' || s?.role === 'owner',
 }));
-vi.mock('@/models/User', () => ({ default: { findOne: vi.fn() } }));
+vi.mock('@/lib/data/doctors', () => ({ myDoctorProfileId: vi.fn() }));
 
 import { verifySession } from '@/app/lib/dal';
 import { getPermissionChecker } from '@/app/lib/auth-helpers';
-import User from '@/models/User';
+import { myDoctorProfileId } from '@/lib/data/doctors';
 import { canIssueMedicalCertificates } from '@/lib/doctor-access';
 import { loadPatientRecordPermissions } from '@/lib/patient-record-page';
 
 const TENANT = '507f1f77bcf86cd799439011';
 const USER = '507f1f77bcf86cd799439099';
-
-const userQuery = (doctorProfile?: string) => {
-  const q: any = { lean: vi.fn().mockResolvedValue(doctorProfile === undefined ? null : { doctorProfile }) };
-  q.select = vi.fn().mockReturnValue(q);
-  return q;
-};
 
 function signIn(role: string, granted: string[] = ['patients:read', 'visits:read']) {
   vi.mocked(verifySession).mockResolvedValue({ userId: USER, role, tenantId: TENANT } as any);
@@ -35,20 +29,20 @@ function signIn(role: string, granted: string[] = ['patients:read', 'visits:read
 describe('who issues medical certificates', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(User.findOne).mockReturnValue(userQuery());
+    vi.mocked(myDoctorProfileId).mockResolvedValue(null);
   });
 
   it('doctors, admins and owners, without a lookup', async () => {
     for (const role of ['doctor', 'admin', 'owner']) {
       expect(await canIssueMedicalCertificates({ role, tenantId: TENANT, userId: USER })).toBe(true);
     }
-    expect(User.findOne).not.toHaveBeenCalled();
+    expect(myDoctorProfileId).not.toHaveBeenCalled();
   });
 
   it('other logins linked to a doctor profile at the clinic', async () => {
-    vi.mocked(User.findOne).mockReturnValue(userQuery('507f1f77bcf86cd7994390dd'));
+    vi.mocked(myDoctorProfileId).mockResolvedValue('507f1f77bcf86cd7994390dd');
     expect(await canIssueMedicalCertificates({ role: 'nurse', tenantId: TENANT, userId: USER })).toBe(true);
-    expect((vi.mocked(User.findOne).mock.calls as any)[0][0]).toMatchObject({ _id: USER });
+    expect(myDoctorProfileId).toHaveBeenCalledWith(TENANT, USER);
   });
 
   it('not other staff, nor a login outside a clinic', async () => {
@@ -62,7 +56,7 @@ describe('who issues medical certificates', () => {
 describe('the patient page’s Medical certificate button', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(User.findOne).mockReturnValue(userQuery());
+    vi.mocked(myDoctorProfileId).mockResolvedValue(null);
   });
 
   it('shows for doctors and admins who can read visits', async () => {

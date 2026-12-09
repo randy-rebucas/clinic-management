@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import connectDB from '@/lib/mongodb';
-import Doctor from '@/models/Doctor';
+import { listDoctorSummaries } from '@/lib/data/doctors';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { parseDateParam } from '@/app/api/reports/_lib/report-range';
 import { computeDoctorStats } from '../_lib/doctor-stats';
@@ -32,25 +32,22 @@ export async function GET(request: NextRequest) {
 
     // Every doctor, not only today's active ones: someone now on leave or gone still worked in
     // the period asked about.
-    const doctors = await Doctor.find(tenantFilter(tenantId))
-      .select('firstName lastName title status specializationId')
-      .populate('specializationId', 'name description category')
-      .lean() as any[];
+    const doctors = await listDoctorSummaries(tenantId);
 
-    const stats = await computeDoctorStats(tenantId, doctors.map((d) => d._id), { start, end });
+    const stats = await computeDoctorStats(tenantId, doctors.map((d) => d.id), { start, end });
 
     const productivityReports = doctors.map((doctor) => {
-      const s = stats.get(String(doctor._id))!;
+      const s = stats.get(doctor.id)!;
       const completedAppointments = s.appointmentsByStatus.completed || 0;
       return {
         doctor: {
-          _id: doctor._id,
+          _id: doctor.id,
           name: `${doctor.firstName} ${doctor.lastName}`,
           firstName: doctor.firstName,
           lastName: doctor.lastName,
-          title: doctor.title,
+          title: doctor.title ?? undefined,
           status: doctor.status,
-          specialization: doctor.specializationId?.name || 'Unknown',
+          specialization: doctor.specialization || 'Unknown',
         },
         summary: {
           totalAppointments: s.totalAppointments,

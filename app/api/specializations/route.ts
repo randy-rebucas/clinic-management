@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Specialization from '@/models/Specialization';
+import { serialize } from '@/lib/db/serialize';
+import { UNIQUE_VIOLATION, pgError } from '@/lib/db/errors';
+import { createSpecialization, findSpecializationByNameCI, listActiveSpecializations } from '@/lib/data/specializations';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
-import { parseBody, isValidationError, zShortText, escapeRegex } from '@/lib/api/validate';
-import { sanitizeSearch } from '@/lib/utils';
+import { parseBody, isValidationError, zShortText } from '@/lib/api/validate';
 
 const specializationCreateSchema = z.object({
   // A record id is never a specialty's name (see doctors/_lib/doctor-input.ts).
@@ -30,27 +30,14 @@ export async function GET(request: NextRequest) {
   if (isTenantSessionError(ctx)) return ctx;
 
   try {
-    await connectDB();
-
     const { searchParams } = new URL(request.url);
     const category = searchParams.get('category');
     const search = searchParams.get('search');
 
     // Specializations are global (not tenant-scoped)
-    const query: Record<string, unknown> = { active: true };
-
-    if (category) {
-      query.category = category.slice(0, 200);
-    }
-
-    if (search) {
-      query.name = { $regex: sanitizeSearch(search), $options: 'i' };
-    }
-
-    const specializations = await Specialization.find(query)
-      .select('_id name description category active')
-      .sort({ name: 1 })
-      .lean();
+    const specializations = (
+      await listActiveSpecializations({ category: category?.slice(0, 200) || undefined, search: search?.slice(0, 100) || undefined })
+    ).map(serialize);
 
     return NextResponse.json({
       success: true,
@@ -84,12 +71,8 @@ export async function POST(request: NextRequest) {
   const { name, description, category, active = true } = parsed.data;
 
   try {
-    await connectDB();
-
     // Global, case-insensitive duplicate check
-    const existing = await Specialization.findOne({
-      name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' },
-    }).select('_id').lean();
+    const existing = await findSpecializationByNameCI(name);
     if (existing) {
       return NextResponse.json(
         { success: false, error: 'Specialization already exists' },
@@ -97,7 +80,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const specialization = await Specialization.create({ name, description, category, active });
+    const specialization = serialize(await createSpecialization({ name, description, category, active }));
 
     return NextResponse.json(
       { success: true, data: specialization },
@@ -105,7 +88,7 @@ export async function POST(request: NextRequest) {
     );
   } catch (error: any) {
     console.error('Error creating specialization:', error);
-    if (error?.code === 11000) {
+    if (pgError(error)?.code === UNIQUE_VIOLATION) {
       return NextResponse.json(
         { success: false, error: 'Specialization already exists' },
         { status: 400 }

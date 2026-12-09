@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifySession, type SessionPayload } from '@/app/lib/dal';
 import { unauthorizedResponse } from '@/app/lib/auth-helpers';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
-import Doctor from '@/models/Doctor';
+import { getDoctorSignature, setDoctorSignature } from '@/lib/data/doctors';
+import { getDb } from '@/lib/db';
+import { users } from '@/lib/db/schema';
+import { isHexId } from '@/lib/db/ids';
+import { eq } from 'drizzle-orm';
 import { createAuditLog } from '@/lib/audit';
 import { getClientIp } from '@/lib/middleware/rate-limit';
 import { parseSignatureImage } from '@/lib/doctor-signature';
@@ -15,9 +17,9 @@ import { parseSignatureImage } from '@/lib/doctor-signature';
  */
 
 async function ownDoctorId(userId: string): Promise<string | null> {
-  await connectDB();
-  const user = await User.findById(userId).select('doctorProfile').lean<{ doctorProfile?: unknown } | null>();
-  return user?.doctorProfile ? String(user.doctorProfile) : null;
+  if (!isHexId(userId)) return null;
+  const [row] = await getDb().select({ id: users.doctorProfileId }).from(users).where(eq(users.id, userId)).limit(1);
+  return row?.id ?? null;
 }
 
 const notADoctor = () =>
@@ -30,14 +32,12 @@ export async function GET() {
   const doctorId = await ownDoctorId(session.userId);
   if (!doctorId) return notADoctor();
 
-  const doc = await Doctor.findById(doctorId)
-    .select('+signature.image signature.updatedAt')
-    .lean<{ signature?: { image?: string; updatedAt?: Date } } | null>();
+  const signature = await getDoctorSignature(doctorId);
   return NextResponse.json({
     success: true,
     data: {
-      image: doc?.signature?.image ?? null,
-      updatedAt: doc?.signature?.updatedAt ? new Date(doc.signature.updatedAt).toISOString() : null,
+      image: signature?.image ?? null,
+      updatedAt: signature?.updatedAt ? signature.updatedAt.toISOString() : null,
     },
   });
 }
@@ -53,8 +53,7 @@ export async function PUT(request: NextRequest) {
   const parsed = parseSignatureImage(body?.image);
   if (!parsed.ok) return NextResponse.json({ success: false, error: parsed.error }, { status: 400 });
 
-  const updatedAt = new Date();
-  await Doctor.updateOne({ _id: doctorId }, { $set: { 'signature.image': parsed.image, 'signature.updatedAt': updatedAt } });
+  const updatedAt = (await setDoctorSignature(doctorId, parsed.image))!;
   await audit(request, session, doctorId, 'Saved own signature');
 
   return NextResponse.json({ success: true, data: { image: parsed.image, updatedAt: updatedAt.toISOString() } });
@@ -67,7 +66,7 @@ export async function DELETE(request: NextRequest) {
   const doctorId = await ownDoctorId(session.userId);
   if (!doctorId) return notADoctor();
 
-  await Doctor.updateOne({ _id: doctorId }, { $unset: { signature: 1 } });
+  await setDoctorSignature(doctorId, null);
   await audit(request, session, doctorId, 'Removed own signature');
   return NextResponse.json({ success: true, data: { image: null, updatedAt: null } });
 }

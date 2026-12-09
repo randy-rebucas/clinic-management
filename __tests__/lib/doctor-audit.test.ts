@@ -4,17 +4,8 @@ const CARDIO = '507f1f77bcf86cd799439021';
 const PEDIA = '507f1f77bcf86cd799439022';
 
 vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
-vi.mock('@/models/Specialization', () => ({
-  default: {
-    find: vi.fn(() => ({
-      select: () => ({
-        lean: async () => [
-          { _id: CARDIO, name: 'Cardiology' },
-          { _id: PEDIA, name: 'Pediatrics' },
-        ],
-      }),
-    })),
-  },
+vi.mock('@/lib/data/specializations', () => ({
+  specializationNames: vi.fn(async () => new Map([[CARDIO, 'Cardiology'], [PEDIA, 'Pediatrics']])),
 }));
 
 const { doctorChanges, changedSentence, doctorLabel } = await import('@/app/api/doctors/_lib/doctor-audit');

@@ -3,6 +3,7 @@ import 'server-only';
 import { and, asc, desc, eq, gte, inArray, isNull, lt, ne, or, sql, type SQL } from 'drizzle-orm';
 import { getDb, type DbOrTx } from '@/lib/db';
 import { isHexId, newId } from '@/lib/db/ids';
+import { likeText } from '@/lib/db/search';
 import { roles, users } from '@/lib/db/schema';
 
 /**
@@ -454,7 +455,6 @@ export function userShowWhere(show: UserShowFilter, idleDays: number, now: Date 
 }
 
 /** Escape LIKE wildcards so a search box matches text literally. */
-const likeText = (s: string) => `%${s.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 
 export type TenantUserListRow = TenantAccount & { role: { id: string; name: string; displayName: string } | null };
 

@@ -3,8 +3,7 @@ import Appointment from '@/models/Appointment';
 import Visit from '@/models/Visit';
 import Prescription from '@/models/Prescription';
 import Invoice from '@/models/Invoice';
-import User from '@/models/User';
-import { tenantFilter } from '@/lib/api/tenant-session';
+import { doctorLogins } from '@/lib/data/doctors';
 
 export type DateWindow = { start?: Date | null; end?: Date | null };
 
@@ -50,22 +49,22 @@ function rangeCond(window: DateWindow): Record<string, Date> | null {
  */
 export async function computeDoctorStats(
   tenantId: string,
-  doctorIds: Types.ObjectId[],
+  ids: (string | Types.ObjectId)[],
   window: DateWindow = {}
 ): Promise<Map<string, DoctorStats>> {
   const stats = new Map<string, DoctorStats>();
-  doctorIds.forEach((id) => stats.set(String(id), emptyStats()));
-  if (doctorIds.length === 0) return stats;
+  ids.forEach((id) => stats.set(String(id), emptyStats()));
+  if (ids.length === 0) return stats;
 
+  // The records are still in Mongo; the doctors and their logins are in Postgres.
   const tenantObjectId = new Types.ObjectId(tenantId);
-  const users = await User.find(tenantFilter(tenantId, { doctorProfile: { $in: doctorIds } }))
-    .select('_id doctorProfile')
-    .lean() as any[];
+  const doctorIds = ids.map((id) => new Types.ObjectId(String(id)));
+  const logins = await doctorLogins(tenantId, doctorIds.map(String));
 
   const ownerOf = new Map<string, string>();
   doctorIds.forEach((id) => ownerOf.set(String(id), String(id)));
-  users.forEach((u) => ownerOf.set(String(u._id), String(u.doctorProfile)));
-  const actorIds = [...doctorIds, ...users.map((u) => u._id as Types.ObjectId)];
+  logins.forEach((doctorId, userId) => ownerOf.set(userId, doctorId));
+  const actorIds = [...doctorIds, ...[...logins.keys()].map((u) => new Types.ObjectId(u))];
 
   const range = rangeCond(window);
   const appointmentMatch: Record<string, unknown> = { tenantId: tenantObjectId, doctor: { $in: doctorIds } };

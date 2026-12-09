@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import connectDB from '@/lib/mongodb';
-import Doctor from '@/models/Doctor';
 import Appointment from '@/models/Appointment';
-import '@/models/Specialization';
+import { listDoctorSummaries } from '@/lib/data/doctors';
 import { getPermissionChecker, refuseAccess } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { getSettings } from '@/lib/settings';
 import { combineDateAndTimeInTz, dayRangeInTz, formatInTz } from '@/lib/tz';
@@ -42,11 +41,7 @@ export async function GET(request: NextRequest) {
 
     const withBookings = can('appointments', 'read');
     const [doctors, rows, settings] = await Promise.all([
-      Doctor.find(tenantFilter(tenantId, { status: { $in: ['active', 'on-leave'] } }))
-        .select('firstName lastName title status specializationId schedule availabilityOverrides')
-        .populate('specializationId', 'name')
-        .sort({ lastName: 1, firstName: 1 })
-        .lean<any[]>(),
+      listDoctorSummaries(tenantId, { statuses: ['active', 'on-leave'], withHours: true }),
       withBookings
         ? Appointment.aggregate([
             { $match: { tenantId: tenantObjectId, appointmentDate: { $gte: from, $lte: to }, status: { $ne: 'cancelled' } } },
@@ -81,16 +76,16 @@ export async function GET(request: NextRequest) {
         businessHours: (s?.businessHours ?? []).map((h) => ({ day: String(h.day), open: h.open ?? null, close: h.close ?? null, closed: Boolean(h.closed) })),
         bookings: withBookings ? bookings : null,
         doctors: doctors.map((d) => ({
-          _id: String(d._id),
+          _id: d.id,
           firstName: d.firstName,
           lastName: d.lastName,
-          title: d.title,
+          title: d.title ?? undefined,
           status: d.status,
-          specialty: d.specializationId?.name ?? null,
-          schedule: (d.schedule ?? []).map((x: any) => ({ dayOfWeek: x.dayOfWeek, startTime: x.startTime, endTime: x.endTime, isAvailable: x.isAvailable !== false })),
+          specialty: d.specialization ?? null,
+          schedule: (d.schedule ?? []).map((x) => ({ dayOfWeek: x.dayOfWeek, startTime: x.startTime, endTime: x.endTime, isAvailable: x.isAvailable !== false })),
           availabilityOverrides: (d.availabilityOverrides ?? [])
-            .filter((o: any) => o.date && inWeek.has(timeOffDate(o.date)))
-            .map((o: any) => ({ _id: String(o._id), date: new Date(o.date).toISOString(), isAvailable: o.isAvailable, startTime: o.startTime, endTime: o.endTime, reason: o.reason })),
+            .filter((o) => o.date && inWeek.has(timeOffDate(o.date)))
+            .map((o) => ({ date: new Date(o.date).toISOString(), isAvailable: o.isAvailable, startTime: o.startTime, endTime: o.endTime, reason: o.reason })),
         })),
       },
     });

@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import connectDB from '@/lib/mongodb';
-import Doctor from '@/models/Doctor';
-import User from '@/models/User';
+// Clinical records are still on Mongo until their domains move (docs/postgres-migration/PROGRESS.md).
 import Appointment from '@/models/Appointment';
 import Visit from '@/models/Visit';
 import Prescription from '@/models/Prescription';
-import '@/models/Role';
+import { deleteDoctor, findDoctorLogin, getDoctor, getDoctorRow, updateDoctor } from '@/lib/data/doctors';
+import { updateTenantAccount } from '@/lib/data/users';
+import { FOREIGN_KEY_VIOLATION, pgError } from '@/lib/db/errors';
 import { hasPermission, requirePermission } from '@/app/lib/auth-helpers';
 import { revokeUserSessions } from '@/app/lib/dal';
 import {
@@ -17,7 +17,7 @@ import {
   notFound,
 } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
-import { updateDoctorSchema, duplicateResponse, resolveSpecialization, validationMessage } from '../_lib/doctor-input';
+import { updateDoctorSchema, dbErrorResponse, resolveSpecialization } from '../_lib/doctor-input';
 import { changedSentence, doctorChanges, doctorLabel, logDoctorChange } from '../_lib/doctor-audit';
 
 export async function GET(
@@ -34,18 +34,13 @@ export async function GET(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Doctor');
 
     // Internal notes are for the people who manage doctors (doctors:update); everyone else who
     // may read the roster, medical representatives included, gets the profile without them.
     const canSeeNotes = await hasPermission(session, 'doctors', 'update');
-    const query = Doctor.findOne(tenantFilter(tenantId, { _id: id }))
-      .select(canSeeNotes ? '-performanceMetrics -professionalFees' : '-internalNotes -performanceMetrics -professionalFees')
-      .populate('specializationId', 'name description category');
-    if (canSeeNotes) query.populate('internalNotes.createdBy', 'name');
-    const doctor = await query.lean();
+    const doctor = await getDoctor(tenantId, id, { withNotes: canSeeNotes });
     if (!doctor) {
       return notFound('Doctor');
     }
@@ -73,7 +68,6 @@ export async function PUT(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Doctor');
 
@@ -85,22 +79,18 @@ export async function PUT(
       return NextResponse.json({ success: false, error: resolved.error }, { status: 400 });
     }
 
-    const before = await Doctor.findOne(tenantFilter(tenantId, { _id: id })).lean<Record<string, any> | null>();
+    const before = await getDoctorRow(tenantId, id);
     if (!before) {
       return notFound('Doctor');
     }
 
-    const doctor = await Doctor.findOneAndUpdate(
-      tenantFilter(tenantId, { _id: id }),
-      { $set: resolved },
-      { new: true, runValidators: true }
-    ).populate('specializationId', 'name description category');
+    const doctor = await updateDoctor(tenantId, id, resolved);
     if (!doctor) {
       return notFound('Doctor');
     }
 
     // Compared only on the fields sent; the form sends the whole profile, so most are unchanged.
-    const after = doctor.toObject() as Record<string, any>;
+    const after: Record<string, any> = { ...doctor, specializationId: doctor.specializationId?._id ?? null };
     const sent = Object.fromEntries(Object.keys(resolved).map((k) => [k, after[k]]));
     const changes = await doctorChanges(before, sent);
     if (changes.length) {
@@ -114,25 +104,17 @@ export async function PUT(
 
     // Keep the linked login in step with the doctor's status; a deactivated doctor is signed out.
     if (resolved.status === 'inactive' || resolved.status === 'active') {
-      const user = await User.findOneAndUpdate(
-        tenantFilter(tenantId, { doctorProfile: doctor._id }),
-        { $set: { status: resolved.status } },
-        { new: true }
-      ).select('_id').lean<{ _id: unknown } | null>();
-      if (user && resolved.status === 'inactive') {
-        await revokeUserSessions(String(user._id));
+      const login = await findDoctorLogin(tenantId, id);
+      if (login) {
+        await updateTenantAccount(tenantId, login.id, { status: resolved.status });
+        if (resolved.status === 'inactive') await revokeUserSessions(login.id);
       }
     }
 
     return NextResponse.json({ success: true, data: doctor });
   } catch (error: any) {
-    if (error.name === 'ValidationError') {
-      return NextResponse.json(
-        { success: false, error: validationMessage(error) },
-        { status: 400 }
-      );
-    }
-    if (error.code === 11000) return duplicateResponse(error);
+    const known = dbErrorResponse(error);
+    if (known) return known;
     console.error('Error updating doctor:', error);
     return NextResponse.json(
       { success: false, error: 'Failed to update doctor' },
@@ -159,21 +141,17 @@ export async function DELETE(
     const { id } = await params;
     if (!isValidId(id)) return notFound('Doctor');
 
-    const doctor = await Doctor.findOne(tenantFilter(tenantId, { _id: id }))
-      .select('_id title firstName lastName')
-      .lean<{ _id: Types.ObjectId; title?: string; firstName: string; lastName: string } | null>();
-    if (!doctor) {
+    const row = await getDoctorRow(tenantId, id);
+    if (!row) {
       return notFound('Doctor');
     }
+    const doctor = { _id: row.id, title: row.title, firstName: row.firstName, lastName: row.lastName };
 
-    const user = await User.findOne(tenantFilter(tenantId, { doctorProfile: doctor._id }))
-      .select('_id role')
-      .populate('role', 'name')
-      .lean<{ _id: Types.ObjectId; role?: { name?: string } | null } | null>();
+    const user = await findDoctorLogin(tenantId, id);
 
     // A doctor with patients on record is never deleted: their appointments, notes and
     // prescriptions would lose their doctor. Marking them inactive keeps the history.
-    const actors = user ? [doctor._id, user._id] : [doctor._id];
+    const actors = user ? [doctor._id, user.id] : [doctor._id];
     const [appointments, visits, prescriptions] = await Promise.all([
       Appointment.countDocuments(tenantFilter(tenantId, { doctor: doctor._id })),
       Visit.countDocuments(tenantFilter(tenantId, { provider: { $in: actors } })),
@@ -198,27 +176,35 @@ export async function DELETE(
       );
     }
 
-    await Doctor.deleteOne(tenantFilter(tenantId, { _id: doctor._id }));
-
     // The login goes with the profile only when it is a doctor-only account. Someone who added
     // themselves as a doctor (an admin, an owner) keeps their own login; it is just unlinked.
-    let login: 'none' | 'removed' | 'unlinked' = 'none';
-    if (user) {
-      const ownLogin = String(user._id) === session.userId;
-      if (!ownLogin && user.role?.name === 'doctor') {
-        await User.deleteOne(tenantFilter(tenantId, { _id: user._id }));
-        await revokeUserSessions(String(user._id));
-        login = 'removed';
-      } else {
-        await User.updateOne(tenantFilter(tenantId, { _id: user._id }), { $unset: { doctorProfile: 1 } });
-        login = 'unlinked';
-      }
+    // A doctor-only login that other records still name is closed rather than deleted.
+    const removeLogin = !!user && user.id !== session.userId && user.roleName === 'doctor';
+    let login: Awaited<ReturnType<typeof deleteDoctor>>;
+    try {
+      login = await deleteDoctor(tenantId, id, user ? { userId: user.id, action: removeLogin ? 'remove' : 'unlink' } : null);
+    } catch (error) {
+      // A record in Postgres still points at the doctor: treat it as in use.
+      if (pgError(error)?.code !== FOREIGN_KEY_VIOLATION) throw error;
+      return NextResponse.json(
+        { success: false, error: 'This doctor still has records on file, so the profile can’t be deleted. Mark them inactive instead.' },
+        { status: 409 }
+      );
     }
+    if (user && (login === 'removed' || login === 'closed')) await revokeUserSessions(user.id);
 
     await logDoctorChange(ctx, request, {
       action: 'delete',
       doctorId: doctor._id,
-      description: `Removed ${doctorLabel(doctor)}${login === 'removed' ? ' and their sign-in account' : login === 'unlinked' ? '; their sign-in account was kept' : ''}`,
+      description: `Removed ${doctorLabel(doctor)}${
+        login === 'removed'
+          ? ' and their sign-in account'
+          : login === 'closed'
+            ? '; their sign-in account was closed'
+            : login === 'unlinked'
+              ? '; their sign-in account was kept'
+              : ''
+      }`,
     });
 
     return NextResponse.json({ success: true, data: {} });

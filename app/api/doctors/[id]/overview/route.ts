@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { Types } from 'mongoose';
 import connectDB from '@/lib/mongodb';
-import Doctor from '@/models/Doctor';
+import { doctorExists } from '@/lib/data/doctors';
 import Appointment from '@/models/Appointment';
 import { getPermissionChecker, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, tenantFilter, isValidId, notFound } from '@/lib/api/tenant-session';
@@ -38,7 +38,7 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
     await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Doctor');
-    const exists = await Doctor.exists(tenantFilter(tenantId, { _id: id }));
+    const exists = await doctorExists(tenantId, id);
     if (!exists) return notFound('Doctor');
 
     const tz = await getTenantTimezone(tenantId);

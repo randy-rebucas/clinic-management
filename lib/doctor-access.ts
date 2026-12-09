@@ -1,15 +1,8 @@
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
 import { isAdmin } from '@/app/lib/auth-helpers';
-import { tenantFilter } from '@/lib/api/tenant-session';
+import { myDoctorProfileId } from '@/lib/data/doctors';
 
 /** The doctor profile linked to this login, if any. */
-export async function myDoctorProfileId(tenantId: string, userId: string): Promise<string | null> {
-  const user = await User.findOne(tenantFilter(tenantId, { _id: userId }))
-    .select('doctorProfile')
-    .lean<{ doctorProfile?: unknown } | null>();
-  return user?.doctorProfile ? String(user.doctorProfile) : null;
-}
+export { myDoctorProfileId };
 
 /**
  * Whether this login may issue medical certificates: doctors, clinic admins and owners, and any
@@ -18,7 +11,6 @@ export async function myDoctorProfileId(tenantId: string, userId: string): Promi
 export async function canIssueMedicalCertificates(session: { role?: string; tenantId?: string; userId: string }): Promise<boolean> {
   if (session.role === 'doctor' || isAdmin(session)) return true;
   if (!session.tenantId) return false;
-  await connectDB();
   return !!(await myDoctorProfileId(session.tenantId, session.userId));
 }
 

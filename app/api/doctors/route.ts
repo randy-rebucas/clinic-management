@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Doctor from '@/models/Doctor';
+import { createDoctor, listDoctors } from '@/lib/data/doctors';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
-import { createDoctorSchema, duplicateResponse, resolveSpecialization, validationMessage } from './_lib/doctor-input';
+import { createDoctorSchema, dbErrorResponse, resolveSpecialization } from './_lib/doctor-input';
 import { doctorChanges, doctorLabel, logDoctorChange } from './_lib/doctor-audit';
 
 export async function GET() {
@@ -18,16 +17,10 @@ export async function GET() {
   }
 
   try {
-    await connectDB();
-
     // List fields only: internal notes are staff-only (and this list is open to medical
     // representatives), and the stored performance snapshot is stale; figures come from the
     // productivity reports instead.
-    const doctors = await Doctor.find(tenantFilter(tenantId))
-      .select('-internalNotes -performanceMetrics -availabilityOverrides -professionalFees')
-      .populate('specializationId', 'name description category')
-      .sort({ createdAt: -1 })
-      .lean();
+    const doctors = await listDoctors(tenantId);
 
     return NextResponse.json({ success: true, data: doctors });
   } catch (error: any) {
@@ -42,7 +35,7 @@ export async function GET() {
 export async function POST(request: NextRequest) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'doctors', 'write');
   if (permissionCheck) {
@@ -50,7 +43,6 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
     const parsed = await parseBody(request, createDoctorSchema);
     if (isValidationError(parsed)) return parsed;
 
@@ -80,23 +72,17 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const doctor = await Doctor.create({ ...resolved, tenantId: tenantObjectId });
+    const { doctor } = await createDoctor(tenantId, { ...resolved, specializationId: resolved.specializationId });
     await logDoctorChange(ctx, request, {
       action: 'create',
       doctorId: doctor._id,
       description: `Added ${doctorLabel(doctor)}`,
-      changes: await doctorChanges({}, doctor.toObject()),
+      changes: await doctorChanges({}, { ...doctor, specializationId: resolved.specializationId }),
     });
-    await doctor.populate('specializationId', 'name description category');
     return NextResponse.json({ success: true, data: doctor }, { status: 201 });
   } catch (error: any) {
-    if (error.name === 'ValidationError') {
-      return NextResponse.json(
-        { success: false, error: validationMessage(error) },
-        { status: 400 }
-      );
-    }
-    if (error.code === 11000) return duplicateResponse(error);
+    const known = dbErrorResponse(error);
+    if (known) return known;
     console.error('Error creating doctor:', error);
     return NextResponse.json(
       { success: false, error: 'Failed to create doctor' },

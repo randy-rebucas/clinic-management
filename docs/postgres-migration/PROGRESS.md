@@ -39,12 +39,36 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - **Profile conflict:** when the email already belongs to an account with another profile, the profile is saved without an account. The account is not linked; the User pre-save hook refused the same case.
 - **Duplicate emails:** they are detected by Postgres code 23505 instead of Mongo 11000.
 
+- **Doctors** (`lib/data/doctors.ts`, `lib/data/specializations.ts`):
+  - `app/api/doctors` (list, add) and `app/api/doctors/[id]` (read, change, remove), plus `notes`, `schedule`, `roster` and `app/api/v1/doctors`.
+  - The doctor lookups in `overview`, `performance`, `productivity` and `_lib/doctor-stats.ts`. Their appointment, visit, prescription and invoice figures still come from Mongo.
+  - The doctor's own signature (`app/api/account/signature`), document signers (`lib/doctor-signature.ts`), `lib/doctor-access.ts`, and the doctor counts in `lib/subscription-limits.ts`.
+  - The specialty catalogue (`app/api/specializations/*`) and specialty resolution in the doctor form.
+- **Account step shared:** `lib/data/profile-accounts.ts` (`ensureProfileAccount`) now creates or links the login for staff and doctors; admins will use it with onboarding.
+- **Admin check** (`lib/data/admins.ts`): `app/api/user/is-admin`.
+- **Helpers:** `lib/db/errors.ts` (`pgError`: SQLSTATE and constraint name through Drizzle's wrapper), `lib/db/search.ts` (ILIKE patterns with wildcards escaped).
+- **Check on the copied data:** doctor lists, active counts, internal notes with authors, time off, signatures and every login's doctor link match Mongo (17 checks, 2 clinics).
+
+### Behavior changes in the doctors port
+- **Account creation:** `POST /api/doctors` creates the profile and the login (role "doctor") in one transaction, as staff do. Before, a Mongoose post-save hook did it.
+- **Duplicates:** a duplicate email or licence is detected by constraint name (`doctors_tenant_email_uq`, `doctors_tenant_license_number_uq`). A specialty id that does not exist now gets a 400; Mongo stored the dangling id.
+- **Removing a doctor-only login:** when other records still name the login (it wrote a note on another doctor, uploaded a file), the foreign keys forbid deleting it. The login is closed instead: it is unlinked, set inactive and signed out. The audit entry says "their sign-in account was closed".
+- **`/api/doctors/[id]/fees` removed.** `professionalFees` was never in the Doctor schema, so Mongoose strict mode dropped every fee: GET always returned `[]` and POST stored nothing. No client called it (web, eMCR, eMedRoute, desktop). Professional fees live on invoices (`professionalFeeDoctor`).
+- **Roster time off:** entries no longer carry `_id`. The copy drops subdocument ids from `availabilityOverrides`, and no client used them.
+- **Productivity report:** doctors are listed by last then first name. Before, the order was Mongo's natural order.
+- **Specialty list order:** Postgres sorts names by the database collation. Local en_US puts "Emergency Medicine" before "ENT"; Mongo compared bytes. Check Neon's collation at cutover if the order matters.
+- **Specialty typed twice at once:** the second request reuses the first one's row (unique name, `ON CONFLICT DO NOTHING`) instead of failing.
+- **Performance snapshot:** `performanceMetrics` is merged into the jsonb, so a stored `averageRating` survives, as with Mongo's dotted `$set`.
+
 ## Still on Mongo in these files
 - `app/lib/dal.ts`: the patient and eMCR session functions (Patient, EmcrAccount, HealthSummaryShareLink). They move with the patients domain.
 - `lib/audit-log.ts`, `lib/audit-log-query.ts`, `lib/audit-archive.ts`, and `lib/account.ts` `loadAccountActivity` (audit reads). They move with platform.
+- **Doctor reads in other domains** still populate Doctor from Mongo: appointments, queue, invoices, referrals, waitlist, patient-app routes, reports, automations, `lib/clinic-website.ts`, `lib/rooms-page.ts`, `lib/payments/accounts.ts`, `app/(app)/admin/payment-accounts`. They move with their domains. Until then, a doctor added through the API exists only in Postgres and those screens don't list them; this is expected before cutover.
+- `app/api/doctors/[id]` DELETE counts appointments, visits and prescriptions in Mongo before removing a doctor.
+- Specialty reads in `app/api/patients/_lib/doctor-summary.ts`, `app/api/patients/me/referrals/_lib/referral-view.ts`, `app/api/referrals/form-context`, `lib/appointments-page.ts`, `lib/clinic-website.ts` and `lib/referral-letter.ts`.
 
 ## Next
-- **Doctors and admins:** profiles still save through Mongoose with the `staff-user-link` hook, which writes User to Mongo. Covers `app/api/doctors/*` and tenant onboarding. Port them with the doctors domain, reusing `ensureStaffAccount` in `lib/data/staff.ts`, which needs generalising beyond the four staff kinds.
-- **Doctor signature:** `app/api/account/signature` stays on Mongo until the doctors domain, because document printing reads it.
-- Tenant onboarding (`app/api/tenants/onboard`) still creates roles through the Role model.
-- 92 files still import `models/User`.
+- **Tenant onboarding** (`app/api/tenants/onboard`, `scripts/onboard-tenant.ts`): tenant, permissions, roles, admin profile, admin login and settings in one transaction, with the admin profile through `ensureProfileAccount`. Settings are not ported yet, so they come into this slice.
+- `models/staff-user-link.ts` is still used by the Doctor and Admin models (seed scripts) and the rep app sign-up (`INITIAL_PASSWORD_LOCAL`). Remove it when the reps domain moves.
+- `user_permissions.permission_id` has no ON DELETE CASCADE (see the roles port).
+- Then patients (`app/lib/dal.ts` patient half).
