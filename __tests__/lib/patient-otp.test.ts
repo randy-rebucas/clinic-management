@@ -6,13 +6,12 @@ vi.mock('@/lib/data/patient-auth', () => ({ findActivePatientOnPhone: vi.fn(), g
 vi.mock('@/models/MobileDevice', () => ({ default: {} }));
 vi.mock('@/lib/otp', () => ({ consumeOtp: vi.fn(), startOtp: vi.fn() }));
 
-import { Types } from 'mongoose';
 import { findActivePatientOnPhone, getSignInPatient } from '@/lib/data/patient-auth';
 import { consumeOtp } from '@/lib/otp';
 import { consumePatientOtp } from '@/app/api/patients/auth/shared';
 
 const OWN = '507f1f77bcf86cd799439011';
-const SIBLING = new Types.ObjectId('507f1f77bcf86cd799439022');
+const SIBLING = '507f1f77bcf86cd799439022';
 const TENANT = '507f1f77bcf86cd799439055';
 /** A record as getSignInPatient returns it. */
 const record = (extra: Record<string, unknown>) => ({ _id: OWN, active: true, ...extra }) as any;
@@ -22,7 +21,7 @@ describe('consumePatientOtp', () => {
   beforeEach(() => vi.clearAllMocks());
 
   it('by phone: opens the record the code was sent for, and it must still carry the number', async () => {
-    vi.mocked(consumeOtp).mockResolvedValue({ ok: true, phone: PHONE, patientId: new Types.ObjectId(OWN) });
+    vi.mocked(consumeOtp).mockResolvedValue({ ok: true, phone: PHONE, patientId: OWN });
     vi.mocked(findActivePatientOnPhone).mockResolvedValue(record({}));
 
     const result = await consumePatientOtp({ phone: '09171234567' }, '123456');
@@ -38,7 +37,7 @@ describe('consumePatientOtp', () => {
   });
 
   it('by phone: refuses a clinic the record does not belong to', async () => {
-    vi.mocked(consumeOtp).mockResolvedValue({ ok: true, phone: PHONE, patientId: new Types.ObjectId(OWN) });
+    vi.mocked(consumeOtp).mockResolvedValue({ ok: true, phone: PHONE, patientId: OWN });
     vi.mocked(findActivePatientOnPhone).mockResolvedValue(null as any);
 
     expect(await consumePatientOtp({ phone: PHONE, tenantId: TENANT }, '123456')).toEqual({ ok: false, reason: 'invalid' });
@@ -57,7 +56,7 @@ describe('consumePatientOtp', () => {
   });
 
   it("by record: a code sent to the record's own phone proves it", async () => {
-    vi.mocked(consumeOtp).mockResolvedValue({ ok: true, phone: PHONE, patientId: new Types.ObjectId(OWN) });
+    vi.mocked(consumeOtp).mockResolvedValue({ ok: true, phone: PHONE, patientId: OWN });
     vi.mocked(getSignInPatient).mockResolvedValue(record({ phone: PHONE }));
 
     expect(await consumePatientOtp({ patientId: String(OWN) }, '123456')).toMatchObject({ ok: true });

@@ -111,6 +111,13 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - None intended. A `tenantId` in a sign-in body is compared in lower case; a token whose `patientId` isn't an id is refused before any lookup (Mongo threw a CastError, which ended the same way).
 - **Must move together before cutover:** the eMCR account sign-in (`lib/emcr/session.ts`, `lib/emcr/account.ts`, `lib/emcr/password.ts`, `app/api/emcr/account/password`) still reads the patient's session version from Mongo when it issues tokens, and the patient app `me` route reads `hasPassword` from Mongo. They move with the eMCR account part, next.
 
+- **Phone codes** (`lib/otp.ts`, storage in `lib/data/otp-challenges.ts`, `otp_challenges`): every flow's codes (patient, eMCR, public booking and registration, rep sign-up and sign-in). The provider logic (Twilio Verify or a local hash) is unchanged; only storage moved. The attempt count is raised under a row lock, so parallel guesses still can't pass the limit, and a right code is spent once (delete only if no other attempt has counted since).
+  - No comparison on the copy: challenges live 10 minutes and nothing reads old ones.
+
+### Behavior changes in the phone-code port
+- `consumeOtp` returns `patientId` as a string (was an ObjectId); every caller already compared it as a string.
+- Expired challenges wait for the cleanup cron instead of Mongo's TTL index; every query already ignores them.
+
 ## Still on Mongo in these files
 - `app/lib/dal.ts`: the patient and eMCR session functions (Patient, EmcrAccount, HealthSummaryShareLink). They move with the patients domain.
 - `lib/audit-log.ts`, `lib/audit-log-query.ts`, `lib/audit-archive.ts`, and `lib/account.ts` `loadAccountActivity` (audit reads). They move with platform.
@@ -122,7 +129,7 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - Specialty reads in `app/api/patients/_lib/doctor-summary.ts`, `app/api/patients/me/referrals/_lib/referral-view.ts`, `app/api/referrals/form-context`, `lib/appointments-page.ts`, `lib/clinic-website.ts` and `lib/referral-letter.ts`.
 
 ## Next
-- **Patients, next parts:** eMCR accounts (`lib/emcr/*`, `app/api/emcr/*`, the EmcrAccount half of `app/lib/dal.ts`, EmcrInvite, OTP challenges in `lib/otp.ts`), then mobile devices and health-summary share links (the rest of `revokeAllPatientAccess`, `lib/push-notifications.ts`, `lib/health-summary-share.ts`), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
+- **Patients, next parts:** eMCR accounts (`lib/emcr/*`, `app/api/emcr/*`, the EmcrAccount half of `app/lib/dal.ts`, EmcrInvite; it needs `lib/patient-family` (`personRecordIds`, guardians) and the activation codes and voucher batches of `lib/emcr/activation.ts` and `vouchers.ts`), then mobile devices and health-summary share links (the rest of `revokeAllPatientAccess`, `lib/push-notifications.ts`, `lib/health-summary-share.ts`), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
 - `models/staff-user-link.ts` is still used by the Doctor and Admin models (seed scripts) and the rep app sign-up (`INITIAL_PASSWORD_LOCAL`). Remove it when the reps domain moves.
 - `user_permissions.permission_id` has no ON DELETE CASCADE (see the roles port).
-- **Cleanup cron** for the tables whose Mongo TTL index is gone (the `// TTL:` comments in `lib/db/schema`), starting with `refresh_tokens`.
+- **Cleanup cron** for the tables whose Mongo TTL index is gone (the `// TTL:` comments in `lib/db/schema`), starting with `refresh_tokens` and `otp_challenges`.
