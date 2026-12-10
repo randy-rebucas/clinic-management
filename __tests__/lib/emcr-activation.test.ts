@@ -99,7 +99,7 @@ describe('redeemActivationCode', () => {
 
   it('refuses a malformed or unknown code without touching the database for the account', async () => {
     expect(await redeemActivationCode(ACCOUNT, 'nope', NOW)).toEqual({ ok: false, reason: 'invalid' });
-    vi.mocked(findActivationCode).mockResolvedValue(null);
+    vi.mocked(findActivationCode).mockResolvedValue(null as any);
     expect(await redeemActivationCode(ACCOUNT, 'ABCD-EFGH-JKMN', NOW)).toEqual({ ok: false, reason: 'invalid' });
     expect(extendEmcrActivation).not.toHaveBeenCalled();
   });
