@@ -168,18 +168,31 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - The upload answer is the new file's details (without `url`), as before; it is no longer null when the patient vanished mid-upload (that answers 404).
 - Removed `ownAttachmentMatch` (`lib/patient-attachments.ts`), a Mongo `$elemMatch` helper nothing uses now.
 
+- **Patients, staff side part B: the roster** (`lib/data/patient-roster.ts`): `patients/insights`, `patients/possible-duplicates`, `patients/export`, `patients/public` (self-registration), `v1/patients` and `v1/patients/[id]` (public REST API), `reports/demographics`, and the welcome message (`lib/automations/welcome-messages.ts`).
+  - New helpers: `patientInsights`, `demographicsReport`, `possibleDuplicatePatients`, `apiListPatients`, `apiGetPatient`; `exportClinicPatients` and `clinicHasPatientEmail` (`lib/data/patients.ts`). `createClinicPatient` takes `{ selfRegistered }`.
+  - **`patient.created` webhook:** Mongoose's save hook sent it for every new patient. Postgres has no hook, so `patientCreatedWebhook` (`lib/webhook-model-hooks.ts`) is called by each route that creates a patient there: staff registration, self-registration and `v1/patients`. The staff registration port had missed it; fixed here.
+  - `broadcast`, `communications/broadcast` and `communications/bulk` move with messaging (they send through SMS/email and pick by last visit). The remaining staff patient routes (`[id]/alerts`, `clinical-summary`, `[id]/export`, `record`, `vitals`, `patients/appointments`) read visits and appointments and move with them.
+  - **Check on the copied data:** insights, demographics, the v1 pages, the duplicate check and export for one clinic's 3,607 patients (54 checks). The 6 differences all come from the 3 records the copy rejects (open question 2).
+
+### Behavior changes in the roster port
+- **Address no longer required.** Mongoose required street, city, state and zip code on every save; Postgres keeps them nullable (see the schema notes). Staff registration (ported earlier, not noted then), self-registration and `v1/patients` now accept a record without an address. `v1/patients` still requires one in its own schema.
+- **Self-registration errors:** a missing required field answers 400 "Validation error occurred" (Mongoose listed the failing fields). The 409 for a duplicate key is gone: the only unique key is the patient code, which is retried.
+- **Name matches in the duplicate check** compare with `lower()`, not a case-insensitive regex; the same for ASCII names.
+- Age bands, months and days are counted in SQL with the same boundaries and the clinic's timezone; ties in the tag and city lists sort by byte order, as Mongo did.
+
 ## Still on Mongo in these files
 - `app/lib/dal.ts`: the patient and eMCR session functions (Patient, EmcrAccount, HealthSummaryShareLink). They move with the patients domain.
 - `lib/audit-log.ts`, `lib/audit-log-query.ts`, `lib/audit-archive.ts`, and `lib/account.ts` `loadAccountActivity` (audit reads). They move with platform.
 - **Doctor reads in other domains** still populate Doctor from Mongo: appointments, queue, invoices, referrals, waitlist, patient-app routes, reports, automations, `lib/clinic-website.ts`, `lib/rooms-page.ts`, `lib/payments/accounts.ts`, `app/(app)/admin/payment-accounts`. They move with their domains. Until then, a doctor added through the API exists only in Postgres and those screens don't list them; this is expected before cutover.
 - `app/api/doctors/[id]` DELETE counts appointments, visits and prescriptions in Mongo before removing a doctor.
-- **Patient reads and writes elsewhere:** about 140 files still use `models/Patient` (the other `app/api/patients/*` routes, the patient app under `me/`, patient sign-in and sessions in `app/lib/dal.ts` and `auth/shared.ts`, appointments, visits, billing, reports, automations). Before cutover, a patient registered through `/api/patients` exists only in Postgres: the welcome message (`lib/automations/welcome-messages.ts`) doesn't find them, nor do those screens. `revokeAllPatientAccess` after a phone change still runs on Mongo.
+- **Patient reads and writes elsewhere:** about 140 files still use `models/Patient` (the other `app/api/patients/*` routes, the patient app under `me/`, patient sign-in and sessions in `app/lib/dal.ts` and `auth/shared.ts`, appointments, visits, billing, reports, automations). Before cutover, a patient registered through `/api/patients`, self-registration or `v1/patients` exists only in Postgres, and the screens still on Mongo don't find them. `revokeAllPatientAccess` after a phone change still runs on Mongo.
 - **Tenant model:** about 50 files still read `models/Tenant` (subscription, platform console, patient app, emcr, reps, automations, public tenant lookups). They move with their domains; a clinic onboarded now is missing from them before cutover.
 - `lib/clinic-settings-page.ts`: AuditLog, Counter and Invoice reads. `app/api/medical-representatives/clinics`: the Tenant query.
 - Specialty reads in `app/api/patients/_lib/doctor-summary.ts`, `app/api/patients/me/referrals/_lib/referral-view.ts`, `app/api/referrals/form-context`, `lib/appointments-page.ts`, `lib/clinic-website.ts` and `lib/referral-letter.ts`.
 
 ## Next
-- **Patients, next parts:** mobile devices and health-summary share links (the rest of `revokeAllPatientAccess`, `lib/push-notifications.ts`, `lib/health-summary-share.ts`), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
+- **Web app first (decided 2026-12-10):** appointments, queue and visits next (with the patient routes that read them), then prescriptions and lab, billing and HMO, inventory, platform, messaging (with `broadcast`, `communications/*`, `[id]/messages`), reports, automations.
+- **Then the apps' APIs**, before the single cutover: mobile devices and health-summary share links (the rest of `revokeAllPatientAccess`, `lib/push-notifications.ts`, `lib/health-summary-share.ts`), the patient app (`me/*`), eMCR and the rep app.
 - `models/staff-user-link.ts` is still used by the Doctor and Admin models (seed scripts) and the rep app sign-up (`INITIAL_PASSWORD_LOCAL`). Remove it when the reps domain moves.
 - `user_permissions.permission_id` has no ON DELETE CASCADE (see the roles port).
 - **Cleanup cron** for the tables whose Mongo TTL index is gone (the `// TTL:` comments in `lib/db/schema`), starting with `refresh_tokens` and `otp_challenges`.

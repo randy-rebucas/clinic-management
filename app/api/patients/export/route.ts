@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 import { logDataExport } from '@/lib/audit';
-import { Types } from 'mongoose';
+import { exportClinicPatients } from '@/lib/data/patients';
 
 const MAX_EXPORT = 1000;
 
@@ -45,8 +43,6 @@ export async function POST(request: NextRequest) {
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
-
     const body = await request.json().catch(() => null);
     const { patientIds = [], format = 'csv' } = body ?? {};
     const columns: string[] | undefined = Array.isArray(body?.columns)
@@ -76,12 +72,10 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const patients = await Patient.find(
-      patientTenantFilter(tenantId, { _id: { $in: validIds.map((id) => new Types.ObjectId(id)) } })
-    )
-      // Only the exportable columns, in JSON too: never guardians, account links or auth fields.
-      .select(columns?.length ? columns.join(' ') : [...EXPORTABLE_COLUMNS].join(' '))
-      .lean();
+    // Only the exportable columns, in JSON too: never guardians, account links or auth fields.
+    const patients = (await exportClinicPatients(tenantId, validIds)).map((p) =>
+      pickPaths(p, columns?.length ? columns : [...EXPORTABLE_COLUMNS])
+    );
 
     if (patients.length === 0) {
       return NextResponse.json(
@@ -139,6 +133,24 @@ export async function POST(request: NextRequest) {
       { status: 500 }
     );
   }
+}
+
+/**
+ * `_id` and the fields at these paths ('address.city' keeps `{ address: { city } }`), as a
+ * Mongo projection returned them. A path the record lacks is left out.
+ */
+function pickPaths(doc: Record<string, unknown>, paths: string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = { _id: doc._id };
+  for (const path of paths) {
+    const parts = path.split('.');
+    let src: unknown = doc;
+    for (const part of parts) src = (src as Record<string, unknown> | undefined)?.[part];
+    if (src === undefined) continue;
+    let dst = out;
+    for (const part of parts.slice(0, -1)) dst = (dst[part] ??= {}) as Record<string, unknown>;
+    dst[parts[parts.length - 1]] = src;
+  }
+  return out;
 }
 
 /**

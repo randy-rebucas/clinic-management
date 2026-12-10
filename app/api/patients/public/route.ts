@@ -1,8 +1,5 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Tenant from '@/models/Tenant';
 import logger from '@/lib/logger';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { Types } from 'mongoose';
@@ -14,7 +11,11 @@ import { normalizePhone } from '@/lib/phone';
 import { turnstileRejection } from '@/lib/turnstile';
 import { phoneProofMatches, phoneProofRequiredResponse, publicPhoneProofRequired } from '@/lib/public-phone-proof';
 import { setSmsPreference } from '@/lib/sms-preferences';
-import { patientFieldsSchema, cleanPatientInput, nextPatientCode } from '@/lib/patient-schema';
+import { patientFieldsSchema, cleanPatientInput } from '@/lib/patient-schema';
+import { activeClinicName } from '@/lib/data/tenants';
+import { clinicHasPatientEmail, createClinicPatient, PatientInputError } from '@/lib/data/patients';
+import { NOT_NULL_VIOLATION, pgError } from '@/lib/db/errors';
+import { patientCreatedWebhook } from '@/lib/webhook-model-hooks';
 
 // Self-registration may only fill in demographic/medical history fields; status, tags,
 // segment flags, tenant links, codes and credentials are staff/system controlled.
@@ -49,8 +50,6 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
     const parsed = await parseBody(request, publicRegistrationSchema);
     if (isValidationError(parsed)) return parsed;
     const { tenantId: requestedTenantId, turnstileToken, phoneProof, smsPromoConsent, ...fields } = parsed.data;
@@ -58,9 +57,8 @@ export async function POST(request: NextRequest) {
     // The clinic comes from the subdomain; an explicit id is accepted only for an active clinic.
     const ctx = await getTenantContext();
     let tenantObjectId: Types.ObjectId | null = ctx.tenantId ? new Types.ObjectId(ctx.tenantId) : null;
-    if (!tenantObjectId && isValidId(requestedTenantId)) {
-      const tenant = await Tenant.findOne({ _id: requestedTenantId, status: 'active' }).select('_id').lean() as any;
-      if (tenant) tenantObjectId = tenant._id as Types.ObjectId;
+    if (!tenantObjectId && isValidId(requestedTenantId) && (await activeClinicName(String(requestedTenantId))) !== null) {
+      tenantObjectId = new Types.ObjectId(String(requestedTenantId).toLowerCase());
     }
     if (!tenantObjectId) {
       return NextResponse.json(
@@ -103,7 +101,7 @@ export async function POST(request: NextRequest) {
     const data: Record<string, any> = cleanPatientInput(fields);
 
     if (data.email) {
-      const existingPatient = await Patient.exists({ email: data.email, tenantIds: tenantObjectId });
+      const existingPatient = await clinicHasPatientEmail(String(tenantObjectId), data.email);
       if (existingPatient) {
         logger.info('Public registration for an email already on file', { tenantId: String(tenantObjectId) });
         // An anonymous caller gets the same answer either way, so the form can't be used to learn
@@ -119,31 +117,13 @@ export async function POST(request: NextRequest) {
       data.email = `patient-${Date.now()}-${randomSuffix}@clinic.local`;
     }
 
-    let patient: any;
-    for (let attempt = 0; attempt < 3 && !patient; attempt++) {
-      try {
-        patient = await Patient.create({
-          ...data,
-          patientCode: await nextPatientCode(),
-          tenantIds: [tenantObjectId],
-          active: true,
-          selfRegistered: true,
-        });
-      } catch (createError: any) {
-        if (createError.code === 11000 && createError.keyPattern?.patientCode) continue;
-        throw createError;
-      }
-    }
-
-    if (!patient) {
-      return NextResponse.json(
-        { success: false, error: 'Failed to create patient. Please try again.' },
-        { status: 500 }
-      );
-    }
+    // The code comes from the global sequence (createClinicPatient retries a taken legacy code).
+    const patient = await createClinicPatient(String(tenantObjectId), data, { selfRegistered: true });
+    // Mongoose's save hook sent patient.created; Postgres has no hook, so it goes out here.
+    patientCreatedWebhook(patient);
 
     logger.info('Public patient registration successful', {
-      patientId: patient._id.toString(),
+      patientId: patient._id,
       patientCode: patient.patientCode,
     });
 
@@ -185,21 +165,14 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     logger.error('Error in public patient registration', error as Error, {
       name: error.name,
-      code: error.code,
+      code: pgError(error)?.code,
+      constraint: pgError(error)?.constraint,
     });
 
-    if (error.name === 'ValidationError') {
-      const validationErrors = Object.values(error.errors || {}).map((err: any) => err.message).join(', ');
+    if (error instanceof PatientInputError || pgError(error)?.code === NOT_NULL_VIOLATION) {
       return NextResponse.json(
-        { success: false, error: validationErrors || 'Validation error occurred' },
+        { success: false, error: error instanceof PatientInputError ? error.message : 'Validation error occurred' },
         { status: 400 }
-      );
-    }
-
-    if (error.code === 11000) {
-      return NextResponse.json(
-        { success: false, error: 'A patient with these details already exists. Please contact the clinic.' },
-        { status: 409 }
       );
     }
 

@@ -5,6 +5,7 @@ import logger from '@/lib/logger';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { createPatientSchema, cleanPatientInput } from '@/lib/patient-schema';
+import { patientCreatedWebhook } from '@/lib/webhook-model-hooks';
 import { createClinicPatient, listClinicPatients, PatientInputError, type PatientListQuery, type SegmentFlag } from '@/lib/data/patients';
 import { pgError } from '@/lib/db/errors';
 import { logPatientChange, patientChanges } from './_lib/patient-audit';
@@ -122,6 +123,8 @@ export async function POST(request: NextRequest) {
     const data = cleanPatientInput(parsed.data);
 
     const patient = await createClinicPatient(tenantId, data);
+    // Mongoose's save hook sent patient.created; Postgres has no hook, so it goes out here.
+    patientCreatedWebhook(patient);
 
     await logPatientChange(ctx, request, {
       action: 'create',

@@ -37,6 +37,14 @@ function statusSetBy(update: unknown): string | undefined {
   return typeof v === 'string' ? v : undefined;
 }
 
+/**
+ * patient.created for a record written to Postgres, which has no save hook. Called by every
+ * route that creates a patient there; never throws into the caller.
+ */
+export function patientCreatedWebhook(patient: Record<string, unknown>) {
+  swallow(() => events().then((m) => m.onPatientCreated(patient)));
+}
+
 export function attachPatientWebhookHooks(schema: Schema) {
   schema.pre('save', function (next) {
     this.$locals.wasNew = this.isNew;

@@ -292,6 +292,31 @@ export async function getPatientRecord(id: string, db: DbOrTx = getDb()): Promis
   return doc;
 }
 
+/**
+ * These patients of this clinic for a bulk export: the record without files, in id order.
+ * Ids that aren't this clinic's are skipped.
+ */
+export async function exportClinicPatients(tenantId: string, ids: string[], db: DbOrTx = getDb()): Promise<PatientDoc[]> {
+  const wanted = [...new Set(ids.map((id) => id.toLowerCase()))].filter(isHexId);
+  if (!wanted.length) return [];
+  const rows = await db
+    .select(recordColumns)
+    .from(patients)
+    .where(patientInTenant(tenantId, inArray(patients.id, wanted)))
+    .orderBy(asc(patients.id));
+  return toDocs(rows, null, false, db);
+}
+
+/** Whether a patient of this clinic has this email (self-registration's duplicate check). */
+export async function clinicHasPatientEmail(tenantId: string, email: string, db: DbOrTx = getDb()): Promise<boolean> {
+  const [row] = await db
+    .select({ id: patients.id })
+    .from(patients)
+    .where(patientInTenant(tenantId, eq(patients.email, email)))
+    .limit(1);
+  return !!row;
+}
+
 // ── Contact basics ───────────────────────────────────────────────────────────────────
 
 export type PatientContact = {
@@ -541,9 +566,16 @@ function conditionRows(patientId: string, list: Input[]) {
  * clinic, and its conditions, in one transaction. The code comes from the global CLINIC-n
  * sequence; a legacy code the counter didn't know about is skipped (up to three tries).
  */
-export async function createClinicPatient(tenantId: string, input: Input, db: DbOrTx = getDb()): Promise<PatientDoc> {
+export async function createClinicPatient(
+  tenantId: string,
+  input: Input,
+  options: { selfRegistered?: boolean } = {},
+  db: DbOrTx = getDb()
+): Promise<PatientDoc> {
   const id = newId();
   const values = columnsFor(input);
+  // The patient filled in the form themselves; the first staff save clears it.
+  if (options.selfRegistered) values.selfRegistered = true;
   if ('emergencyContact' in input && !blank(input.emergencyContact)) values.emergencyContact = input.emergencyContact;
   if ('socialHistory' in input && !blank(input.socialHistory)) values.socialHistory = input.socialHistory;
 
