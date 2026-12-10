@@ -1,8 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/EmcrAccount', () => ({ default: {} }));
+vi.mock('@/lib/data/emcr-accounts', () => ({ emcrAccountsExpiringBetween: vi.fn() }));
+vi.mock('@/lib/data/emcr-vouchers', () => ({ claimRenewalStep: vi.fn() }));
 vi.mock('@/lib/sms', () => ({ sendSMS: vi.fn() }));
 vi.mock('@/lib/push-notifications', () => ({ sendPushToPatientDevices: vi.fn() }));
 vi.mock('@/lib/emcr/account', () => ({ accountSessionSubject: vi.fn() }));

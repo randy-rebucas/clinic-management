@@ -1,18 +1,23 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/ActivationCode', () => ({
-  default: { findOne: vi.fn(), findOneAndUpdate: vi.fn(), updateOne: vi.fn(), insertMany: vi.fn(), find: vi.fn() },
+vi.mock('@/lib/data/emcr-vouchers', () => ({
+  findActivationCode: vi.fn(),
+  getVoucherBatch: vi.fn(),
+  claimActivationCode: vi.fn(),
+  releaseActivationCode: vi.fn(),
+  extendEmcrActivation: vi.fn(),
+  batchCodesEncrypted: vi.fn(),
 }));
-vi.mock('@/models/VoucherBatch', () => ({ default: { findById: vi.fn() } }));
-vi.mock('@/models/EmcrAccount', () => ({ default: { findOneAndUpdate: vi.fn(), findById: vi.fn(), findOne: vi.fn() } }));
 vi.mock('@/lib/emcr/account', () => ({ findAccountForSession: vi.fn() }));
 
-import { Types } from 'mongoose';
-import ActivationCode from '@/models/ActivationCode';
-import VoucherBatch from '@/models/VoucherBatch';
-import EmcrAccount from '@/models/EmcrAccount';
+import {
+  claimActivationCode,
+  extendEmcrActivation,
+  findActivationCode,
+  getVoucherBatch,
+  releaseActivationCode,
+} from '@/lib/data/emcr-vouchers';
 import { findAccountForSession } from '@/lib/emcr/account';
 import {
   activationView,
@@ -26,14 +31,12 @@ import {
   forgetActivationCache,
 } from '@/lib/emcr/activation';
 
-const ACCOUNT = new Types.ObjectId('507f1f77bcf86cd799439011');
-const CODE_ID = new Types.ObjectId('507f1f77bcf86cd799439022');
-const BATCH_ID = new Types.ObjectId('507f1f77bcf86cd799439033');
-const TENANT = new Types.ObjectId('507f1f77bcf86cd799439044');
+const ACCOUNT = '507f1f77bcf86cd799439011';
+const CODE_ID = '507f1f77bcf86cd799439022';
+const BATCH_ID = '507f1f77bcf86cd799439033';
+const TENANT = '507f1f77bcf86cd799439044';
 const NOW = new Date('2026-10-21T00:00:00Z');
 const DAY = 24 * 60 * 60 * 1000;
-
-const query = (value: unknown) => ({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(value) }) });
 
 describe('voucher codes', () => {
   it('generates 12 characters with no look-alikes, printed in groups of four', () => {
@@ -88,24 +91,24 @@ describe('redeemActivationCode', () => {
   beforeEach(() => vi.clearAllMocks());
 
   function codeRow(status: string) {
-    vi.mocked(ActivationCode.findOne).mockReturnValue(query({ _id: CODE_ID, batchId: BATCH_ID, tenantId: TENANT, status }) as any);
+    vi.mocked(findActivationCode).mockResolvedValue({ id: CODE_ID, batchId: BATCH_ID, tenantId: TENANT, status } as any);
   }
   function batch(status: string) {
-    vi.mocked(VoucherBatch.findById).mockReturnValue(query({ _id: BATCH_ID, status, plan: 'basic', days: 365, clinicName: 'Clinic A' }) as any);
+    vi.mocked(getVoucherBatch).mockResolvedValue({ id: BATCH_ID, status, plan: 'basic', days: 365, clinicName: 'Clinic A' } as any);
   }
 
   it('refuses a malformed or unknown code without touching the database for the account', async () => {
     expect(await redeemActivationCode(ACCOUNT, 'nope', NOW)).toEqual({ ok: false, reason: 'invalid' });
-    vi.mocked(ActivationCode.findOne).mockReturnValue(query(null) as any);
+    vi.mocked(findActivationCode).mockResolvedValue(null);
     expect(await redeemActivationCode(ACCOUNT, 'ABCD-EFGH-JKMN', NOW)).toEqual({ ok: false, reason: 'invalid' });
-    expect(EmcrAccount.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(extendEmcrActivation).not.toHaveBeenCalled();
   });
 
   it('refuses codes from a batch the clinic has not paid for yet', async () => {
     codeRow('unsold');
     batch('unpaid');
     expect(await redeemActivationCode(ACCOUNT, 'ABCD-EFGH-JKMN', NOW)).toEqual({ ok: false, reason: 'not_paid' });
-    expect(ActivationCode.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(claimActivationCode).not.toHaveBeenCalled();
   });
 
   it('refuses void codes and codes of a void batch', async () => {
@@ -122,47 +125,40 @@ describe('redeemActivationCode', () => {
 
     codeRow('unsold');
     batch('paid');
-    vi.mocked(ActivationCode.findOneAndUpdate).mockResolvedValue(null as any);
+    vi.mocked(claimActivationCode).mockResolvedValue(false);
     expect(await redeemActivationCode(ACCOUNT, 'ABCD-EFGH-JKMN', NOW)).toEqual({ ok: false, reason: 'used' });
-    expect(EmcrAccount.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(extendEmcrActivation).not.toHaveBeenCalled();
   });
 
-  it('claims the code only while unsold, then extends the account inside the update', async () => {
+  it('claims the code, then extends the account with the batch plan and days', async () => {
     codeRow('unsold');
     batch('paid');
-    vi.mocked(ActivationCode.findOneAndUpdate).mockResolvedValue({ _id: CODE_ID } as any);
+    vi.mocked(claimActivationCode).mockResolvedValue(true);
     const expiresAt = new Date(NOW.getTime() + 365 * DAY);
-    vi.mocked(EmcrAccount.findOneAndUpdate).mockReturnValue({ lean: vi.fn().mockResolvedValue({ _id: ACCOUNT, activation: { plan: 'basic', expiresAt } }) } as any);
+    vi.mocked(extendEmcrActivation).mockResolvedValue({ _id: ACCOUNT, activation: { plan: 'basic', expiresAt } });
 
     const result = await redeemActivationCode(ACCOUNT, 'abcd efgh jkmn', NOW);
     expect(result).toEqual({ ok: true, expiresAt, plan: 'basic', clinicName: 'Clinic A' });
-
-    const [filter, update] = vi.mocked(ActivationCode.findOneAndUpdate).mock.calls[0] as any[];
-    expect(filter).toEqual({ _id: CODE_ID, status: 'unsold' });
-    expect(update.$set).toMatchObject({ status: 'redeemed', redeemedBy: ACCOUNT });
-
-    // A pipeline update: the new expiry is computed from the stored one, so two codes redeemed
-    // at the same moment both count.
-    const pipeline = (vi.mocked(EmcrAccount.findOneAndUpdate).mock.calls[0] as any[])[1];
-    expect(Array.isArray(pipeline)).toBe(true);
-    expect(JSON.stringify(pipeline[0].$set.activation.expiresAt)).toContain('$activation.expiresAt');
+    expect(claimActivationCode).toHaveBeenCalledWith(CODE_ID, ACCOUNT, NOW);
+    expect(extendEmcrActivation).toHaveBeenCalledWith(
+      ACCOUNT,
+      { plan: 'basic', days: 365, entry: { source: 'code', ref: CODE_ID, batchId: BATCH_ID, tenantId: TENANT } },
+      NOW
+    );
   });
 
   it('gives the code back when the account disappeared', async () => {
     codeRow('unsold');
     batch('paid');
-    vi.mocked(ActivationCode.findOneAndUpdate).mockResolvedValue({ _id: CODE_ID } as any);
-    vi.mocked(EmcrAccount.findOneAndUpdate).mockReturnValue({ lean: vi.fn().mockResolvedValue(null) } as any);
+    vi.mocked(claimActivationCode).mockResolvedValue(true);
+    vi.mocked(extendEmcrActivation).mockResolvedValue(null);
     expect(await redeemActivationCode(ACCOUNT, 'ABCD-EFGH-JKMN', NOW)).toEqual({ ok: false, reason: 'invalid' });
-    expect(ActivationCode.updateOne).toHaveBeenCalledWith(
-      { _id: CODE_ID, redeemedBy: ACCOUNT },
-      expect.objectContaining({ $set: { status: 'unsold' } })
-    );
+    expect(releaseActivationCode).toHaveBeenCalledWith(CODE_ID, ACCOUNT);
   });
 });
 
 describe('requireActiveEmcr', () => {
-  const session = { patientId: '507f1f77bcf86cd799439055', acc: String(ACCOUNT) };
+  const session = { patientId: '507f1f77bcf86cd799439055', acc: ACCOUNT };
   const original = process.env.EMCR_ACTIVATION_ENFORCED;
 
   beforeEach(() => {

@@ -137,6 +137,15 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - `revokeEmcrAccountSessions` revokes the account's share links in Postgres. Share links are still written to Mongo until they move (next part); before cutover the two don't meet.
 - `consumeOtp`, the account reads and `redeemInvite` return ids as strings.
 
+- **eMCR accounts, part 2: vouchers and the paid year** (`lib/data/emcr-vouchers.ts`, `voucher_batches`, `activation_codes`, the activation columns of `emcr_accounts`): `lib/emcr/activation.ts` (making codes, the voucher sheet, redeeming, manual grants), `lib/emcr/vouchers.ts` (the console overview), `lib/platform-emcr.ts` (batch page and sheet), `lib/automations/emcr-renewal.ts`, and the routes `platform/vouchers`, `platform/vouchers/[id]`, `platform/emcr-accounts` and `emcr/activation/redeem`.
+  - Redeeming still claims the code in one conditional update (`unsold` → `redeemed`) and extends the year in one `UPDATE` computed from the stored expiry, so two codes redeemed at once both count (tested in parallel). A renewal reminder step is claimed with `array_append` only while the expiry is unchanged.
+  - **Check on the copied data:** the 3 local batches load, the 2 accounts with a paid year match (plan and expiry), and the active count and renewal window match. The local copy has **no activation codes**: the dev-db scrub strips `codeEncrypted`, which the copy requires. `emcr-vouchers.int.test.ts` is the real check.
+
+### Behavior changes in the voucher port
+- **A batch and its codes are written in one transaction.** Mongo wrote the batch, then the codes, and deleted both by hand if the codes failed. Only a taken batch number (`voucher_batches_batch_number_uq`) is retried.
+- `platform/emcr-accounts` reads the holder's name through the family records; `createdAt` is null only if the account vanished between the two reads.
+- `redeemActivationCode` and `grantActivationManually` take string ids.
+
 ## Still on Mongo in these files
 - `app/lib/dal.ts`: the patient and eMCR session functions (Patient, EmcrAccount, HealthSummaryShareLink). They move with the patients domain.
 - `lib/audit-log.ts`, `lib/audit-log-query.ts`, `lib/audit-archive.ts`, and `lib/account.ts` `loadAccountActivity` (audit reads). They move with platform.
@@ -148,7 +157,7 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - Specialty reads in `app/api/patients/_lib/doctor-summary.ts`, `app/api/patients/me/referrals/_lib/referral-view.ts`, `app/api/referrals/form-context`, `lib/appointments-page.ts`, `lib/clinic-website.ts` and `lib/referral-letter.ts`.
 
 ## Next
-- **Patients, next parts:** eMCR part 2, activation codes and voucher batches (`lib/emcr/activation.ts`, `vouchers.ts`, `emcr/activation/redeem`, `platform/emcr-accounts`, `lib/automations/emcr-renewal.ts`); part 3, claims, invites and access requests (`lib/emcr/claim.ts`, `invite.ts`, `emcr/invite/*`, `emcr/access-requests`, `emcr-requests/*`, the rest of `[id]/app-invite`); then mobile devices and health-summary share links (the rest of `revokeAllPatientAccess`, `lib/push-notifications.ts`, `lib/health-summary-share.ts`), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
+- **Patients, next parts:** eMCR part 3, claims, invites and access requests (`lib/emcr/claim.ts`, `invite.ts`, `emcr/invite/*`, `emcr/access-requests`, `emcr-requests/*`, the rest of `[id]/app-invite`); then mobile devices and health-summary share links (the rest of `revokeAllPatientAccess`, `lib/push-notifications.ts`, `lib/health-summary-share.ts`), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
 - `models/staff-user-link.ts` is still used by the Doctor and Admin models (seed scripts) and the rep app sign-up (`INITIAL_PASSWORD_LOCAL`). Remove it when the reps domain moves.
 - `user_permissions.permission_id` has no ON DELETE CASCADE (see the roles port).
 - **Cleanup cron** for the tables whose Mongo TTL index is gone (the `// TTL:` comments in `lib/db/schema`), starting with `refresh_tokens` and `otp_challenges`.

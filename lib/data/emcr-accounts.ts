@@ -1,6 +1,6 @@
 import 'server-only';
 
-import { and, asc, eq, gt, inArray, isNull, like, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, like, lte, or, sql, type SQL } from 'drizzle-orm';
 import { getDb, type DbOrTx } from '@/lib/db';
 import { isHexId } from '@/lib/db/ids';
 import {
@@ -130,6 +130,24 @@ export async function findEmcrAccount(by: EmcrAccountLookup, db: DbOrTx = getDb(
   if (!where) return null;
   const [account] = await readAccounts(where, db, 1);
   return account ?? null;
+}
+
+/** Enabled accounts whose year ends after `from` and by `to`, soonest first (renewal reminders). */
+export async function emcrAccountsExpiringBetween(from: Date, to: Date, limit: number, db: DbOrTx = getDb()): Promise<EmcrAccountLean[]> {
+  const rows = await db
+    .select(leanColumns)
+    .from(emcrAccounts)
+    .where(
+      and(
+        sql`${emcrAccounts.disabled} is not true`,
+        gt(emcrAccounts.activationExpiresAt, from),
+        lte(emcrAccounts.activationExpiresAt, to)
+      )
+    )
+    .orderBy(asc(emcrAccounts.activationExpiresAt), asc(emcrAccounts.id))
+    .limit(limit);
+  const deps = await dependentsOf(rows.map((r) => r.id), db);
+  return rows.map((r) => toLean(r, deps.get(r.id) ?? []));
 }
 
 /** The account and its password hash (null when it has none). */

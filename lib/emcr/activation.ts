@@ -1,11 +1,15 @@
 import 'server-only';
 import { createHmac, randomInt } from 'crypto';
 import { NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import EmcrAccount, { type EmcrPlan } from '@/models/EmcrAccount';
-import ActivationCode from '@/models/ActivationCode';
-import VoucherBatch from '@/models/VoucherBatch';
+import type { EmcrPlan } from '@/lib/data/emcr-accounts';
+import {
+  batchCodesEncrypted,
+  claimActivationCode,
+  extendEmcrActivation,
+  findActivationCode,
+  getVoucherBatch,
+  releaseActivationCode,
+} from '@/lib/data/emcr-vouchers';
 import { deriveKey, type PatientSessionPayload } from '@/app/lib/dal';
 import { decryptData, encryptData } from '@/lib/encryption';
 import { findAccountForSession, type EmcrAccountLean } from '@/lib/emcr/account';
@@ -92,32 +96,20 @@ export function activationView(account: Pick<EmcrAccountLean, 'activation'> | nu
   };
 }
 
-/** Make `quantity` codes for a batch (not saved). Returns the clear codes for the sheet. */
-export async function createBatchCodes(batch: { _id: Types.ObjectId; tenantId: Types.ObjectId; quantity: number }): Promise<string[]> {
-  await connectDB();
-  const codes = new Set<string>();
-  while (codes.size < batch.quantity) codes.add(generateActivationCode());
-  const list = [...codes];
-  await ActivationCode.insertMany(
-    list.map((code) => ({
-      codeHash: hashActivationCode(code),
-      codeEncrypted: encryptData(code),
-      last4: code.slice(-4),
-      batchId: batch._id,
-      tenantId: batch.tenantId,
-      status: 'unsold',
-    }))
-  );
-  return list;
+/** `quantity` new codes for a batch: the clear codes for the sheet, and the rows to store. */
+export function newBatchCodes(quantity: number): { codes: string[]; rows: { codeHash: string; codeEncrypted: string; last4: string }[] } {
+  const unique = new Set<string>();
+  while (unique.size < quantity) unique.add(generateActivationCode());
+  const codes = [...unique];
+  return {
+    codes,
+    rows: codes.map((code) => ({ codeHash: hashActivationCode(code), codeEncrypted: encryptData(code), last4: code.slice(-4) })),
+  };
 }
 
 /** The batch's codes in clear, for (re)printing the voucher sheet. */
-export async function readBatchCodes(batchId: Types.ObjectId): Promise<{ code: string; status: string }[]> {
-  await connectDB();
-  const rows = await ActivationCode.find({ batchId })
-    .select('+codeEncrypted status')
-    .sort({ _id: 1 })
-    .lean<{ codeEncrypted: string; status: string }[]>();
+export async function readBatchCodes(batchId: unknown): Promise<{ code: string; status: string }[]> {
+  const rows = await batchCodesEncrypted(String(batchId));
   return rows.map((r) => ({ code: formatActivationCode(decryptData(r.codeEncrypted)), status: r.status }));
 }
 
@@ -132,61 +124,32 @@ export type RedeemResult =
  * redemptions of one code (in parallel too) can't both succeed. Expiry is extended inside the
  * database update, so two different codes redeemed at once both count.
  */
-export async function redeemActivationCode(accountId: Types.ObjectId, input: unknown, now = new Date()): Promise<RedeemResult> {
+export async function redeemActivationCode(accountId: unknown, input: unknown, now = new Date()): Promise<RedeemResult> {
   const code = normalizeActivationCode(input);
   if (!code) return { ok: false, reason: 'invalid' };
-  await connectDB();
+  const account = String(accountId);
 
-  const row = await ActivationCode.findOne({ codeHash: hashActivationCode(code) })
-    .select('batchId tenantId status')
-    .lean<{ _id: Types.ObjectId; batchId: Types.ObjectId; tenantId: Types.ObjectId; status: string } | null>();
+  const row = await findActivationCode(hashActivationCode(code));
   if (!row || row.status === 'void') return { ok: false, reason: 'invalid' };
   if (row.status === 'redeemed') return { ok: false, reason: 'used' };
 
-  const batch = await VoucherBatch.findById(row.batchId)
-    .select('status plan days clinicName')
-    .lean<{ _id: Types.ObjectId; status: string; plan?: EmcrPlan; days: number; clinicName: string } | null>();
+  const batch = await getVoucherBatch(row.batchId);
   if (!batch || batch.status === 'void') return { ok: false, reason: 'invalid' };
   if (batch.status !== 'paid') return { ok: false, reason: 'not_paid' };
 
-  const claimed = await ActivationCode.findOneAndUpdate(
-    { _id: row._id, status: 'unsold' },
-    { $set: { status: 'redeemed', redeemedBy: accountId, redeemedAt: now } },
-    { new: true }
-  );
-  if (!claimed) return { ok: false, reason: 'used' };
+  if (!(await claimActivationCode(row.id, account, now))) return { ok: false, reason: 'used' };
 
   const plan: EmcrPlan = batch.plan ?? 'basic';
   const days = batch.days || ACTIVATION_DAYS;
-  const stillActive = { $gt: [{ $ifNull: ['$activation.expiresAt', now] }, now] };
-  const newExpiry = { $add: [{ $max: [now, { $ifNull: ['$activation.expiresAt', now] }] }, days * DAY_MS] };
-  const updated = await EmcrAccount.findOneAndUpdate(
-    { _id: accountId },
-    [
-      {
-        $set: {
-          activation: {
-            // A plus voucher upgrades; a basic one never downgrades a running plus year.
-            plan: plan === 'plus' ? 'plus' : { $cond: [{ $and: [stillActive, { $eq: ['$activation.plan', 'plus'] }] }, 'plus', 'basic'] },
-            activatedAt: { $cond: [stillActive, { $ifNull: ['$activation.activatedAt', now] }, now] },
-            expiresAt: newExpiry,
-            remindersSent: [],
-          },
-          activationHistory: {
-            $concatArrays: [
-              { $ifNull: ['$activationHistory', []] },
-              [{ source: 'code', plan, ref: String(row._id), batchId: batch._id, tenantId: row.tenantId, days, expiresAt: newExpiry, at: now }],
-            ],
-          },
-        },
-      },
-    ],
-    { new: true }
-  ).lean<EmcrAccountLean | null>();
+  const updated = await extendEmcrActivation(
+    account,
+    { plan, days, entry: { source: 'code', ref: row.id, batchId: batch.id, tenantId: row.tenantId } },
+    now
+  );
 
   if (!updated?.activation?.expiresAt) {
     // The account vanished between the checks: give the code back.
-    await ActivationCode.updateOne({ _id: row._id, redeemedBy: accountId }, { $set: { status: 'unsold' }, $unset: { redeemedBy: 1, redeemedAt: 1 } });
+    await releaseActivationCode(row.id, account);
     return { ok: false, reason: 'invalid' };
   }
   return { ok: true, expiresAt: new Date(updated.activation.expiresAt), plan: updated.activation.plan ?? plan, clinicName: batch.clinicName };
@@ -194,36 +157,16 @@ export async function redeemActivationCode(accountId: Types.ObjectId, input: unk
 
 /** A platform admin grants days by hand (complaint, a lost voucher already paid for). */
 export async function grantActivationManually(
-  accountId: Types.ObjectId,
+  accountId: unknown,
   options: { days: number; plan?: EmcrPlan; by: string; ref?: string },
   now = new Date()
 ): Promise<EmcrAccountLean | null> {
-  await connectDB();
   const plan = options.plan ?? 'basic';
-  const stillActive = { $gt: [{ $ifNull: ['$activation.expiresAt', now] }, now] };
-  const newExpiry = { $add: [{ $max: [now, { $ifNull: ['$activation.expiresAt', now] }] }, options.days * DAY_MS] };
-  return EmcrAccount.findOneAndUpdate(
-    { _id: accountId },
-    [
-      {
-        $set: {
-          activation: {
-            plan: plan === 'plus' ? 'plus' : { $cond: [{ $and: [stillActive, { $eq: ['$activation.plan', 'plus'] }] }, 'plus', 'basic'] },
-            activatedAt: { $cond: [stillActive, { $ifNull: ['$activation.activatedAt', now] }, now] },
-            expiresAt: newExpiry,
-            remindersSent: [],
-          },
-          activationHistory: {
-            $concatArrays: [
-              { $ifNull: ['$activationHistory', []] },
-              [{ source: 'manual', plan, ref: options.ref, days: options.days, expiresAt: newExpiry, at: now, by: options.by }],
-            ],
-          },
-        },
-      },
-    ],
-    { new: true }
-  ).lean<EmcrAccountLean | null>();
+  return extendEmcrActivation(
+    String(accountId),
+    { plan, days: options.days, entry: { source: 'manual', ...(options.ref ? { ref: options.ref } : {}), by: options.by } },
+    now
+  );
 }
 
 // ── Gate ──────────────────────────────────────────────────────────────────────

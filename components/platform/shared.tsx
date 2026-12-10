@@ -1,7 +1,9 @@
 import Link from 'next/link';
 import { LIFECYCLE_LABEL, type TenantLifecycle } from '@/lib/platform-metrics';
 import type { SupportStatus } from '@/models/SupportRequest';
-import type { VoucherBatchStatus } from '@/models/VoucherBatch';
+import type { VoucherBatch } from '@/lib/data/emcr-vouchers';
+
+type VoucherBatchStatus = VoucherBatch['status'];
 
 /** Formatting and badges shared by the platform console's server and client components. */
 

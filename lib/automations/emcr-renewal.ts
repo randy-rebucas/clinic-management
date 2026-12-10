@@ -1,10 +1,10 @@
 import 'server-only';
-import connectDB from '@/lib/mongodb';
-import EmcrAccount from '@/models/EmcrAccount';
+import { emcrAccountsExpiringBetween } from '@/lib/data/emcr-accounts';
+import { claimRenewalStep } from '@/lib/data/emcr-vouchers';
 import logger from '@/lib/logger';
 import { sendSMS } from '@/lib/sms';
 import { sendPushToPatientDevices } from '@/lib/push-notifications';
-import { accountSessionSubject, type EmcrAccountLean } from '@/lib/emcr/account';
+import { accountSessionSubject } from '@/lib/emcr/account';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -41,13 +41,7 @@ function message(step: number, expiresAt: Date): { title: string; body: string }
  * redeeming a voucher resets the steps.
  */
 export async function sendEmcrRenewalReminders(now = new Date()): Promise<{ checked: number; sent: number; errors: string[] }> {
-  await connectDB();
-  const accounts = await EmcrAccount.find({
-    disabled: { $ne: true },
-    'activation.expiresAt': { $gt: new Date(now.getTime() - 7 * DAY_MS), $lte: new Date(now.getTime() + 31 * DAY_MS) },
-  })
-    .limit(5000)
-    .lean<EmcrAccountLean[]>();
+  const accounts = await emcrAccountsExpiringBetween(new Date(now.getTime() - 7 * DAY_MS), new Date(now.getTime() + 31 * DAY_MS), 5000);
 
   let sent = 0;
   const errors: string[] = [];
@@ -58,11 +52,7 @@ export async function sendEmcrRenewalReminders(now = new Date()): Promise<{ chec
     if (step === null) continue;
 
     // Claim the step first, so overlapping runs never send it twice.
-    const claimed = await EmcrAccount.updateOne(
-      { _id: account._id, 'activation.expiresAt': expiresAt, 'activation.remindersSent': { $ne: String(step) } },
-      { $addToSet: { 'activation.remindersSent': String(step) } }
-    );
-    if (!claimed.modifiedCount) continue;
+    if (!(await claimRenewalStep(account._id, expiresAt, String(step)))) continue;
 
     try {
       const text = message(step, expiresAt);

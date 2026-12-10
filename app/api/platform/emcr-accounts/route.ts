@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import EmcrAccount from '@/models/EmcrAccount';
-import Patient from '@/models/Patient';
+import { isHexId } from '@/lib/db/ids';
+import { findEmcrAccount } from '@/lib/data/emcr-accounts';
+import { emcrActivationRecord } from '@/lib/data/emcr-vouchers';
+import { getFamilyRecord } from '@/lib/data/patient-family';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { requirePlatformApi, isPlatformError } from '@/lib/platform-auth';
 import { createAuditLog } from '@/lib/audit';
@@ -20,37 +20,37 @@ export async function GET(request: NextRequest) {
   const phone = normalizePhone(request.nextUrl.searchParams.get('phone') ?? '');
   if (!phone) return NextResponse.json({ success: false, error: 'Enter a mobile number.' }, { status: 400 });
 
-  await connectDB();
-  const account = await EmcrAccount.findOne({ phone }).lean<any>();
+  const account = await findEmcrAccount({ phone });
   if (!account) return NextResponse.json({ success: true, data: null });
-  const self = account.selfPatientId
-    ? await Patient.findById(account.selfPatientId).select('firstName lastName').lean<{ firstName?: string; lastName?: string } | null>()
-    : null;
+  const [self, record] = await Promise.all([
+    account.selfPatientId ? getFamilyRecord(account.selfPatientId) : null,
+    emcrActivationRecord(account._id),
+  ]);
   return NextResponse.json({
     success: true,
     data: {
-      id: String(account._id),
+      id: account._id,
       phone: account.phone,
       holder: self ? `${self.firstName ?? ''} ${self.lastName ?? ''}`.trim() : null,
       dependents: account.dependents?.length ?? 0,
       activation: activationView(account),
-      history: (account.activationHistory ?? []).map((h: any) => ({
+      history: (record?.history ?? []).map((h) => ({
         source: h.source,
         plan: h.plan,
         days: h.days,
         at: h.at,
         expiresAt: h.expiresAt,
         by: h.by ?? null,
-        ref: h.source === 'manual' ? h.ref ?? null : null,
+        ref: h.source === 'manual' ? (h.ref ?? null) : null,
       })),
-      createdAt: account.createdAt,
+      createdAt: record?.createdAt ?? null,
     },
   });
 }
 
 const GrantSchema = z
   .object({
-    accountId: z.string().refine((v) => Types.ObjectId.isValid(v)),
+    accountId: z.string().refine((v) => isHexId(v)),
     days: z.number().int().min(1).max(3 * 366),
     plan: z.enum(['basic', 'plus']).default('basic'),
     reason: z.string().trim().min(3).max(300),
@@ -69,7 +69,7 @@ export async function POST(request: NextRequest) {
   if (isValidationError(parsed)) return parsed;
   const body = parsed.data;
 
-  const updated = await grantActivationManually(new Types.ObjectId(body.accountId), {
+  const updated = await grantActivationManually(body.accountId, {
     days: body.days,
     plan: body.plan,
     by: admin.email,
