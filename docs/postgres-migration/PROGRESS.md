@@ -156,6 +156,18 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - An invite's extra records (`dependentIds`) come back sorted by id, not in the order staff picked them. Only the preview's list of names shows the order.
 - `issueInvite`, `revokeInvites`, `sendInviteSms` and `InviteLean` use string ids.
 
+- **Patients, staff side part A: per-patient sub-routes** (`lib/data/patient-notes.ts`, `patient_notes`, `patient_attachments`, `patient_guardians`): `patients/[id]/guardians`, `notes`, `notes/[noteId]`, `files/[fileId]`, `upload`, `tenants` and `sms-preference`.
+  - New helpers: `patientContacts` (moved from the eMCR module into `lib/data/patients.ts`, re-exported there), `addPatientAttachment`, `getOwnPatientAttachment`, `removeOwnPatientAttachment`, `patientAttachmentBytes`, `attachmentDoc`; `guardianLinksOn` and `dependentsAtClinic` (`lib/data/patient-family.ts`); `clinicsPublicInfo` (`lib/data/tenants.ts`).
+  - `storeAttachment` (`lib/attachment-file.ts`) takes a `usedBytes` callback instead of a Mongo model and filter. The visit and lab-result upload routes pass `mongoAttachmentBytes(...)` until they move.
+  - `patients/[id]/messages` stays on Mongo: it sends through `lib/notify.ts` and moves with messaging.
+  - **Check on the copied data:** the local copy has no notes, patient files or guardian links (6 clinic-info checks match). `patient-records.int.test.ts` is the real check.
+
+### Behavior changes in the per-patient port
+- **Parallel uploads to one patient** get distinct positions (the patient row is locked while a file is added). Mongo `$push` had no positions to collide.
+- **A file opens or deletes only while the patient is still at the uploading clinic.** Before, `patientTenantFilter` gave the same result, so this is the same rule in one query.
+- The upload answer is the new file's details (without `url`), as before; it is no longer null when the patient vanished mid-upload (that answers 404).
+- Removed `ownAttachmentMatch` (`lib/patient-attachments.ts`), a Mongo `$elemMatch` helper nothing uses now.
+
 ## Still on Mongo in these files
 - `app/lib/dal.ts`: the patient and eMCR session functions (Patient, EmcrAccount, HealthSummaryShareLink). They move with the patients domain.
 - `lib/audit-log.ts`, `lib/audit-log-query.ts`, `lib/audit-archive.ts`, and `lib/account.ts` `loadAccountActivity` (audit reads). They move with platform.

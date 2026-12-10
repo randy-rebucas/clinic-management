@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { patientContacts } from '@/lib/data/patients';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { maskPhone, normalizePhone } from '@/lib/phone';
 import { getSmsPreference, setSmsPreference } from '@/lib/sms-preferences';
@@ -14,7 +13,7 @@ const schema = z
   .refine((v) => v.optedOut !== undefined || v.promoOptIn !== undefined, 'Nothing to change');
 
 async function patientPhone(tenantId: string, id: string): Promise<{ found: boolean; phone: string | null }> {
-  const patient = await Patient.findOne(patientTenantFilter(tenantId, { _id: id })).select('phone').lean<{ phone?: string } | null>();
+  const [patient] = await patientContacts([id], { tenantId });
   return { found: !!patient, phone: patient?.phone ? normalizePhone(patient.phone) : null };
 }
 
@@ -27,7 +26,6 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
 
   const { id } = await params;
   if (!isValidId(id)) return notFound('Patient');
-  await connectDB();
   const { found, phone } = await patientPhone(ctx.tenantId, id);
   if (!found) return notFound('Patient');
   if (!phone) return NextResponse.json({ success: true, data: { hasPhone: false, optedOut: false, promoOptIn: false } });
@@ -51,7 +49,6 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
   const { id } = await params;
   if (!isValidId(id)) return notFound('Patient');
-  await connectDB();
   const { found, phone } = await patientPhone(ctx.tenantId, id);
   if (!found) return notFound('Patient');
   if (!phone) return NextResponse.json({ success: false, error: 'This patient has no mobile number on file.' }, { status: 400 });

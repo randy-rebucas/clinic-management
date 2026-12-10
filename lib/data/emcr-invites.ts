@@ -5,6 +5,7 @@ import { getDb, type DbOrTx } from '@/lib/db';
 import { isHexId } from '@/lib/db/ids';
 import { patientInTenant } from '@/lib/db/scope';
 import { emcrAccessRequests, emcrInviteDependents, emcrInvites, patients } from '@/lib/db/schema';
+import { contactColumns, type PatientContact } from '@/lib/data/patients';
 
 /**
  * eMCR invites and access requests (Postgres): clinic-issued app invites (`emcr_invites`, with
@@ -132,48 +133,7 @@ export async function openInviteFor(tenantId: string, patientId: string, now = n
 
 // ── Patient lookups for these flows ──────────────────────────────────────────
 
-export type PatientContact = {
-  _id: string;
-  firstName: string;
-  lastName: string;
-  patientCode: string | null;
-  dateOfBirth: Date;
-  phone: string;
-  email: string | null;
-  active: boolean;
-};
-
-const contactColumns = {
-  _id: patients.id,
-  firstName: patients.firstName,
-  lastName: patients.lastName,
-  patientCode: patients.patientCode,
-  dateOfBirth: patients.dateOfBirth,
-  phone: patients.phone,
-  email: patients.email,
-  active: patients.active,
-};
-
-/** Records among `recordIds`, optionally only those at `tenantId` and only active ones. */
-export async function patientContacts(
-  recordIds: unknown[],
-  options: { tenantId?: string; activeOnly?: boolean } = {},
-  db: DbOrTx = getDb()
-): Promise<PatientContact[]> {
-  const wanted = ids(recordIds);
-  if (!wanted.length) return [];
-  return db
-    .select(contactColumns)
-    .from(patients)
-    .where(
-      and(
-        inArray(patients.id, wanted),
-        options.activeOnly ? eq(patients.active, true) : undefined,
-        options.tenantId ? patientInTenant(options.tenantId) : undefined
-      )
-    )
-    .orderBy(asc(patients.id));
-}
+export { patientContacts, contactColumns, type PatientContact } from '@/lib/data/patients';
 
 /** Other active records at the clinic with one of these phone numbers (likely siblings). */
 export async function clinicRecordsOnPhone(

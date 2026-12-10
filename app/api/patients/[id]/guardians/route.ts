@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { dependentsAtClinic, getFamilyRecord, guardianLinksOn } from '@/lib/data/patient-family';
+import { patientContacts } from '@/lib/data/patients';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { createAuditLog } from '@/lib/audit';
 import logger from '@/lib/logger';
 import {
@@ -13,7 +12,6 @@ import {
   guardianshipActive,
   personRecordIds,
   removeDependent,
-  type GuardianEntry,
 } from '@/lib/patient-family';
 
 /**
@@ -27,14 +25,7 @@ import {
  *        from every record of this patient, at every clinic.
  */
 
-type Row = {
-  _id: Types.ObjectId;
-  firstName: string;
-  lastName: string;
-  patientCode?: string;
-  dateOfBirth?: Date;
-  guardians?: GuardianEntry[];
-};
+type Row = { _id: string; firstName: string; lastName: string; patientCode: string | null };
 
 function person(row: Row) {
   return { patientId: String(row._id), firstName: row.firstName, lastName: row.lastName, patientCode: row.patientCode ?? null };
@@ -47,32 +38,22 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   if (denied) return denied;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Patient');
 
-    const patient = await Patient.findOne(patientTenantFilter(ctx.tenantId, { _id: id }))
-      .select('dateOfBirth guardians')
-      .lean<Row | null>();
-    if (!patient) return notFound('Patient');
+    const patient = await getFamilyRecord(id);
+    if (!patient || !patient.tenantIds.includes(ctx.tenantId)) return notFound('Patient');
 
-    const entries = patient.guardians ?? [];
+    const entries = await guardianLinksOn(patient._id);
     const [guardianRows, dependentRows] = await Promise.all([
-      entries.length
-        ? Patient.find({ _id: { $in: entries.map((g) => g.patient) }, tenantIds: ctx.tenantObjectId })
-            .select('firstName lastName patientCode')
-            .lean<Row[]>()
-        : [],
-      Patient.find({ 'guardians.patient': patient._id, tenantIds: ctx.tenantObjectId })
-        .select('firstName lastName patientCode dateOfBirth guardians')
-        .limit(50)
-        .lean<Row[]>(),
+      patientContacts(entries.map((g) => g.guardianId), { tenantId: ctx.tenantId }),
+      dependentsAtClinic(patient._id, ctx.tenantId, 50),
     ]);
-    const byId = new Map(guardianRows.map((r) => [String(r._id), r]));
+    const byId = new Map(guardianRows.map((r) => [r._id, r]));
 
     const guardians = entries
       .map((g) => {
-        const row = byId.get(String(g.patient));
+        const row = byId.get(g.guardianId);
         return row
           ? {
               ...person(row),
@@ -85,15 +66,12 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
       })
       .filter(Boolean);
 
-    const dependents = dependentRows.map((row) => {
-      const entry = (row.guardians ?? []).find((g) => String(g.patient) === String(patient._id));
-      return {
-        ...person(row),
-        relationship: entry?.relationship ?? null,
-        source: entry?.source ?? 'clinic',
-        active: entry ? guardianshipActive(entry, row.dateOfBirth) : false,
-      };
-    });
+    const dependents = dependentRows.map((row) => ({
+      ...person(row),
+      relationship: row.relationship ?? null,
+      source: row.source ?? 'clinic',
+      active: row.source ? guardianshipActive({ source: row.source }, row.dateOfBirth) : false,
+    }));
 
     return NextResponse.json({ success: true, data: { guardians, dependents } });
   } catch (error) {
@@ -116,21 +94,20 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (denied) return denied;
 
   try {
-    await connectDB();
-    const { id } = await params;
-    if (!isValidId(id)) return notFound('Patient');
+    const { id: rawId } = await params;
+    if (!isValidId(rawId)) return notFound('Patient');
+    const id = rawId.toLowerCase();
 
     const parsed = AddSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) {
       return NextResponse.json({ success: false, error: 'Choose the patient who will manage this record.' }, { status: 400 });
     }
-    const { guardianPatientId, relationship } = parsed.data;
+    const guardianPatientId = parsed.data.guardianPatientId.toLowerCase();
+    const { relationship } = parsed.data;
 
-    const [dependent, guardian] = await Promise.all([
-      Patient.findOne(patientTenantFilter(ctx.tenantId, { _id: id })).select('_id active').lean<{ _id: Types.ObjectId; active?: boolean } | null>(),
-      Patient.findOne(patientTenantFilter(ctx.tenantId, { _id: guardianPatientId }))
-        .select('_id active firstName lastName')
-        .lean<{ _id: Types.ObjectId; active?: boolean; firstName: string; lastName: string } | null>(),
+    const [[dependent], [guardian]] = await Promise.all([
+      patientContacts([id], { tenantId: ctx.tenantId }),
+      patientContacts([guardianPatientId], { tenantId: ctx.tenantId }),
     ]);
     if (!dependent) return notFound('Patient');
     if (!guardian) {
@@ -147,7 +124,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     await addClinicGuardian({
       dependentId: dependent._id,
       guardianId: guardian._id,
-      tenantId: ctx.tenantObjectId,
+      tenantId: ctx.tenantId,
       relationship,
       addedBy: ctx.session.userId,
     });
@@ -180,15 +157,14 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
   if (denied) return denied;
 
   try {
-    await connectDB();
     const { id } = await params;
     const guardianPatientId = request.nextUrl.searchParams.get('guardianPatientId') ?? '';
     if (!isValidId(id) || !isValidId(guardianPatientId)) return notFound('Patient');
 
-    const dependent = await Patient.exists(patientTenantFilter(ctx.tenantId, { _id: id }));
+    const [dependent] = await patientContacts([id], { tenantId: ctx.tenantId });
     if (!dependent) return notFound('Patient');
 
-    const removed = await removeDependent(await personRecordIds(guardianPatientId), id, { tenantId: ctx.tenantObjectId });
+    const removed = await removeDependent(await personRecordIds(guardianPatientId), dependent._id, { tenantId: ctx.tenantId });
     if (!removed) return NextResponse.json({ success: false, error: 'That family access was already removed.' }, { status: 404 });
 
     await createAuditLog({

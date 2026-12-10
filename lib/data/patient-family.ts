@@ -151,6 +151,54 @@ export async function claimCandidatesOnPhone(variants: string[], limit: number, 
     .limit(limit);
 }
 
+export type GuardianLinkRow = { guardianId: string; relationship: string | null; source: 'phone' | 'clinic'; tenantId: string | null; addedAt: Date };
+
+/** The guardian links on one record, in the order they were added. */
+export async function guardianLinksOn(patientId: string, db: DbOrTx = getDb()): Promise<GuardianLinkRow[]> {
+  if (!isHexId(patientId)) return [];
+  return db
+    .select({
+      guardianId: patientGuardians.guardianPatientId,
+      relationship: patientGuardians.relationship,
+      source: patientGuardians.source,
+      tenantId: patientGuardians.tenantId,
+      addedAt: patientGuardians.addedAt,
+    })
+    .from(patientGuardians)
+    .where(eq(patientGuardians.patientId, patientId))
+    .orderBy(asc(patientGuardians.addedAt), asc(patientGuardians.id));
+}
+
+/**
+ * Records at the clinic (active or not) that list `guardianId` as a guardian, each with that
+ * guardian's first link on it.
+ */
+export async function dependentsAtClinic(guardianId: string, tenantId: string, limit: number, db: DbOrTx = getDb()) {
+  if (!isHexId(guardianId)) return [];
+  const gid = guardianId.toLowerCase();
+  const firstLink = sql`from ${patientGuardians} pg where pg.patient_id = ${outerPatientId} and pg.guardian_patient_id = ${gid}
+    order by pg.added_at, pg.id limit 1`;
+  return db
+    .select({
+      _id: patients.id,
+      firstName: patients.firstName,
+      lastName: patients.lastName,
+      patientCode: patients.patientCode,
+      dateOfBirth: patients.dateOfBirth,
+      relationship: sql<string | null>`(select pg.relationship ${firstLink})`,
+      source: sql<'phone' | 'clinic' | null>`(select pg.source ${firstLink})`,
+    })
+    .from(patients)
+    .where(
+      and(
+        sql`exists (select 1 from ${patientGuardians} pg where pg.patient_id = ${outerPatientId} and pg.guardian_patient_id = ${gid})`,
+        patientInTenant(tenantId)
+      )
+    )
+    .orderBy(asc(patients.id))
+    .limit(limit);
+}
+
 /** Put `members`, and every record already in one of `groups`, into login group `accountId`. */
 export async function joinLoginGroup(accountId: string, members: string[], groups: string[], db: DbOrTx = getDb()): Promise<void> {
   const inGroups = groups.length ? inArray(patients.accountId, groups) : undefined;

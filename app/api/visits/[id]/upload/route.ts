@@ -4,7 +4,7 @@ import Visit from '@/models/Visit';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
 import { validateUpload } from '@/lib/upload-validation';
-import { AttachmentStoreError, storeAttachment } from '@/lib/attachment-file';
+import { AttachmentStoreError, mongoAttachmentBytes, storeAttachment } from '@/lib/attachment-file';
 
 export async function POST(
   request: NextRequest,
@@ -48,7 +48,7 @@ export async function POST(
       );
     }
 
-    const url = await storeAttachment(check, { tenantId, kind: 'visit', parent: { model: Visit, filter: query } });
+    const url = await storeAttachment(check, { tenantId, kind: 'visit', usedBytes: () => mongoAttachmentBytes(Visit, query) });
     const attachment = {
       filename: check.filename,
       contentType: check.contentType,

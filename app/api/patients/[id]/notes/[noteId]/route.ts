@@ -1,9 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import PatientNote from '@/models/PatientNote';
+import { deletePatientNote, getPatientNote, updatePatientNote, type NotePriority, type NoteVisibility } from '@/lib/data/patient-notes';
 import { requirePermission, refuseAccess } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter } from '@/lib/api/tenant-session';
-import { Types } from 'mongoose';
+import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 import { logPatientChange } from '../../../_lib/patient-audit';
 
 /**
@@ -22,73 +20,68 @@ export async function PUT(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id, noteId } = await params;
 
-    if (!Types.ObjectId.isValid(id) || !Types.ObjectId.isValid(noteId)) {
+    if (!isValidId(id) || !isValidId(noteId)) {
       return NextResponse.json({ success: false, error: 'Invalid IDs' }, { status: 400 });
     }
 
-    const query = tenantFilter(tenantId, {
-      _id: new Types.ObjectId(noteId),
-      patient: new Types.ObjectId(id),
-    });
-
-    const note = await PatientNote.findOne(query);
+    const note = await getPatientNote(tenantId, id, noteId);
     if (!note) {
       return NextResponse.json({ success: false, error: 'Note not found' }, { status: 404 });
     }
 
     // Only author or admin can edit
-    if (note.author.userId.toString() !== session.userId && session.role !== 'admin' && session.role !== 'owner') {
+    if (note.author.userId !== session.userId && session.role !== 'admin' && session.role !== 'owner') {
       return refuseAccess(session, 'You do not have permission to edit this note', 'patients', 'update');
     }
 
     const body = await request.json().catch(() => ({}));
     const { content, visibility, priority, tags } = body ?? {};
     const was = { content: note.content, visibility: note.visibility, priority: note.priority, tags: [...(note.tags ?? [])] };
+    const changes: Partial<{ content: string; visibility: NoteVisibility; priority: NotePriority; tags: string[] }> = {};
 
     if (content && typeof content === 'string' && content.trim()) {
-      note.content = content.trim().slice(0, 20000);
+      changes.content = content.trim().slice(0, 20000);
     }
 
     if (visibility && ['private', 'internal', 'shared'].includes(visibility)) {
-      note.visibility = visibility;
+      changes.visibility = visibility;
     }
 
     if (priority && ['low', 'normal', 'high'].includes(priority)) {
-      note.priority = priority;
+      changes.priority = priority;
     }
 
     if (Array.isArray(tags)) {
-      note.tags = tags
+      changes.tags = tags
         .filter((t: unknown): t is string => typeof t === 'string' && t.trim().length > 0)
         .slice(0, 50)
         .map((t) => t.trim().slice(0, 50));
     }
 
-    await note.save();
+    const saved = (await updatePatientNote(note._id, changes)) ?? note;
 
     // The text itself stays on the note; the log records that it changed.
-    const changes = [
-      was.content !== note.content ? { field: 'content', oldValue: 'Not copied to the log', newValue: 'Not copied to the log' } : null,
-      was.visibility !== note.visibility ? { field: 'visibility', oldValue: was.visibility, newValue: note.visibility } : null,
-      was.priority !== note.priority ? { field: 'priority', oldValue: was.priority, newValue: note.priority } : null,
-      was.tags.join(', ') !== (note.tags ?? []).join(', ') ? { field: 'tags', oldValue: was.tags.join(', ') || null, newValue: (note.tags ?? []).join(', ') || null } : null,
+    const logged = [
+      was.content !== saved.content ? { field: 'content', oldValue: 'Not copied to the log', newValue: 'Not copied to the log' } : null,
+      was.visibility !== saved.visibility ? { field: 'visibility', oldValue: was.visibility, newValue: saved.visibility } : null,
+      was.priority !== saved.priority ? { field: 'priority', oldValue: was.priority, newValue: saved.priority } : null,
+      was.tags.join(', ') !== (saved.tags ?? []).join(', ') ? { field: 'tags', oldValue: was.tags.join(', ') || null, newValue: (saved.tags ?? []).join(', ') || null } : null,
     ].filter((c) => c !== null);
-    if (changes.length) {
+    if (logged.length) {
       await logPatientChange(ctx, request, {
         action: 'update',
         patientId: id,
-        description: `Edited a note${note.author.userId.toString() !== session.userId ? ` written by ${note.author.name || 'a colleague'}` : ''}`,
-        changes,
+        description: `Edited a note${note.author.userId !== session.userId ? ` written by ${note.author.name || 'a colleague'}` : ''}`,
+        changes: logged,
         metadata: { noteId },
       });
     }
 
     return NextResponse.json({
       success: true,
-      data: note,
+      data: saved,
     });
   } catch (error) {
     console.error('Error updating patient note:', error);
@@ -112,35 +105,29 @@ export async function DELETE(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id, noteId } = await params;
 
-    if (!Types.ObjectId.isValid(id) || !Types.ObjectId.isValid(noteId)) {
+    if (!isValidId(id) || !isValidId(noteId)) {
       return NextResponse.json({ success: false, error: 'Invalid IDs' }, { status: 400 });
     }
 
-    const query = tenantFilter(tenantId, {
-      _id: new Types.ObjectId(noteId),
-      patient: new Types.ObjectId(id),
-    });
-
-    const note = await PatientNote.findOne(query);
+    const note = await getPatientNote(tenantId, id, noteId);
     if (!note) {
       return NextResponse.json({ success: false, error: 'Note not found' }, { status: 404 });
     }
 
     // Only author or admin can delete
-    if (note.author.userId.toString() !== session.userId && session.role !== 'admin' && session.role !== 'owner') {
+    if (note.author.userId !== session.userId && session.role !== 'admin' && session.role !== 'owner') {
       return refuseAccess(session, 'You do not have permission to delete this note', 'patients', 'delete');
     }
 
-    await PatientNote.deleteOne(query);
+    await deletePatientNote(note._id);
 
     // An update of the patient's record: "delete" would read as removing the patient.
     await logPatientChange(ctx, request, {
       action: 'update',
       patientId: id,
-      description: `Deleted a ${note.visibility} note${note.author.userId.toString() !== session.userId ? ` written by ${note.author.name || 'a colleague'}` : ''}`,
+      description: `Deleted a ${note.visibility} note${note.author.userId !== session.userId ? ` written by ${note.author.name || 'a colleague'}` : ''}`,
       metadata: { noteId },
     });
 

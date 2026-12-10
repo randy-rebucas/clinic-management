@@ -4,7 +4,7 @@ import LabResult from '@/models/LabResult';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
 import { validateUpload } from '@/lib/upload-validation';
-import { AttachmentStoreError, storeAttachment } from '@/lib/attachment-file';
+import { AttachmentStoreError, mongoAttachmentBytes, storeAttachment } from '@/lib/attachment-file';
 import { LAB_STAFF_TRANSITIONS, isLabRole } from '@/lib/lab-results';
 
 export async function POST(
@@ -59,7 +59,7 @@ export async function POST(
     const url = await storeAttachment(check, {
       tenantId,
       kind: 'lab-result',
-      parent: { model: LabResult, filter: tenantFilter(tenantId, { _id: id }) },
+      usedBytes: () => mongoAttachmentBytes(LabResult, tenantFilter(tenantId, { _id: id })),
     });
     labResult.attachments.push({
       filename: check.filename,

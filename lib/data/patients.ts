@@ -2,7 +2,7 @@ import 'server-only';
 
 import { and, asc, desc, eq, getTableColumns, gte, ilike, inArray, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import { getDb, type DbOrTx } from '@/lib/db';
-import { newId } from '@/lib/db/ids';
+import { isHexId, newId } from '@/lib/db/ids';
 import { FOREIGN_KEY_VIOLATION, UNIQUE_VIOLATION, pgError } from '@/lib/db/errors';
 import { likeText } from '@/lib/db/search';
 import { patientInTenant } from '@/lib/db/scope';
@@ -290,6 +290,128 @@ export async function getPatientRecord(id: string, db: DbOrTx = getDb()): Promis
   if (!row) return null;
   const [doc] = await toDocs([row], null, false, db);
   return doc;
+}
+
+// ── Contact basics ───────────────────────────────────────────────────────────────────
+
+export type PatientContact = {
+  _id: string;
+  firstName: string;
+  lastName: string;
+  patientCode: string | null;
+  dateOfBirth: Date;
+  phone: string;
+  email: string | null;
+  active: boolean;
+};
+
+export const contactColumns = {
+  _id: patients.id,
+  firstName: patients.firstName,
+  lastName: patients.lastName,
+  patientCode: patients.patientCode,
+  dateOfBirth: patients.dateOfBirth,
+  phone: patients.phone,
+  email: patients.email,
+  active: patients.active,
+};
+
+/** Records among `recordIds`, optionally only those at `tenantId` and only active ones. */
+export async function patientContacts(
+  recordIds: unknown[],
+  options: { tenantId?: string; activeOnly?: boolean } = {},
+  db: DbOrTx = getDb()
+): Promise<PatientContact[]> {
+  const wanted = [...new Set(recordIds.map((id) => String(id).toLowerCase()))].filter(isHexId);
+  if (!wanted.length) return [];
+  return db
+    .select(contactColumns)
+    .from(patients)
+    .where(
+      and(
+        inArray(patients.id, wanted),
+        options.activeOnly ? eq(patients.active, true) : undefined,
+        options.tenantId ? patientInTenant(options.tenantId) : undefined
+      )
+    )
+    .orderBy(asc(patients.id));
+}
+
+// ── Files ────────────────────────────────────────────────────────────────────────────────
+
+export type PatientAttachmentRow = typeof patientAttachments.$inferSelect;
+
+/** Bytes of files on the record (all clinics), for the inline-storage budget. */
+export async function patientAttachmentBytes(patientId: string, db: DbOrTx = getDb()): Promise<number> {
+  const [row] = await db
+    .select({ n: sql<number>`coalesce(sum(${patientAttachments.size}), 0)`.mapWith(Number) })
+    .from(patientAttachments)
+    .where(eq(patientAttachments.patientId, patientId));
+  return row?.n ?? 0;
+}
+
+/**
+ * Attach a file to a patient of this clinic, after its current files. Null when the patient isn't
+ * at the clinic. The patient row is locked so parallel uploads get distinct positions.
+ */
+export async function addPatientAttachment(
+  tenantId: string,
+  patientId: string,
+  file: { filename: string; contentType: string; size: number; url: string; notes?: string; uploadedById?: string | null; uploadDate?: Date },
+  db: DbOrTx = getDb()
+): Promise<PatientAttachmentRow | null> {
+  return db.transaction(async (tx) => {
+    const [patient] = await tx.select({ id: patients.id }).from(patients).where(patientInTenant(tenantId, eq(patients.id, patientId))).for('update');
+    if (!patient) return null;
+    const [{ next }] = await tx
+      .select({ next: sql<number>`coalesce(max(${patientAttachments.position}) + 1, 0)`.mapWith(Number) })
+      .from(patientAttachments)
+      .where(eq(patientAttachments.patientId, patientId));
+    const [row] = await tx
+      .insert(patientAttachments)
+      .values({
+        id: newId(),
+        patientId,
+        position: next,
+        filename: file.filename,
+        contentType: file.contentType,
+        size: file.size,
+        url: file.url,
+        notes: file.notes ?? null,
+        uploadedById: file.uploadedById && /^[0-9a-f]{24}$/i.test(file.uploadedById) ? file.uploadedById : null,
+        tenantId,
+        uploadDate: file.uploadDate ?? new Date(),
+      })
+      .returning();
+    return row;
+  });
+}
+
+const ownFile = (tenantId: string, patientId: string, fileId: string) =>
+  and(
+    eq(patientAttachments.id, fileId.toLowerCase()),
+    eq(patientAttachments.patientId, patientId),
+    eq(patientAttachments.tenantId, tenantId),
+    // The patient must still be at this clinic.
+    sql`exists (select 1 from ${patientTenants} pt where pt.patient_id = ${patientAttachments.patientId} and pt.tenant_id = ${tenantId})`
+  );
+
+/** One of this clinic's own files on the patient (with its url), or null. */
+export async function getOwnPatientAttachment(tenantId: string, patientId: string, fileId: string, db: DbOrTx = getDb()) {
+  const [row] = await db.select().from(patientAttachments).where(ownFile(tenantId, patientId, fileId));
+  return row ?? null;
+}
+
+/** Remove one of this clinic's own files; returns the removed row (for its stored copy) or null. */
+export async function removeOwnPatientAttachment(tenantId: string, patientId: string, fileId: string, db: DbOrTx = getDb()) {
+  const [row] = await db.delete(patientAttachments).where(ownFile(tenantId, patientId, fileId)).returning();
+  return row ?? null;
+}
+
+/** An attachment as the API returned the Mongo subdocument (url left out by the caller when needed). */
+export function attachmentDoc(row: PatientAttachmentRow): Record<string, unknown> {
+  const { id, patientId: _p, position: _pos, uploadedById, ...rest } = row;
+  return compact({ _id: id, ...rest, uploadedBy: uploadedById }) ?? { _id: id };
 }
 
 // ── Writing ──────────────────────────────────────────────────────────────────────────────

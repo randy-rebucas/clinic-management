@@ -146,6 +146,22 @@ export async function activeClinicName(id: string, db: DbOrTx = getDb()): Promis
   return row ? row.displayName || row.name || 'Clinic' : null;
 }
 
+/** Public clinic info (name, display name, subdomain) for these ids, as the Mongo lean read gave it. */
+export async function clinicsPublicInfo(ids: unknown[], db: DbOrTx = getDb()) {
+  const wanted = [...new Set(ids.map(String))].filter(isHexId);
+  if (!wanted.length) return [];
+  const rows = await db
+    .select({ id: tenants.id, name: tenants.name, displayName: tenants.displayName, subdomain: tenants.subdomain })
+    .from(tenants)
+    .where(inArray(tenants.id, wanted));
+  return rows.map((t) => ({
+    _id: t.id,
+    name: t.name,
+    ...(t.displayName != null ? { displayName: t.displayName } : {}),
+    subdomain: t.subdomain,
+  }));
+}
+
 /** Location codes of the clinics among `ids` that have one. */
 export async function tenantLocationCodes(ids: unknown[], db: DbOrTx = getDb()): Promise<Map<string, string>> {
   const wanted = [...new Set(ids.map(String))].filter(isHexId);
