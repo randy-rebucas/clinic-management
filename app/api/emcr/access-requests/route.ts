@@ -1,10 +1,13 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Tenant from '@/models/Tenant';
-import EmcrAccessRequest from '@/models/EmcrAccessRequest';
+import { isHexId } from '@/lib/db/ids';
+import { activeClinicName } from '@/lib/data/tenants';
+import {
+  claimEmcrInstructionsSlot,
+  clinicPatientsBornBetween,
+  releaseEmcrInstructionsSlot,
+  upsertAccessRequest,
+} from '@/lib/data/emcr-invites';
 import logger from '@/lib/logger';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { normalizePhone } from '@/lib/phone';
@@ -13,7 +16,7 @@ import { sendSignInInstructions } from '@/lib/emcr/notify';
 
 const RequestSchema = z
   .object({
-    tenantId: z.string().refine((v) => Types.ObjectId.isValid(v), 'Choose your clinic.'),
+    tenantId: z.string().refine((v) => isHexId(v), 'Choose your clinic.'),
     firstName: z.string().trim().min(1).max(100),
     lastName: z.string().trim().min(1).max(100),
     dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -83,20 +86,17 @@ type AccessRequestBody = z.infer<typeof RequestSchema>;
 const INSTRUCTIONS_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 async function handleAccessRequest(body: AccessRequestBody, contactPhone: string | null): Promise<void> {
-  await connectDB();
-  const tenantId = new Types.ObjectId(body.tenantId);
-  const tenant = await Tenant.findOne({ _id: tenantId, status: 'active' }).select('name displayName').lean<{ name?: string; displayName?: string } | null>();
-  if (!tenant) return;
+  const tenantId = body.tenantId.toLowerCase();
+  const clinicName = await activeClinicName(tenantId);
+  if (!clinicName) return;
 
   const dayStart = new Date(`${body.dateOfBirth}T00:00:00Z`);
-  const candidates = await Patient.find({
-    tenantIds: tenantId,
-    active: { $ne: false },
-    dateOfBirth: { $gte: new Date(dayStart.getTime() - 14 * 3600 * 1000), $lt: new Date(dayStart.getTime() + 38 * 3600 * 1000) },
-  })
-    .select('firstName lastName dateOfBirth phone email')
-    .limit(200)
-    .lean<{ _id: Types.ObjectId; firstName?: string; lastName?: string; dateOfBirth?: Date; phone?: string; email?: string }[]>();
+  const candidates = await clinicPatientsBornBetween(
+    tenantId,
+    new Date(dayStart.getTime() - 14 * 3600 * 1000),
+    new Date(dayStart.getTime() + 38 * 3600 * 1000),
+    200
+  );
   const matches = candidates.filter(
     (p) =>
       birthDay(p.dateOfBirth) === body.dateOfBirth &&
@@ -108,58 +108,36 @@ async function handleAccessRequest(body: AccessRequestBody, contactPhone: string
   if (match && (normalizePhone(match.phone ?? '') || match.email)) {
     // At most one set of instructions per patient per day: anyone who knows a name, birth date and
     // clinic can send requests, and each one used to text the patient again.
-    const claimed = await Patient.updateOne(
-      {
-        _id: match._id,
-        $or: [{ emcrInstructionsSentAt: { $exists: false } }, { emcrInstructionsSentAt: { $lt: new Date(Date.now() - INSTRUCTIONS_INTERVAL_MS) } }],
-      },
-      { $set: { emcrInstructionsSentAt: new Date() } }
-    );
-    if (claimed.modifiedCount === 0) {
+    if (!(await claimEmcrInstructionsSlot(match._id, INSTRUCTIONS_INTERVAL_MS))) {
       logger.info('eMCR access request: instructions already sent today', { tenantId: body.tenantId, patientId: String(match._id) });
       return;
     }
     const sent = await sendSignInInstructions({
       firstName: match.firstName,
       phone: match.phone,
-      email: match.email,
-      clinicName: tenant.displayName || tenant.name,
+      email: match.email ?? undefined,
+      clinicName,
     });
     if (sent.sms || sent.email) {
       logger.info('eMCR access request answered automatically', { tenantId: body.tenantId, patientId: String(match._id) });
       return;
     }
     // Nothing went out: free the day's slot so the next request can try again.
-    await Patient.updateOne({ _id: match._id }, { $unset: { emcrInstructionsSentAt: 1 } });
+    await releaseEmcrInstructionsSlot(match._id);
   }
 
   // Nothing on file to reach them, or no single match: the clinic takes it from here. The contact
   // is kept from the first request: anyone who knows the name and birth date can send another,
   // and must not be able to redirect the clinic's callback to their own number.
-  await EmcrAccessRequest.updateOne(
-    {
-      kind: 'access',
-      tenantId,
-      status: 'pending',
-      firstName: body.firstName,
-      lastName: body.lastName,
-      dateOfBirth: dayStart,
-    },
-    {
-      $setOnInsert: {
-        kind: 'access',
-        tenantId,
-        status: 'pending',
-        firstName: body.firstName,
-        lastName: body.lastName,
-        dateOfBirth: dayStart,
-        ...(contactPhone ? { contactPhone } : {}),
-        ...(body.contactEmail ? { contactEmail: body.contactEmail.toLowerCase() } : {}),
-        ...(body.termsAccepted ? { termsAcceptedAt: new Date() } : {}),
-      },
-      ...(match ? { $set: { patientId: match._id } } : {}),
-    },
-    { upsert: true }
-  );
+  await upsertAccessRequest({
+    tenantId,
+    firstName: body.firstName,
+    lastName: body.lastName,
+    dateOfBirth: dayStart,
+    contactPhone,
+    contactEmail: body.contactEmail ? body.contactEmail.toLowerCase() : null,
+    termsAcceptedAt: body.termsAccepted ? new Date() : null,
+    patientId: match?._id ?? null,
+  });
   logger.info('eMCR access request queued for clinic', { tenantId: body.tenantId, matched: !!match });
 }

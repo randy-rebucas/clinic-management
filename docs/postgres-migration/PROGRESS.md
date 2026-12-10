@@ -146,6 +146,16 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - `platform/emcr-accounts` reads the holder's name through the family records; `createdAt` is null only if the account vanished between the two reads.
 - `redeemActivationCode` and `grantActivationManually` take string ids.
 
+- **eMCR accounts, part 3: claims, invites and access requests** (`lib/data/emcr-invites.ts`, `emcr_invites`, `emcr_invite_dependents`, `emcr_access_requests`): `lib/emcr/claim.ts` (record claiming after the phone code), `lib/emcr/invite.ts` (issue, preview, redeem, revoke), and the routes `emcr/access-requests`, `emcr-requests`, `emcr-requests/[id]`, `patients/[id]/app-invite` and `patients/self-qr/issue`. The `emcr/invite/*` routes needed no change (they only call `lib/emcr/invite.ts`). eMCR no longer reads `EmcrInvite` or `EmcrAccessRequest` from Mongo.
+  - New helpers: `addEmcrDependents` and `emcrAccountsByIds` (`lib/data/emcr-accounts.ts`), `claimCandidatesOnPhone` (`lib/data/patient-family.ts`), `activeClinicName` (`lib/data/tenants.ts`).
+  - **Check on the copied data:** 4,174 checks (claim candidates for 300 phone numbers, request-access candidates for every clinic over 40 birth dates, the contact fields of every patient, request lists per clinic). The only 3 mismatches are the 3 patients the copy rejects (see the open data questions). The local copy has no invites or access requests, so `emcr-invites.int.test.ts` is the real check.
+
+### Behavior changes in the invite and request port
+- **One pending request per person, enforced.** "Request access" and the adult-profile request were Mongo upserts with no unique index behind them, so two requests at once could make two rows. Each upsert now runs in a transaction holding an advisory lock on the request's key. Tested with parallel requests.
+- **Account dependents are added under a row lock** (`addEmcrDependents`), so parallel additions get distinct positions and never list one patient twice. Approving an adult-profile request for a holder without their own record replaces any earlier link to that patient in one transaction (Mongo did `$pull`, then `$push`).
+- An invite's extra records (`dependentIds`) come back sorted by id, not in the order staff picked them. Only the preview's list of names shows the order.
+- `issueInvite`, `revokeInvites`, `sendInviteSms` and `InviteLean` use string ids.
+
 ## Still on Mongo in these files
 - `app/lib/dal.ts`: the patient and eMCR session functions (Patient, EmcrAccount, HealthSummaryShareLink). They move with the patients domain.
 - `lib/audit-log.ts`, `lib/audit-log-query.ts`, `lib/audit-archive.ts`, and `lib/account.ts` `loadAccountActivity` (audit reads). They move with platform.
@@ -157,7 +167,7 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - Specialty reads in `app/api/patients/_lib/doctor-summary.ts`, `app/api/patients/me/referrals/_lib/referral-view.ts`, `app/api/referrals/form-context`, `lib/appointments-page.ts`, `lib/clinic-website.ts` and `lib/referral-letter.ts`.
 
 ## Next
-- **Patients, next parts:** eMCR part 3, claims, invites and access requests (`lib/emcr/claim.ts`, `invite.ts`, `emcr/invite/*`, `emcr/access-requests`, `emcr-requests/*`, the rest of `[id]/app-invite`); then mobile devices and health-summary share links (the rest of `revokeAllPatientAccess`, `lib/push-notifications.ts`, `lib/health-summary-share.ts`), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
+- **Patients, next parts:** mobile devices and health-summary share links (the rest of `revokeAllPatientAccess`, `lib/push-notifications.ts`, `lib/health-summary-share.ts`), then the staff sub-routes (`[id]/guardians`, `files`, `upload`, `notes`, `tenants`, `lookup`, `possible-duplicates`, `export`), then the patient app (`me/*`).
 - `models/staff-user-link.ts` is still used by the Doctor and Admin models (seed scripts) and the rep app sign-up (`INITIAL_PASSWORD_LOCAL`). Remove it when the reps domain moves.
 - `user_permissions.permission_id` has no ON DELETE CASCADE (see the roles port).
 - **Cleanup cron** for the tables whose Mongo TTL index is gone (the `// TTL:` comments in `lib/db/schema`), starting with `refresh_tokens` and `otp_challenges`.

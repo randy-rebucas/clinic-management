@@ -1,11 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Patient', () => ({ default: { find: vi.fn(), findById: vi.fn(), updateMany: vi.fn(), updateOne: vi.fn() } }));
-vi.mock('@/models/Tenant', () => ({ default: { find: vi.fn() } }));
-vi.mock('@/models/EmcrAccount', () => ({ default: { findById: vi.fn(), updateOne: vi.fn() } }));
-vi.mock('@/models/EmcrAccessRequest', () => ({ default: { updateOne: vi.fn() } }));
+vi.mock('@/lib/data/emcr-accounts', () => ({ findEmcrAccount: vi.fn(), addEmcrDependents: vi.fn() }));
+vi.mock('@/lib/data/emcr-invites', () => ({ upsertAdultProfileRequest: vi.fn() }));
+vi.mock('@/lib/data/patient-family', () => ({ claimCandidatesOnPhone: vi.fn(), joinLoginGroup: vi.fn(), addGuardianLinks: vi.fn() }));
 vi.mock('@/app/api/patients/me/_lib/linked-records', () => ({
   linkRecordsByVerifiedPhone: vi.fn(),
   linkedRecords: vi.fn(async (p: any) => ({ patientIds: [p._id], tenantIds: [], records: [] })),
@@ -16,10 +14,9 @@ vi.mock('@/lib/patient-family', async () => {
   return { ...actual, personRecordIds: vi.fn(async (id: unknown) => [id]) };
 });
 
-import { Types } from 'mongoose';
-import Patient from '@/models/Patient';
-import EmcrAccount from '@/models/EmcrAccount';
-import EmcrAccessRequest from '@/models/EmcrAccessRequest';
+import { addEmcrDependents, findEmcrAccount } from '@/lib/data/emcr-accounts';
+import { upsertAdultProfileRequest } from '@/lib/data/emcr-invites';
+import { addGuardianLinks, claimCandidatesOnPhone, joinLoginGroup } from '@/lib/data/patient-family';
 import { attachSelf } from '@/lib/emcr/account';
 import { linkRecordsByVerifiedPhone } from '@/app/api/patients/me/_lib/linked-records';
 import {
@@ -32,28 +29,29 @@ import {
   readClaimToken,
 } from '@/lib/emcr/claim';
 
-const ACCOUNT = new Types.ObjectId('507f1f77bcf86cd799439011');
-const PARENT = new Types.ObjectId('507f1f77bcf86cd799439022');
-const CHILD = new Types.ObjectId('507f1f77bcf86cd799439033');
-const TWIN = new Types.ObjectId('507f1f77bcf86cd799439044');
-const GRANDMA = new Types.ObjectId('507f1f77bcf86cd799439055');
-const TENANT = new Types.ObjectId('507f1f77bcf86cd799439066');
+const ACCOUNT = '507f1f77bcf86cd799439011';
+const PARENT = '507f1f77bcf86cd799439022';
+const CHILD = '507f1f77bcf86cd799439033';
+const TWIN = '507f1f77bcf86cd799439044';
+const GRANDMA = '507f1f77bcf86cd799439055';
+const TENANT = '507f1f77bcf86cd799439066';
 const PHONE = '+639171234567';
 const NOW = new Date('2026-10-21T00:00:00Z');
 
+const rec = (r: Record<string, unknown>) => ({ accountId: null, guardians: [], phone: '', ...r });
 const household = [
-  { _id: PARENT, firstName: 'Maria Clara', lastName: 'Santos', dateOfBirth: new Date('1990-03-04T00:00:00Z'), phone: '09171234567', tenantIds: [TENANT] },
-  { _id: CHILD, firstName: 'Juan', lastName: 'Santos', dateOfBirth: new Date('2016-06-01T00:00:00Z'), phone: '09171234567', tenantIds: [TENANT] },
-  { _id: TWIN, firstName: 'José', lastName: 'Santos', dateOfBirth: new Date('2016-06-01T00:00:00Z'), phone: '09171234567', tenantIds: [TENANT] },
+  rec({ _id: PARENT, firstName: 'Maria Clara', lastName: 'Santos', dateOfBirth: new Date('1990-03-04T00:00:00Z'), phone: '09171234567', tenantIds: [TENANT] }),
+  rec({ _id: CHILD, firstName: 'Juan', lastName: 'Santos', dateOfBirth: new Date('2016-06-01T00:00:00Z'), phone: '09171234567', tenantIds: [TENANT] }),
+  rec({ _id: TWIN, firstName: 'José', lastName: 'Santos', dateOfBirth: new Date('2016-06-01T00:00:00Z'), phone: '09171234567', tenantIds: [TENANT] }),
   // Grandma lists the number as her emergency contact only.
-  { _id: GRANDMA, firstName: 'Lourdes', lastName: 'Reyes', dateOfBirth: new Date('1950-01-01T00:00:00Z'), phone: '09990000000', tenantIds: [TENANT] },
+  rec({ _id: GRANDMA, firstName: 'Lourdes', lastName: 'Reyes', dateOfBirth: new Date('1950-01-01T00:00:00Z'), phone: '09990000000', tenantIds: [TENANT] }),
 ];
 
 function onPhone(records: unknown[]) {
-  vi.mocked(Patient.find).mockReturnValue({ select: vi.fn().mockReturnValue({ limit: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(records) }) }) } as any);
+  vi.mocked(claimCandidatesOnPhone).mockResolvedValue(records as any);
 }
 function account(value: unknown) {
-  vi.mocked(EmcrAccount.findById).mockReturnValue({ lean: vi.fn().mockResolvedValue(value) } as any);
+  vi.mocked(findEmcrAccount).mockResolvedValue(value as any);
 }
 
 describe('answer matching', () => {
@@ -84,8 +82,8 @@ describe('answer matching', () => {
 
 describe('claim token', () => {
   it('round-trips the account and phone, and rejects tampering', () => {
-    const { token } = issueClaimToken(String(ACCOUNT), PHONE);
-    expect(readClaimToken(token)).toEqual({ accountId: String(ACCOUNT), phone: PHONE });
+    const { token } = issueClaimToken(ACCOUNT, PHONE);
+    expect(readClaimToken(token)).toEqual({ accountId: ACCOUNT, phone: PHONE });
     expect(readClaimToken(token.slice(0, -2) + 'xx')).toBeNull();
     expect(readClaimToken('')).toBeNull();
   });
@@ -99,64 +97,64 @@ describe('claimProfile', () => {
 
   it('links your own record when it carries the verified number as its own phone', async () => {
     account({ _id: ACCOUNT, phone: PHONE });
-    const result = await claimProfile({ accountId: String(ACCOUNT), phone: PHONE, relation: 'self', firstName: 'Maria', dateOfBirth: '1990-03-04', now: NOW });
-    expect(result).toEqual({ status: 'linked', relation: 'self', patientId: String(PARENT) });
-    expect(linkRecordsByVerifiedPhone).toHaveBeenCalledWith(String(PARENT), PHONE);
+    const result = await claimProfile({ accountId: ACCOUNT, phone: PHONE, relation: 'self', firstName: 'Maria', dateOfBirth: '1990-03-04', now: NOW });
+    expect(result).toEqual({ status: 'linked', relation: 'self', patientId: PARENT });
+    expect(linkRecordsByVerifiedPhone).toHaveBeenCalledWith(PARENT, PHONE);
     expect(attachSelf).toHaveBeenCalledWith(ACCOUNT, PARENT);
   });
 
   it('never takes a record that only lists the number as a contact as "you"', async () => {
     account({ _id: ACCOUNT, phone: PHONE });
-    const result = await claimProfile({ accountId: String(ACCOUNT), phone: PHONE, relation: 'self', firstName: 'Lourdes', dateOfBirth: '1950-01-01', now: NOW });
+    const result = await claimProfile({ accountId: ACCOUNT, phone: PHONE, relation: 'self', firstName: 'Lourdes', dateOfBirth: '1950-01-01', now: NOW });
     expect(result).toEqual({ status: 'no_match' });
     expect(attachSelf).not.toHaveBeenCalled();
   });
 
   it('refuses a wrong birth date', async () => {
     account({ _id: ACCOUNT, phone: PHONE });
-    expect(await claimProfile({ accountId: String(ACCOUNT), phone: PHONE, relation: 'self', firstName: 'Maria', dateOfBirth: '1990-03-05', now: NOW })).toEqual({ status: 'no_match' });
+    expect(await claimProfile({ accountId: ACCOUNT, phone: PHONE, relation: 'self', firstName: 'Maria', dateOfBirth: '1990-03-05', now: NOW })).toEqual({ status: 'no_match' });
   });
 
   it('adds a minor to a guardian-only account', async () => {
     account({ _id: ACCOUNT, phone: PHONE, dependents: [] });
-    const result = await claimProfile({ accountId: String(ACCOUNT), phone: PHONE, relation: 'other', firstName: 'Juan', dateOfBirth: '2016-06-01', relationship: 'child', now: NOW });
-    expect(result).toEqual({ status: 'linked', relation: 'other', patientId: String(CHILD) });
-    const [, update] = vi.mocked(EmcrAccount.updateOne).mock.calls[0] as any[];
-    expect(update.$push.dependents).toMatchObject({ patientId: CHILD, source: 'phone_dob', relationship: 'child' });
+    const result = await claimProfile({ accountId: ACCOUNT, phone: PHONE, relation: 'other', firstName: 'Juan', dateOfBirth: '2016-06-01', relationship: 'child', now: NOW });
+    expect(result).toEqual({ status: 'linked', relation: 'other', patientId: CHILD });
+    const [accountId, added] = vi.mocked(addEmcrDependents).mock.calls[0];
+    expect(accountId).toBe(ACCOUNT);
+    expect(added).toEqual([{ patientId: CHILD, source: 'phone_dob', relationship: 'child' }]);
   });
 
   it('adds a minor on the child record when the holder has a record (existing family rules)', async () => {
     account({ _id: ACCOUNT, phone: PHONE, selfPatientId: PARENT, dependents: [] });
-    const result = await claimProfile({ accountId: String(ACCOUNT), phone: PHONE, relation: 'other', firstName: 'Juan', dateOfBirth: '2016-06-01', now: NOW });
+    const result = await claimProfile({ accountId: ACCOUNT, phone: PHONE, relation: 'other', firstName: 'Juan', dateOfBirth: '2016-06-01', now: NOW });
     expect(result.status).toBe('linked');
-    const [filter, update] = vi.mocked(Patient.updateOne).mock.calls.at(-1) as any[];
-    expect(filter._id).toEqual(CHILD);
-    expect(update.$push.guardians).toMatchObject({ patient: PARENT, source: 'phone' });
-    expect(update.$push.guardians.tenantId).toBeUndefined();
-    expect(EmcrAccount.updateOne).not.toHaveBeenCalled();
+    const [ids, link] = vi.mocked(addGuardianLinks).mock.calls.at(-1)!;
+    expect(ids).toEqual([CHILD]);
+    expect(link).toMatchObject({ guardianId: PARENT, source: 'phone', tenantId: null });
+    expect(addEmcrDependents).not.toHaveBeenCalled();
   });
 
   describe('a minor who only lists the number as a contact', () => {
-    const contactChild = { _id: CHILD, firstName: 'Juan', lastName: 'Santos', dateOfBirth: new Date('2016-06-01T00:00:00Z'), tenantIds: [TENANT] };
+    const contactChild = rec({ _id: CHILD, firstName: 'Juan', lastName: 'Santos', dateOfBirth: new Date('2016-06-01T00:00:00Z'), tenantIds: [TENANT] });
 
     it("links a guardian-only account at the record's clinic only", async () => {
       onPhone([contactChild]);
       account({ _id: ACCOUNT, phone: PHONE, dependents: [] });
-      const result = await claimProfile({ accountId: String(ACCOUNT), phone: PHONE, relation: 'other', firstName: 'Juan', dateOfBirth: '2016-06-01', now: NOW });
+      const result = await claimProfile({ accountId: ACCOUNT, phone: PHONE, relation: 'other', firstName: 'Juan', dateOfBirth: '2016-06-01', now: NOW });
       expect(result.status).toBe('linked');
-      const [, update] = vi.mocked(EmcrAccount.updateOne).mock.calls[0] as any[];
-      expect(update.$push.dependents).toMatchObject({ source: 'phone_dob', tenantId: TENANT });
+      const [, added] = vi.mocked(addEmcrDependents).mock.calls[0];
+      expect(added[0]).toMatchObject({ source: 'phone_dob', tenantId: TENANT });
     });
 
     it('links a holder per record, each at its clinic, still lapsing at 18, and merges nothing', async () => {
-      const other = new Types.ObjectId('507f1f77bcf86cd799439077');
-      const tenantB = new Types.ObjectId('507f1f77bcf86cd799439088');
+      const other = '507f1f77bcf86cd799439077';
+      const tenantB = '507f1f77bcf86cd799439088';
       onPhone([contactChild, { ...contactChild, _id: other, tenantIds: [tenantB] }]);
       account({ _id: ACCOUNT, phone: PHONE, selfPatientId: PARENT, dependents: [] });
-      const result = await claimProfile({ accountId: String(ACCOUNT), phone: PHONE, relation: 'other', firstName: 'Juan', dateOfBirth: '2016-06-01', now: NOW });
+      const result = await claimProfile({ accountId: ACCOUNT, phone: PHONE, relation: 'other', firstName: 'Juan', dateOfBirth: '2016-06-01', now: NOW });
       expect(result.status).toBe('linked');
-      expect(Patient.updateMany).not.toHaveBeenCalled();
-      const pushes = vi.mocked(Patient.updateOne).mock.calls.map((c) => (c as any[])[1].$push.guardians);
+      expect(joinLoginGroup).not.toHaveBeenCalled();
+      const pushes = vi.mocked(addGuardianLinks).mock.calls.map((c) => c[1]);
       expect(pushes).toEqual([
         expect.objectContaining({ source: 'phone', tenantId: TENANT }),
         expect.objectContaining({ source: 'phone', tenantId: tenantB }),
@@ -165,25 +163,31 @@ describe('claimProfile', () => {
   });
 
   it('sends an adult someone else’s to the clinic instead of linking it', async () => {
-    onPhone([{ ...household[3], 'contacts.phone': PHONE }]);
+    onPhone([household[3]]);
     account({ _id: ACCOUNT, phone: PHONE, dependents: [] });
-    const result = await claimProfile({ accountId: String(ACCOUNT), phone: PHONE, relation: 'other', firstName: 'Lourdes', dateOfBirth: '1950-01-01', relationship: 'grandparent', now: NOW });
+    const result = await claimProfile({ accountId: ACCOUNT, phone: PHONE, relation: 'other', firstName: 'Lourdes', dateOfBirth: '1950-01-01', relationship: 'grandparent', now: NOW });
     expect(result).toEqual({ status: 'pending_approval', clinics: 1 });
-    expect(EmcrAccessRequest.updateOne).toHaveBeenCalledTimes(1);
-    const [filter] = vi.mocked(EmcrAccessRequest.updateOne).mock.calls[0] as any[];
-    expect(filter).toMatchObject({ kind: 'adult_profile', accountId: ACCOUNT, patientId: GRANDMA, status: 'pending' });
-    expect(EmcrAccount.updateOne).not.toHaveBeenCalled();
-    expect(Patient.updateMany).not.toHaveBeenCalled();
+    expect(upsertAdultProfileRequest).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(upsertAdultProfileRequest).mock.calls[0][0]).toMatchObject({
+      tenantId: TENANT,
+      accountId: ACCOUNT,
+      patientId: GRANDMA,
+      relationship: 'grandparent',
+      firstName: 'Lourdes',
+      contactPhone: PHONE,
+    });
+    expect(addEmcrDependents).not.toHaveBeenCalled();
+    expect(joinLoginGroup).not.toHaveBeenCalled();
   });
 
   it('a second "self" record on the same account is refused', async () => {
     account({ _id: ACCOUNT, phone: PHONE, selfPatientId: CHILD });
-    const result = await claimProfile({ accountId: String(ACCOUNT), phone: PHONE, relation: 'self', firstName: 'Maria', dateOfBirth: '1990-03-04', now: NOW });
+    const result = await claimProfile({ accountId: ACCOUNT, phone: PHONE, relation: 'self', firstName: 'Maria', dateOfBirth: '1990-03-04', now: NOW });
     expect(result).toEqual({ status: 'self_taken' });
   });
 
   it('a disabled account matches nothing', async () => {
     account({ _id: ACCOUNT, disabled: true });
-    expect(await claimProfile({ accountId: String(ACCOUNT), phone: PHONE, relation: 'self', firstName: 'Maria', dateOfBirth: '1990-03-04', now: NOW })).toEqual({ status: 'no_match' });
+    expect(await claimProfile({ accountId: ACCOUNT, phone: PHONE, relation: 'self', firstName: 'Maria', dateOfBirth: '1990-03-04', now: NOW })).toEqual({ status: 'no_match' });
   });
 });

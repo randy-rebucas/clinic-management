@@ -1,21 +1,23 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/sms', () => ({ sendSMS: vi.fn().mockResolvedValue({ success: true }) }));
-vi.mock('@/models/Patient', () => ({ default: { find: vi.fn() } }));
-vi.mock('@/models/Tenant', () => ({ default: { findById: vi.fn() } }));
-vi.mock('@/models/EmcrAccount', () => ({ default: { updateOne: vi.fn() } }));
-vi.mock('@/models/EmcrInvite', () => ({ default: { updateOne: vi.fn(), findOne: vi.fn() } }));
+vi.mock('@/lib/data/emcr-invites', () => ({
+  findInviteByHash: vi.fn(),
+  insertInvite: vi.fn(),
+  patientContacts: vi.fn(),
+  revokeOpenInvites: vi.fn(),
+  spendInvite: vi.fn(),
+}));
+vi.mock('@/lib/data/emcr-accounts', () => ({ addEmcrDependents: vi.fn() }));
+vi.mock('@/lib/data/tenants', () => ({ clinicDisplayNames: vi.fn(async () => new Map()) }));
 vi.mock('@/app/api/patients/me/_lib/linked-records', () => ({ linkRecordsByVerifiedPhone: vi.fn() }));
 vi.mock('@/lib/patient-family', () => ({ addClinicGuardian: vi.fn(), personRecordIds: vi.fn(async (id: unknown) => [id]) }));
 vi.mock('@/lib/emcr/account', () => ({ attachSelf: vi.fn(), forgetAccountCache: vi.fn() }));
 vi.mock('@/lib/emcr/login-id', () => ({ ensureLoginId: vi.fn() }));
 
-import { Types } from 'mongoose';
-import Patient from '@/models/Patient';
-import EmcrAccount from '@/models/EmcrAccount';
-import EmcrInvite from '@/models/EmcrInvite';
+import { findInviteByHash, patientContacts, spendInvite } from '@/lib/data/emcr-invites';
+import { addEmcrDependents } from '@/lib/data/emcr-accounts';
 import { addClinicGuardian } from '@/lib/patient-family';
 import { attachSelf } from '@/lib/emcr/account';
 import { linkRecordsByVerifiedPhone } from '@/app/api/patients/me/_lib/linked-records';
@@ -29,18 +31,19 @@ import {
   type InviteLean,
 } from '@/lib/emcr/invite';
 
-const TENANT = new Types.ObjectId();
-const CHILD = new Types.ObjectId();
-const SIBLING = new Types.ObjectId();
-const PARENT = new Types.ObjectId();
+let n = 0;
+const newId = () => (++n).toString(16).padStart(24, 'a');
+const TENANT = newId();
+const CHILD = newId();
+const SIBLING = newId();
+const PARENT = newId();
 const PHONE = '+639171234567';
 
-const lean = (value: unknown) => ({ lean: vi.fn().mockResolvedValue(value) });
-const selectLean = (value: unknown) => ({ select: vi.fn().mockReturnValue(lean(value)) });
+const records = (rows: { _id: string; phone: string }[]) => vi.mocked(patientContacts).mockResolvedValue(rows as any);
 
 function invite(overrides: Partial<InviteLean> = {}): InviteLean {
   return {
-    _id: new Types.ObjectId(),
+    _id: newId(),
     tenantId: TENANT,
     mode: 'guardian',
     patientId: CHILD,
@@ -72,15 +75,15 @@ describe('invite codes', () => {
   });
 
   it('treats revoked invites as unknown', async () => {
-    vi.mocked(EmcrInvite.findOne).mockReturnValue(lean({ ...invite(), revokedAt: new Date() }) as any);
+    vi.mocked(findInviteByHash).mockResolvedValue({ ...invite(), revokedAt: new Date() });
     expect(await findUsableInvite('ABCD2345')).toEqual({ ok: false, reason: 'invalid' });
-    expect(EmcrInvite.findOne).toHaveBeenCalledWith({ codeHash: hashInviteCode('ABCD2345') });
+    expect(findInviteByHash).toHaveBeenCalledWith(hashInviteCode('ABCD2345'));
   });
 
   it('reports used and expired invites', async () => {
-    vi.mocked(EmcrInvite.findOne).mockReturnValueOnce(lean({ ...invite(), usedAt: new Date() }) as any);
+    vi.mocked(findInviteByHash).mockResolvedValueOnce({ ...invite(), usedAt: new Date() });
     expect(await findUsableInvite('ABCD2345')).toEqual({ ok: false, reason: 'used' });
-    vi.mocked(EmcrInvite.findOne).mockReturnValueOnce(lean(invite({ expiresAt: new Date(Date.now() - 1000) })) as any);
+    vi.mocked(findInviteByHash).mockResolvedValueOnce(invite({ expiresAt: new Date(Date.now() - 1000) }));
     expect(await findUsableInvite('ABCD2345')).toEqual({ ok: false, reason: 'expired' });
   });
 });
@@ -88,31 +91,33 @@ describe('invite codes', () => {
 describe('redeemInvite', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(EmcrInvite.updateOne).mockResolvedValue({ modifiedCount: 1 } as any);
+    vi.mocked(spendInvite).mockResolvedValue(true);
   });
 
   it('guardian invite without own record: adds every child as a clinic dependent on the account', async () => {
-    vi.mocked(Patient.find).mockReturnValue(selectLean([{ _id: CHILD, phone: PHONE }, { _id: SIBLING, phone: PHONE }]) as any);
-    const account = { _id: String(new Types.ObjectId()), phone: PHONE, dependents: [] };
+    records([{ _id: CHILD, phone: PHONE }, { _id: SIBLING, phone: PHONE }]);
+    const account = { _id: newId(), phone: PHONE, dependents: [] };
     expect(await redeemInvite(invite(), account)).toEqual({ ok: true, accountId: account._id });
-    const push = (vi.mocked(EmcrAccount.updateOne).mock.calls[0] as any[])[1];
-    expect(push.$push.dependents.$each).toEqual([
-      expect.objectContaining({ patientId: CHILD, source: 'clinic', tenantId: TENANT, relationship: 'child' }),
-      expect.objectContaining({ patientId: SIBLING, source: 'clinic', tenantId: TENANT }),
+    expect(patientContacts).toHaveBeenCalledWith([CHILD, SIBLING], { tenantId: TENANT, activeOnly: true });
+    const [accountId, added] = vi.mocked(addEmcrDependents).mock.calls[0];
+    expect(accountId).toBe(account._id);
+    expect(added).toEqual([
+      { patientId: CHILD, source: 'clinic', tenantId: TENANT, relationship: 'child' },
+      { patientId: SIBLING, source: 'clinic', tenantId: TENANT, relationship: 'child' },
     ]);
   });
 
   it('guardian invite with own record: links on the children’s records at this clinic', async () => {
-    vi.mocked(Patient.find).mockReturnValue(selectLean([{ _id: CHILD, phone: PHONE }]) as any);
-    const account = { _id: String(new Types.ObjectId()), phone: PHONE, selfPatientId: String(PARENT) };
+    records([{ _id: CHILD, phone: PHONE }]);
+    const account = { _id: newId(), phone: PHONE, selfPatientId: PARENT };
     await redeemInvite(invite({ dependentIds: [] }), account);
-    expect(addClinicGuardian).toHaveBeenCalledWith({ dependentId: CHILD, guardianId: String(PARENT), tenantId: TENANT, relationship: 'child' });
-    expect(EmcrAccount.updateOne).not.toHaveBeenCalled();
+    expect(addClinicGuardian).toHaveBeenCalledWith({ dependentId: CHILD, guardianId: PARENT, tenantId: TENANT, relationship: 'child' });
+    expect(addEmcrDependents).not.toHaveBeenCalled();
   });
 
   it('self invite: attaches the record as the holder', async () => {
-    vi.mocked(Patient.find).mockReturnValue(selectLean([{ _id: PARENT, phone: '09171234567' }]) as any);
-    const account = { _id: String(new Types.ObjectId()), phone: PHONE };
+    records([{ _id: PARENT, phone: '09171234567' }]);
+    const account = { _id: newId(), phone: PHONE };
     expect(await redeemInvite(invite({ mode: 'self', patientId: PARENT, dependentIds: [] }), account)).toMatchObject({ ok: true });
     expect(linkRecordsByVerifiedPhone).toHaveBeenCalledTimes(1);
     vi.mocked(linkRecordsByVerifiedPhone).mockClear();
@@ -125,26 +130,26 @@ describe('redeemInvite', () => {
   });
 
   it('self invite: refuses once the clinic changed the record’s phone', async () => {
-    vi.mocked(Patient.find).mockReturnValue(selectLean([{ _id: PARENT, phone: '+639189999999' }]) as any);
-    const result = await redeemInvite(invite({ mode: 'self', patientId: PARENT }), { _id: String(new Types.ObjectId()), phone: PHONE });
+    records([{ _id: PARENT, phone: '+639189999999' }]);
+    const result = await redeemInvite(invite({ mode: 'self', patientId: PARENT }), { _id: newId(), phone: PHONE });
     expect(result).toEqual({ ok: false, reason: 'record_changed' });
-    expect(EmcrInvite.updateOne).not.toHaveBeenCalled();
+    expect(spendInvite).not.toHaveBeenCalled();
   });
 
   it('self invite: refuses an account that already holds someone else', async () => {
-    vi.mocked(Patient.find).mockReturnValue(selectLean([{ _id: PARENT, phone: PHONE }]) as any);
+    records([{ _id: PARENT, phone: PHONE }]);
     const result = await redeemInvite(invite({ mode: 'self', patientId: PARENT }), {
-      _id: String(new Types.ObjectId()),
+      _id: newId(),
       phone: PHONE,
-      selfPatientId: String(new Types.ObjectId()),
+      selfPatientId: newId(),
     });
     expect(result).toEqual({ ok: false, reason: 'self_taken' });
   });
 
   it('spends the invite once', async () => {
-    vi.mocked(Patient.find).mockReturnValue(selectLean([{ _id: CHILD, phone: PHONE }]) as any);
-    vi.mocked(EmcrInvite.updateOne).mockResolvedValue({ modifiedCount: 0 } as any);
-    expect(await redeemInvite(invite(), { _id: String(new Types.ObjectId()), phone: PHONE })).toEqual({ ok: false, reason: 'used' });
-    expect(EmcrAccount.updateOne).not.toHaveBeenCalled();
+    records([{ _id: CHILD, phone: PHONE }]);
+    vi.mocked(spendInvite).mockResolvedValue(false);
+    expect(await redeemInvite(invite(), { _id: newId(), phone: PHONE })).toEqual({ ok: false, reason: 'used' });
+    expect(addEmcrDependents).not.toHaveBeenCalled();
   });
 });

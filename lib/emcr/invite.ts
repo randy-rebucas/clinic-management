@@ -1,11 +1,19 @@
 import 'server-only';
 import { createHash, randomInt } from 'crypto';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import EmcrAccount from '@/models/EmcrAccount';
-import EmcrInvite, { type EmcrInviteChannel, type EmcrInviteMode } from '@/models/EmcrInvite';
-import Patient from '@/models/Patient';
-import Tenant from '@/models/Tenant';
+import { isHexId } from '@/lib/db/ids';
+import { pgError, UNIQUE_VIOLATION } from '@/lib/db/errors';
+import { addEmcrDependents } from '@/lib/data/emcr-accounts';
+import {
+  findInviteByHash,
+  insertInvite,
+  patientContacts,
+  revokeOpenInvites,
+  spendInvite,
+  type EmcrInviteChannel,
+  type EmcrInviteMode,
+  type InviteLean,
+} from '@/lib/data/emcr-invites';
+import { clinicDisplayNames } from '@/lib/data/tenants';
 import { normalizePhone } from '@/lib/phone';
 import { sendSMS, smsSent } from '@/lib/sms';
 import { maskPhone } from '@/app/api/patients/auth/shared';
@@ -15,7 +23,7 @@ import { attachSelf, forgetAccountCache, type EmcrAccountLean } from '@/lib/emcr
 import { ensureLoginId } from '@/lib/emcr/login-id';
 
 /**
- * Clinic-issued app invites (models/EmcrInvite.ts). The clinic already knows who is at the desk
+ * Clinic-issued app invites (`emcr_invites`). The clinic already knows who is at the desk
  * and who their children are, so the invite replaces the "first name + birth date" questions:
  * the invitee scans the slip (or opens the texted link), gets an SMS code on the number staff
  * confirmed, and lands signed in with every record the invite names.
@@ -62,25 +70,13 @@ export function inviteLink(code: string): string {
   return `${(process.env.NEXT_PUBLIC_APP_URL || 'https://myclinicsoft.com').replace(/\/$/, '')}/i/${code}`;
 }
 
-export type InviteLean = {
-  _id: Types.ObjectId;
-  tenantId: Types.ObjectId;
-  mode: EmcrInviteMode;
-  patientId: Types.ObjectId;
-  dependentIds?: Types.ObjectId[];
-  relationship?: string;
-  phone: string;
-  expiresAt: Date;
-  usedAt?: Date;
-  revokedAt?: Date;
-};
+export type { InviteLean };
 
 export type InviteLookup = { ok: true; invite: InviteLean } | { ok: false; reason: 'invalid' | 'used' | 'expired' };
 
 /** The invite behind `code`, if it can still be redeemed. Revoked reads as unknown. */
 export async function findUsableInvite(code: string, now = new Date()): Promise<InviteLookup> {
-  await connectDB();
-  const invite = await EmcrInvite.findOne({ codeHash: hashInviteCode(code) }).lean<InviteLean | null>();
+  const invite = await findInviteByHash(hashInviteCode(code));
   if (!invite || invite.revokedAt) return { ok: false, reason: 'invalid' };
   if (invite.usedAt) return { ok: false, reason: 'used' };
   if (invite.expiresAt <= now) return { ok: false, reason: 'expired' };
@@ -88,62 +84,55 @@ export async function findUsableInvite(code: string, now = new Date()): Promise<
 }
 
 /** Cancel this clinic's unused invites for the patient (a new one replaces them). */
-export async function revokeInvites(tenantId: Types.ObjectId, patientId: Types.ObjectId): Promise<number> {
-  await connectDB();
-  const result = await EmcrInvite.updateMany(
-    { tenantId, patientId, usedAt: { $exists: false }, revokedAt: { $exists: false } },
-    { $set: { revokedAt: new Date() } }
-  );
-  return result.modifiedCount;
+export async function revokeInvites(tenantId: unknown, patientId: unknown): Promise<number> {
+  return revokeOpenInvites(String(tenantId), String(patientId));
 }
 
 export async function issueInvite(options: {
-  tenantId: Types.ObjectId;
-  patientId: Types.ObjectId;
+  tenantId: unknown;
+  patientId: unknown;
   mode: EmcrInviteMode;
   phone: string;
   channel: EmcrInviteChannel;
-  dependentIds?: Types.ObjectId[];
+  dependentIds?: unknown[];
   relationship?: string;
   issuedBy?: string;
 }): Promise<{ code: string; expiresAt: Date }> {
-  await connectDB();
   await revokeInvites(options.tenantId, options.patientId);
   const expiresAt = new Date(Date.now() + INVITE_TTL_DAYS * 24 * 60 * 60 * 1000);
   for (let attempt = 0; ; attempt++) {
     const code = generateInviteCode();
     try {
-      await EmcrInvite.create({
+      await insertInvite({
         codeHash: hashInviteCode(code),
-        tenantId: options.tenantId,
+        tenantId: String(options.tenantId),
         mode: options.mode,
-        patientId: options.patientId,
-        dependentIds: (options.dependentIds ?? []).slice(0, MAX_DEPENDENTS),
+        patientId: String(options.patientId),
+        dependentIds: (options.dependentIds ?? []).slice(0, MAX_DEPENDENTS).map(String),
         relationship: options.mode === 'guardian' ? options.relationship : undefined,
         phone: options.phone,
         channel: options.channel,
-        issuedBy: options.issuedBy && Types.ObjectId.isValid(options.issuedBy) ? new Types.ObjectId(options.issuedBy) : undefined,
+        issuedById: options.issuedBy && isHexId(options.issuedBy) ? options.issuedBy : undefined,
         expiresAt,
       });
       return { code, expiresAt };
-    } catch (error: any) {
+    } catch (error) {
       // A code collision (unique codeHash) is vanishingly rare; pick another.
-      if (error?.code !== 11000 || attempt >= 3) throw error;
+      if (pgError(error)?.code !== UNIQUE_VIOLATION || attempt >= 3) throw error;
     }
   }
 }
 
-async function clinicName(tenantId: Types.ObjectId): Promise<string> {
-  const tenant = await Tenant.findById(tenantId).select('name displayName').lean<{ name?: string; displayName?: string } | null>();
-  return tenant?.displayName || tenant?.name || 'Your clinic';
+async function clinicName(tenantId: unknown): Promise<string> {
+  return (await clinicDisplayNames([tenantId])).get(String(tenantId)) || 'Your clinic';
 }
 
 /** Text the invite link to the invite's phone. */
-export async function sendInviteSms(options: { code: string; phone: string; tenantId: Types.ObjectId; firstName?: string }): Promise<boolean> {
+export async function sendInviteSms(options: { code: string; phone: string; tenantId: unknown; firstName?: string }): Promise<boolean> {
   const clinic = await clinicName(options.tenantId);
   const name = options.firstName ? `Hi ${options.firstName}, ` : '';
   const result = await sendSMS({
-    tenantId: options.tenantId,
+    tenantId: String(options.tenantId),
     category: 'transactional',
     template: 'emcr-invite',
     to: options.phone,
@@ -160,11 +149,8 @@ function shortName(first?: string, last?: string): string {
 
 /** What the app shows before sending the code: enough to recognise the invite, nothing more. */
 export async function invitePreview(invite: InviteLean) {
-  await connectDB();
-  const ids = [invite.patientId, ...(invite.dependentIds ?? [])];
-  const records = await Patient.find({ _id: { $in: ids }, active: { $ne: false } })
-    .select('firstName lastName')
-    .lean<{ _id: Types.ObjectId; firstName?: string; lastName?: string }[]>();
+  const ids = [invite.patientId, ...invite.dependentIds];
+  const records = await patientContacts(ids, { activeOnly: true });
   const byId = new Map(records.map((r) => [String(r._id), r]));
   const people = ids.map((id) => byId.get(String(id))).filter((r): r is NonNullable<typeof r> => !!r);
   return {
@@ -192,15 +178,8 @@ export async function redeemInvite(
   account: EmcrAccountLean,
   { phoneProven = true, now = new Date() }: { phoneProven?: boolean; now?: Date } = {}
 ): Promise<RedeemResult> {
-  await connectDB();
   const tenantId = invite.tenantId;
-  const records = await Patient.find({
-    _id: { $in: [invite.patientId, ...(invite.dependentIds ?? [])] },
-    tenantIds: tenantId,
-    active: { $ne: false },
-  })
-    .select('phone')
-    .lean<{ _id: Types.ObjectId; phone?: string }[]>();
+  const records = await patientContacts([invite.patientId, ...invite.dependentIds], { tenantId, activeOnly: true });
   const main = records.find((r) => String(r._id) === String(invite.patientId));
   if (!main) return { ok: false, reason: 'record_changed' };
 
@@ -216,11 +195,7 @@ export async function redeemInvite(
     }
   }
 
-  const spent = await EmcrInvite.updateOne(
-    { _id: invite._id, usedAt: { $exists: false }, revokedAt: { $exists: false }, expiresAt: { $gt: now } },
-    { $set: { usedAt: now, usedByAccount: account._id } }
-  );
-  if (spent.modifiedCount !== 1) return { ok: false, reason: 'used' };
+  if (!(await spendInvite(invite._id, account._id, now))) return { ok: false, reason: 'used' };
 
   if (invite.mode === 'self') {
     if (phoneProven) await linkRecordsByVerifiedPhone(String(main._id), invite.phone);
@@ -239,20 +214,11 @@ export async function redeemInvite(
       await addClinicGuardian({ dependentId: r._id, guardianId: account.selfPatientId, tenantId, relationship });
     }
   } else {
-    const have = new Set((account.dependents ?? []).map((d) => String(d.patientId)));
-    const fresh = dependents.filter((r) => !have.has(String(r._id)));
-    if (fresh.length) {
-      await EmcrAccount.updateOne(
-        { _id: account._id },
-        {
-          $push: {
-            dependents: {
-              $each: fresh.map((r) => ({ patientId: r._id, relationship, source: 'clinic', tenantId, addedAt: now })),
-            },
-          },
-        }
-      );
-    }
+    await addEmcrDependents(
+      account._id,
+      dependents.map((r) => ({ patientId: r._id, relationship, source: 'clinic' as const, tenantId })),
+      { now }
+    );
     forgetAccountCache();
   }
   return { ok: true, accountId: account._id };

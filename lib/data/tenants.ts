@@ -136,6 +136,16 @@ export async function clinicDisplayNames(ids: unknown[], db: DbOrTx = getDb()): 
   return new Map(rows.map((t) => [t.id, t.displayName || t.name || 'Clinic']));
 }
 
+/** The clinic's display name (else name) when it is active; null otherwise. */
+export async function activeClinicName(id: string, db: DbOrTx = getDb()): Promise<string | null> {
+  if (!isHexId(id)) return null;
+  const [row] = await db
+    .select({ name: tenants.name, displayName: tenants.displayName })
+    .from(tenants)
+    .where(and(eq(tenants.id, id.toLowerCase()), eq(tenants.status, 'active')));
+  return row ? row.displayName || row.name || 'Clinic' : null;
+}
+
 /** Location codes of the clinics among `ids` that have one. */
 export async function tenantLocationCodes(ids: unknown[], db: DbOrTx = getDb()): Promise<Map<string, string>> {
   const wanted = [...new Set(ids.map(String))].filter(isHexId);

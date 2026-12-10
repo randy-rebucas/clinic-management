@@ -12,8 +12,7 @@ vi.mock('@/lib/api/tenant-session', () => ({
   notFound: vi.fn(),
   patientTenantFilter: (tenantId: unknown) => ({ tenantIds: tenantId }),
 }));
-vi.mock('@/models/Patient', () => ({ default: { findOne: vi.fn() } }));
-vi.mock('@/models/EmcrInvite', () => ({ default: {} }));
+vi.mock('@/lib/data/emcr-invites', () => ({ patientContacts: vi.fn(), clinicRecordsOnPhone: vi.fn(async () => []), openInviteFor: vi.fn() }));
 vi.mock('@/lib/data/emcr-accounts', () => ({ findEmcrAccount: vi.fn(), ensureEmcrAccountByPhone: vi.fn(), anyEmcrDependentLink: vi.fn() }));
 vi.mock('@/lib/data/patient-family', () => ({ anyGuardianLinks: vi.fn() }));
 vi.mock('@/lib/patient-family', () => ({ FAMILY_RELATIONSHIPS: ['child'], isMinor: vi.fn(), personRecordIds: vi.fn() }));
@@ -33,7 +32,7 @@ vi.mock('@/lib/emcr/invite', () => ({
 vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
 
 import { Types } from 'mongoose';
-import Patient from '@/models/Patient';
+import { patientContacts } from '@/lib/data/emcr-invites';
 import { ensureEmcrAccountByPhone, findEmcrAccount } from '@/lib/data/emcr-accounts';
 import { requireTenantSession } from '@/lib/api/tenant-session';
 import { redeemInvite, revokeInvites } from '@/lib/emcr/invite';
@@ -46,8 +45,6 @@ const PATIENT = new Types.ObjectId();
 const ACCOUNT = String(new Types.ObjectId());
 const PHONE = '+639171234567';
 
-const lean = (value: unknown) => ({ lean: vi.fn().mockResolvedValue(value) });
-const selectLean = (value: unknown) => ({ select: vi.fn().mockReturnValue(lean(value)) });
 
 function call(body: Record<string, unknown>) {
   const request = new NextRequest(`http://localhost/api/patients/${PATIENT}/app-invite`, {
@@ -69,7 +66,7 @@ describe('POST /api/patients/[id]/app-invite with a temporary password', () => {
       tenantObjectId: CLINIC_A,
     } as any);
     const patient = { _id: PATIENT, firstName: 'A', phone: PHONE, active: true };
-    vi.mocked(Patient.findOne).mockReturnValue({ ...selectLean(patient), ...lean(patient) } as any);
+    vi.mocked(patientContacts).mockResolvedValue([patient] as any);
     vi.mocked(ensureEmcrAccountByPhone).mockResolvedValue({ _id: ACCOUNT, phone: PHONE });
     vi.mocked(redeemInvite).mockResolvedValue({ ok: true, accountId: ACCOUNT });
   });
@@ -84,7 +81,7 @@ describe('POST /api/patients/[id]/app-invite with a temporary password', () => {
     const res = await call(self);
     expect(res.status).toBe(200);
     expect(vi.mocked(redeemInvite).mock.calls[0][2]).toEqual({ phoneProven: false });
-    expect(setAccountPassword).toHaveBeenCalledWith(ACCOUNT, 'temp-pass-1', 'staff', CLINIC_A);
+    expect(setAccountPassword).toHaveBeenCalledWith(ACCOUNT, 'temp-pass-1', 'staff', String(CLINIC_A));
   });
 
   it.each([
@@ -108,6 +105,6 @@ describe('POST /api/patients/[id]/app-invite with a temporary password', () => {
     existing({ _id: ACCOUNT, phone: PHONE, passwordSetBy: 'staff', passwordTenantId: CLINIC_A });
     const res = await call(self);
     expect(res.status).toBe(200);
-    expect(setAccountPassword).toHaveBeenCalledWith(ACCOUNT, 'temp-pass-1', 'staff', CLINIC_A);
+    expect(setAccountPassword).toHaveBeenCalledWith(ACCOUNT, 'temp-pass-1', 'staff', String(CLINIC_A));
   });
 });

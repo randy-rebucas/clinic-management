@@ -112,7 +112,7 @@ describe('POST /api/patients/self-qr/issue', () => {
     expect(res.status).toBe(200);
     expect((await res.json()).data.code).toBe('ABCD-2345');
     expect(issueInvite).toHaveBeenCalledWith(
-      expect.objectContaining({ phone: PHONE, mode: 'self', channel: 'print', patientId: record._id, tenantId: TENANT })
+      expect.objectContaining({ phone: PHONE, mode: 'self', channel: 'print', patientId: String(record._id), tenantId: String(TENANT) })
     );
   });
 });

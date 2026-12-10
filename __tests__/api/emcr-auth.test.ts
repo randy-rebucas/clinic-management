@@ -15,10 +15,15 @@ vi.mock('@/lib/data/patient-auth', () => ({
   patientSessionState: vi.fn(async () => ({ active: true, sessionVersion: 0, revoked: [] })),
 }));
 vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn(), find: vi.fn(), updateOne: vi.fn().mockResolvedValue({ modifiedCount: 1 }) } }));
-vi.mock('@/models/Tenant', () => ({ default: { findOne: vi.fn(), find: vi.fn() } }));
+vi.mock('@/lib/data/tenants', async (orig) => ({ ...(await orig<typeof import('@/lib/data/tenants')>()), activeClinicName: vi.fn() }));
 vi.mock('@/lib/data/emcr-accounts', () => ({ findEmcrAccount: vi.fn(), emcrAccountSessionRow: vi.fn() }));
 vi.mock('@/lib/data/patient-family', () => ({ activeFamilyRecords: vi.fn() }));
-vi.mock('@/models/EmcrAccessRequest', () => ({ default: { updateOne: vi.fn() } }));
+vi.mock('@/lib/data/emcr-invites', () => ({
+  clinicPatientsBornBetween: vi.fn(),
+  claimEmcrInstructionsSlot: vi.fn(),
+  releaseEmcrInstructionsSlot: vi.fn(),
+  upsertAccessRequest: vi.fn(),
+}));
 vi.mock('@/lib/emcr/notify', () => ({ sendSignInInstructions: vi.fn() }));
 vi.mock('@/lib/middleware/rate-limit', () => ({
   applyRateLimit: vi.fn().mockResolvedValue(null),
@@ -32,10 +37,10 @@ vi.mock('@/lib/patient-family', async () => {
 
 import { Types } from 'mongoose';
 import Patient from '@/models/Patient';
-import Tenant from '@/models/Tenant';
+import { activeClinicName } from '@/lib/data/tenants';
 import { emcrAccountSessionRow, findEmcrAccount } from '@/lib/data/emcr-accounts';
 import { activeFamilyRecords } from '@/lib/data/patient-family';
-import EmcrAccessRequest from '@/models/EmcrAccessRequest';
+import { claimEmcrInstructionsSlot, clinicPatientsBornBetween, upsertAccessRequest } from '@/lib/data/emcr-invites';
 import { sendSignInInstructions } from '@/lib/emcr/notify';
 import { issuePatientToken, verifyPatientSession } from '@/app/lib/dal';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
@@ -160,31 +165,31 @@ describe('POST /api/emcr/access-requests', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(Tenant.findOne).mockReturnValue(selectLean({ name: 'Clinic A' }) as any);
-    vi.mocked(Patient.updateOne).mockResolvedValue({ modifiedCount: 1 } as any);
+    vi.mocked(activeClinicName).mockResolvedValue('Clinic A');
+    vi.mocked(claimEmcrInstructionsSlot).mockResolvedValue(true);
   });
 
   function records(list: unknown[]) {
-    vi.mocked(Patient.find).mockReturnValue({ select: vi.fn().mockReturnValue({ limit: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(list) }) }) } as any);
+    vi.mocked(clinicPatientsBornBetween).mockResolvedValue(list as any);
   }
 
   it('sends instructions to the phone on the record, never to the number typed in', async () => {
-    records([{ _id: new Types.ObjectId(CHILD), firstName: 'Maria', lastName: 'Santos', dateOfBirth: new Date('1990-03-04T00:00:00Z'), phone: '09171234567' }]);
+    records([{ _id: CHILD, firstName: 'Maria', lastName: 'Santos', dateOfBirth: new Date('1990-03-04T00:00:00Z'), phone: '09171234567' }]);
     vi.mocked(sendSignInInstructions).mockResolvedValue({ sms: true, email: false });
     const response = await call();
     expect(response.status).toBe(200);
     expect(sendSignInInstructions).toHaveBeenCalledWith(expect.objectContaining({ phone: '09171234567' }));
     expect(JSON.stringify(vi.mocked(sendSignInInstructions).mock.calls)).not.toContain('9998887777');
-    expect(EmcrAccessRequest.updateOne).not.toHaveBeenCalled();
+    expect(upsertAccessRequest).not.toHaveBeenCalled();
   });
 
   it('texts a patient at most once a day, however many requests arrive', async () => {
-    records([{ _id: new Types.ObjectId(CHILD), firstName: 'Maria', lastName: 'Santos', dateOfBirth: new Date('1990-03-04T00:00:00Z'), phone: '09171234567' }]);
-    vi.mocked(Patient.updateOne).mockResolvedValueOnce({ modifiedCount: 0 } as any);
+    records([{ _id: CHILD, firstName: 'Maria', lastName: 'Santos', dateOfBirth: new Date('1990-03-04T00:00:00Z'), phone: '09171234567' }]);
+    vi.mocked(claimEmcrInstructionsSlot).mockResolvedValueOnce(false);
     const response = await call();
     expect(response.status).toBe(200);
     expect(sendSignInInstructions).not.toHaveBeenCalled();
-    expect(EmcrAccessRequest.updateOne).not.toHaveBeenCalled();
+    expect(upsertAccessRequest).not.toHaveBeenCalled();
   });
 
   it('queues a request for the clinic when nothing matches, with the same answer', async () => {
@@ -192,15 +197,15 @@ describe('POST /api/emcr/access-requests', () => {
     const response = await call();
     expect(response.status).toBe(200);
     expect(sendSignInInstructions).not.toHaveBeenCalled();
-    expect(EmcrAccessRequest.updateOne).toHaveBeenCalledTimes(1);
+    expect(upsertAccessRequest).toHaveBeenCalledTimes(1);
   });
 
   it('answers before any lookup, with the same body whether or not the clinic has the person', async () => {
     let lookedUp = false;
-    vi.mocked(Patient.find).mockImplementation((() => {
+    vi.mocked(clinicPatientsBornBetween).mockImplementation(async () => {
       lookedUp = true;
-      return { select: () => ({ limit: () => ({ lean: async () => [] }) }) };
-    }) as any);
+      return [];
+    });
     afterTasks.length = 0;
     const response = await requestAccess(
       new NextRequest('http://localhost/api/emcr/access-requests', { method: 'POST', body: JSON.stringify(body) })
@@ -210,26 +215,28 @@ describe('POST /api/emcr/access-requests', () => {
     await Promise.all(afterTasks);
     expect(lookedUp).toBe(true);
 
-    records([{ _id: new Types.ObjectId(CHILD), firstName: 'Maria', lastName: 'Santos', dateOfBirth: new Date('1990-03-04T00:00:00Z'), phone: '09171234567' }]);
+    records([{ _id: CHILD, firstName: 'Maria', lastName: 'Santos', dateOfBirth: new Date('1990-03-04T00:00:00Z'), phone: '09171234567' }]);
     vi.mocked(sendSignInInstructions).mockResolvedValue({ sms: true, email: false });
     const matched = await (await call()).json();
     expect(matched).toEqual(noMatch);
   });
 
-  it('never lets a repeat request replace the callback contact', async () => {
+  // That a repeat never replaces the first contact is checked against Postgres (emcr-invites.int.test.ts).
+  it('queues the callback contact as typed, normalized', async () => {
     records([]);
-    await call({ contactPhone: '09170000001', contactEmail: 'attacker@example.com' });
-    const [, update] = vi.mocked(EmcrAccessRequest.updateOne).mock.calls[0] as any[];
-    expect(update.$setOnInsert).toMatchObject({ contactPhone: expect.stringContaining('9170000001'), contactEmail: 'attacker@example.com' });
-    expect(update.$set?.contactPhone).toBeUndefined();
-    expect(update.$set?.contactEmail).toBeUndefined();
+    await call({ contactPhone: '09170000001', contactEmail: 'Someone@Example.com' });
+    expect(vi.mocked(upsertAccessRequest).mock.calls[0][0]).toMatchObject({
+      tenantId: TENANT,
+      contactPhone: expect.stringContaining('9170000001'),
+      contactEmail: 'someone@example.com',
+      patientId: null,
+    });
   });
 
   it('queues a request when the record has no phone or email to reach', async () => {
-    records([{ _id: new Types.ObjectId(CHILD), firstName: 'Maria', lastName: 'Santos', dateOfBirth: new Date('1990-03-04T00:00:00Z') }]);
+    records([{ _id: CHILD, firstName: 'Maria', lastName: 'Santos', dateOfBirth: new Date('1990-03-04T00:00:00Z') }]);
     await call();
     expect(sendSignInInstructions).not.toHaveBeenCalled();
-    const [, update] = vi.mocked(EmcrAccessRequest.updateOne).mock.calls[0] as any[];
-    expect(update.$set.patientId).toEqual(new Types.ObjectId(CHILD));
+    expect(vi.mocked(upsertAccessRequest).mock.calls[0][0].patientId).toBe(CHILD);
   });
 });

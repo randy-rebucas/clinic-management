@@ -131,6 +131,26 @@ export async function recordsOnPhone(
     .limit(limit);
 }
 
+/**
+ * Active, staff-entered records with one of these numbers as their own phone or contact phone:
+ * the candidates when an eMCR holder claims a record.
+ */
+export async function claimCandidatesOnPhone(variants: string[], limit: number, db: DbOrTx = getDb()): Promise<FamilyRecord[]> {
+  if (!variants.length) return [];
+  return db
+    .select(familyColumns)
+    .from(patients)
+    .where(
+      and(
+        or(inArray(patients.phone, variants), inArray(patients.contactsPhone, variants)),
+        eq(patients.active, true),
+        sql`${patients.selfRegistered} is not true`
+      )
+    )
+    .orderBy(asc(patients.id))
+    .limit(limit);
+}
+
 /** Put `members`, and every record already in one of `groups`, into login group `accountId`. */
 export async function joinLoginGroup(accountId: string, members: string[], groups: string[], db: DbOrTx = getDb()): Promise<void> {
   const inGroups = groups.length ? inArray(patients.accountId, groups) : undefined;

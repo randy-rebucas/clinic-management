@@ -369,6 +369,64 @@ export async function removeEmcrDependents(accountId: string, patientIds: unknow
   return removed.length;
 }
 
+/** The accounts with these ids (any order). */
+export async function emcrAccountsByIds(accountIds: unknown[], db: DbOrTx = getDb()): Promise<EmcrAccountLean[]> {
+  const ids = [...new Set(accountIds.map(String))].filter(isHexId);
+  if (!ids.length) return [];
+  return readAccounts(inArray(emcrAccounts.id, ids), db);
+}
+
+/**
+ * Append dependent links to the account, after its current ones. Without `replace`, a patient
+ * the account already lists is skipped; with it, the old link to that patient is dropped first.
+ * Returns how many were added.
+ */
+export async function addEmcrDependents(
+  accountId: string,
+  dependents: Omit<EmcrDependent, 'addedAt'>[],
+  options: { replace?: boolean; now?: Date } = {},
+  db: DbOrTx = getDb()
+): Promise<number> {
+  if (!dependents.length || !isHexId(accountId)) return 0;
+  const now = options.now ?? new Date();
+  return db.transaction(async (tx) => {
+    // Lock the account so parallel additions get distinct positions and no duplicates.
+    const [account] = await tx.select({ id: emcrAccounts.id }).from(emcrAccounts).where(eq(emcrAccounts.id, accountId)).for('update');
+    if (!account) return 0;
+    const wanted = [...new Set(dependents.map((d) => String(d.patientId)))];
+    if (options.replace) {
+      await tx
+        .delete(emcrAccountDependents)
+        .where(and(eq(emcrAccountDependents.accountId, accountId), inArray(emcrAccountDependents.patientId, wanted)));
+    }
+    const current = await tx
+      .select({ patientId: emcrAccountDependents.patientId, position: emcrAccountDependents.position })
+      .from(emcrAccountDependents)
+      .where(eq(emcrAccountDependents.accountId, accountId));
+    const have = new Set(current.map((d) => d.patientId));
+    let next = current.reduce((max, d) => Math.max(max, d.position + 1), 0);
+    const fresh = dependents.filter((d) => {
+      const id = String(d.patientId);
+      if (have.has(id)) return false;
+      have.add(id);
+      return true;
+    });
+    if (!fresh.length) return 0;
+    await tx.insert(emcrAccountDependents).values(
+      fresh.map((d) => ({
+        accountId,
+        position: next++,
+        patientId: String(d.patientId),
+        relationship: d.relationship ?? null,
+        source: d.source,
+        tenantId: d.tenantId ? String(d.tenantId) : null,
+        addedAt: now,
+      }))
+    );
+    return fresh.length;
+  });
+}
+
 /** Whether any account (disabled or not) holds a dependent link to one of `patientIds`. */
 export async function anyEmcrDependentLink(patientIds: unknown[], db: DbOrTx = getDb()): Promise<boolean> {
   const ids = [...new Set(patientIds.map(String))].filter(isHexId);

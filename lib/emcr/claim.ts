@@ -1,9 +1,8 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import EmcrAccount from '@/models/EmcrAccount';
-import EmcrAccessRequest from '@/models/EmcrAccessRequest';
-import Patient from '@/models/Patient';
+import { isHexId } from '@/lib/db/ids';
+import { addEmcrDependents, findEmcrAccount } from '@/lib/data/emcr-accounts';
+import { upsertAdultProfileRequest } from '@/lib/data/emcr-invites';
+import { addGuardianLinks, claimCandidatesOnPhone, joinLoginGroup, type FamilyRecord } from '@/lib/data/patient-family';
 import { normalizePhone } from '@/lib/phone';
 import { phoneVariants } from '@/app/api/patients/auth/shared';
 import { linkRecordsByVerifiedPhone } from '@/app/api/patients/me/_lib/linked-records';
@@ -50,7 +49,7 @@ export function issueClaimToken(accountId: string, phoneE164: string): { token: 
 export function readClaimToken(token: unknown): { accountId: string; phone: string } | null {
   if (typeof token !== 'string' || !token) return null;
   const parts = readSignedLinkToken(CLAIM_PURPOSE, token, 2);
-  if (!parts || !Types.ObjectId.isValid(parts[0])) return null;
+  if (!parts || !isHexId(parts[0])) return null;
   return { accountId: parts[0], phone: parts[1] };
 }
 
@@ -64,16 +63,7 @@ export function birthDay(value: unknown): string | null {
   return isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
 }
 
-type CandidateRecord = {
-  _id: Types.ObjectId;
-  firstName?: string;
-  lastName?: string;
-  dateOfBirth?: Date;
-  phone?: string;
-  accountId?: Types.ObjectId;
-  tenantIds?: Types.ObjectId[];
-  guardians?: { patient: Types.ObjectId; source: string }[];
-};
+type CandidateRecord = Pick<FamilyRecord, '_id' | 'firstName' | 'lastName' | 'dateOfBirth' | 'phone' | 'accountId' | 'tenantIds' | 'guardians'>;
 
 /**
  * The records on this phone number that match the answers, grouped by person (one person can
@@ -91,20 +81,11 @@ export function groupMatches(records: CandidateRecord[], firstName: string, dob:
 }
 
 async function recordsOnPhone(phone: string): Promise<CandidateRecord[]> {
-  const variants = phoneVariants(phone);
-  return Patient.find({
-    $or: [{ phone: { $in: variants } }, { 'contacts.phone': { $in: variants } }],
-    active: { $ne: false },
-    selfRegistered: { $ne: true },
-  })
-    .select('firstName lastName dateOfBirth phone accountId tenantIds guardians')
-    .limit(MAX_CANDIDATES)
-    .lean<CandidateRecord[]>();
+  return claimCandidatesOnPhone(phoneVariants(phone), MAX_CANDIDATES);
 }
 
 /** How many people (not records) have this number on file, for "We found N records". */
 export async function countPeopleOnPhone(phone: string): Promise<number> {
-  await connectDB();
   const records = await recordsOnPhone(phone);
   return new Set(records.map((r) => `${normalizeName(r.firstName)}|${normalizeName(r.lastName)}|${birthDay(r.dateOfBirth)}`)).size;
 }
@@ -119,8 +100,7 @@ export async function claimProfile(options: {
   now?: Date;
 }): Promise<ClaimResult> {
   const now = options.now ?? new Date();
-  await connectDB();
-  const account = await EmcrAccount.findById(options.accountId).lean<EmcrAccountLean | null>();
+  const account = await findEmcrAccount({ id: options.accountId });
   if (!account || account.disabled) return { status: 'no_match' };
 
   const dob = birthDay(options.dateOfBirth);
@@ -162,32 +142,23 @@ export async function claimProfile(options: {
   // isn't proof of that, so it neither merges records nor links beyond the record's clinic.
   const contactOnly = !person.some((r) => r.phone && normalizePhone(r.phone) === proven);
   if (contactOnly && !target.tenantIds?.[0]) return { status: 'no_match' };
-  const clinicOf = (r: CandidateRecord) => (contactOnly && r.tenantIds?.[0] ? { tenantId: r.tenantIds[0] } : {});
+  const clinicOf = (r: CandidateRecord) => (contactOnly && r.tenantIds[0] ? r.tenantIds[0] : null);
 
   // One person, possibly at several clinics: link their records so the profile shows all.
   const personIds = person.map((r) => r._id);
-  const accountGroups = [...new Set(person.map((r) => r.accountId).filter(Boolean).map(String))].map((id) => new Types.ObjectId(id));
+  const accountGroups = [...new Set(person.map((r) => r.accountId).filter((id): id is string => !!id))];
   if (!contactOnly && (personIds.length > 1 || accountGroups.length > 1)) {
-    const accountId = accountGroups[0] ?? personIds[0];
-    await Patient.updateMany(
-      accountGroups.length ? { $or: [{ _id: { $in: personIds } }, { accountId: { $in: accountGroups } }] } : { _id: { $in: personIds } },
-      { $set: { accountId } }
-    );
+    await joinLoginGroup(accountGroups[0] ?? personIds[0], personIds, accountGroups);
   }
 
   if (account.selfPatientId) {
     const holderIds = new Set((await personRecordIds(account.selfPatientId)).map(String));
-    const fresh = person.filter((r) => !(r.guardians ?? []).some((g) => holderIds.has(String(g.patient))));
+    const fresh = person.filter((r) => !r.guardians.some((g) => holderIds.has(String(g.patient))));
     if (!fresh.length) return { status: 'already_linked', relation: 'other', patientId: String(target._id) };
     const holder = account.selfPatientId;
-    await Promise.all(
-      fresh.map((r) =>
-        Patient.updateOne(
-          { _id: r._id },
-          { $push: { guardians: { patient: holder, relationship, source: 'phone', ...clinicOf(r), addedAt: now } } }
-        )
-      )
-    );
+    for (const r of fresh) {
+      await addGuardianLinks([r._id], { guardianId: holder, relationship, source: 'phone', tenantId: clinicOf(r), addedAt: now });
+    }
     // canActFor caches decisions for 30 s; new links only add access, so stale "no" answers
     // just make the first switch to the profile wait briefly.
     return { status: 'linked', relation: 'other', patientId: String(target._id) };
@@ -195,9 +166,11 @@ export async function claimProfile(options: {
 
   const already = (account.dependents ?? []).some((d) => targetIds.some((id) => String(id) === String(d.patientId)));
   if (already) return { status: 'already_linked', relation: 'other', patientId: String(target._id) };
-  await EmcrAccount.updateOne(
-    { _id: account._id },
-    { $push: { dependents: { patientId: target._id, relationship, source: 'phone_dob', ...clinicOf(target), addedAt: now } } }
+  const tenantId = clinicOf(target);
+  await addEmcrDependents(
+    account._id,
+    [{ patientId: target._id, relationship, source: 'phone_dob', ...(tenantId ? { tenantId } : {}) }],
+    { now }
   );
   forgetAccountCache();
   return { status: 'linked', relation: 'other', patientId: String(target._id) };
@@ -212,25 +185,17 @@ async function requestAdultProfile(
   dob: string
 ): Promise<ClaimResult> {
   const byClinic = new Map<string, CandidateRecord>();
-  for (const r of person) for (const t of r.tenantIds ?? []) if (!byClinic.has(String(t))) byClinic.set(String(t), r);
+  for (const r of person) for (const t of r.tenantIds) if (!byClinic.has(String(t))) byClinic.set(String(t), r);
   for (const [tenantId, record] of byClinic) {
-    await EmcrAccessRequest.updateOne(
-      { kind: 'adult_profile', tenantId: new Types.ObjectId(tenantId), accountId: account._id, patientId: record._id, status: 'pending' },
-      {
-        $setOnInsert: {
-          kind: 'adult_profile',
-          tenantId: new Types.ObjectId(tenantId),
-          accountId: account._id,
-          patientId: record._id,
-          status: 'pending',
-          firstName,
-          dateOfBirth: new Date(`${dob}T00:00:00Z`),
-          contactPhone: account.phone,
-        },
-        $set: { relationship },
-      },
-      { upsert: true }
-    );
+    await upsertAdultProfileRequest({
+      tenantId,
+      accountId: account._id,
+      patientId: record._id,
+      relationship,
+      firstName,
+      dateOfBirth: new Date(`${dob}T00:00:00Z`),
+      contactPhone: account.phone,
+    });
   }
   return { status: 'pending_approval', clinics: byClinic.size };
 }
