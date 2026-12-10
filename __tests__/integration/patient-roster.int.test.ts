@@ -74,7 +74,7 @@ describe('insights and demographics', () => {
   it('demographics: on file, discounts (senior by flag or age), cities and days in range', async () => {
     const t = await tenant('demo');
     const a = await seedPatient([t], {
-      allergies: [{ substance: 'penicillin' }],
+      allergies: [{ substance: 'penicillin', reaction: 'rash', severity: 'mild' }],
       identifiersPhilHealth: '12-3456',
       addressCity: ' Quezon City ',
       dateOfBirth: new Date('1950-01-01T00:00:00Z'),
