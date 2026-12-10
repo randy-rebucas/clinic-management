@@ -9,6 +9,8 @@ import { sendSMS } from '@/lib/sms';
 import { sendPushToPatientDevices } from '@/lib/push-notifications';
 import { buildAppointmentActionUrl } from '@/lib/appointment-links';
 import { Types } from 'mongoose';
+import { ACTIVE_STATUSES, getAppointmentAnyClinic, getAppointmentRow, setOpenAppointmentStatus } from '@/lib/data/appointments';
+import { appointmentStatusWebhook } from '@/lib/webhook-model-hooks';
 import { getTenantTimezone, displayDate, displayTime, delivered } from './shared';
 
 export interface AppointmentConfirmationOptions {
@@ -130,39 +132,27 @@ export async function processConfirmationResponse(
   error?: string;
 }> {
   try {
-    await connectDB();
-
-    if (!Types.ObjectId.isValid(String(appointmentId))) {
-      return { success: false, error: 'Appointment not found' };
-    }
-    const filter: Record<string, unknown> = { _id: new Types.ObjectId(String(appointmentId)) };
-    if (tenantId) filter.tenantId = new Types.ObjectId(String(tenantId));
-
-    const appointment = await Appointment.findOne(filter);
-    if (!appointment) {
-      return { success: false, error: 'Appointment not found' };
-    }
-
-    const open = ['pending', 'scheduled', 'confirmed', 'rescheduled'];
-    if (!open.includes(appointment.status)) {
-      return { success: false, status: appointment.status, error: 'This appointment can no longer be changed' };
-    }
-
-    if (response === 'yes') {
-      if (appointment.status !== 'confirmed') {
-        appointment.status = 'confirmed';
-        await appointment.save();
+    const tid = tenantId ? String(tenantId).toLowerCase() : undefined;
+    if (response === 'reschedule') {
+      const row = tid ? await getAppointmentRow(tid, String(appointmentId)) : await getAppointmentAnyClinic(String(appointmentId));
+      if (!row) return { success: false, error: 'Appointment not found' };
+      if (!ACTIVE_STATUSES.includes(row.status)) {
+        return { success: false, status: row.status, error: 'This appointment can no longer be changed' };
       }
-      return { success: true, status: 'confirmed' };
-    } else if (response === 'no') {
-      appointment.status = 'cancelled';
-      await appointment.save();
-      return { success: true, status: 'cancelled' };
-    } else if (response === 'reschedule') {
       return { success: true, status: 'reschedule_requested' };
     }
+    if (response !== 'yes' && response !== 'no') return { success: false, error: 'Invalid response' };
 
-    return { success: false, error: 'Invalid response' };
+    const next = response === 'yes' ? 'confirmed' : 'cancelled';
+    const result = await setOpenAppointmentStatus(String(appointmentId), next, tid);
+    if (!result) return { success: false, error: 'Appointment not found' };
+    if (result.outcome === 'closed') {
+      return { success: false, status: result.current, error: 'This appointment can no longer be changed' };
+    }
+    if (result.outcome === 'changed') {
+      appointmentStatusWebhook([{ id: String(appointmentId).toLowerCase(), previous: result.previous }]);
+    }
+    return { success: true, status: next };
   } catch (error: any) {
     console.error('Error processing confirmation response:', error);
     return {

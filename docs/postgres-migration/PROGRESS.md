@@ -180,6 +180,20 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - **Name matches in the duplicate check** compare with `lower()`, not a case-insensitive regex; the same for ASCII names.
 - Age bands, months and days are counted in SQL with the same boundaries and the clinic's timezone; ties in the tag and city lists sort by byte order, as Mongo did.
 
+- **Appointments, staff side** (`lib/data/appointments.ts`): `appointments` (list, book), `appointments/[id]` (read, edit, delete), `[id]/confirm` (the patient's confirm/cancel links, with `processConfirmationResponse`), `[id]/video`, `summary`, `reminders/sms`, `appointments/public` (website booking), `v1/appointments` and `v1/appointments/[id]`, the appointment counts of the plan limits, and `resolvePublicTenant` (`lib/public-tenant.ts`).
+  - `lib/appointment-booking.ts`: `findDoctorConflict`, `nextAppointmentCode` and `nextWalkInNumber` now use Postgres for every caller (the APT and walk-in counters are the Postgres ones, as with patient codes). `isSlotDuplicateError` knows both the Mongo duplicate-key error and `SlotTakenError`.
+  - **Webhooks:** `appointmentCreatedWebhook` and `appointmentStatusWebhook` (`lib/webhook-model-hooks.ts`) replace the save and update hooks for Postgres writes; `onAppointmentStatusChanged` reads Postgres.
+  - Still on Mongo and moving with their domains: the patient app's booking (`patients/appointments*`, `me/appointments*`, `me/check-in`), the queue and its automations (`queue-from-appointment`, `appointment-from-queue`), waitlist fill, insurance verification, smart assignment, the confirmation and reminder senders, recurring appointments, follow-up scheduling, no-show handling, and the readers in doctor stats, dashboards and reports. Before cutover they don't see appointments booked through the ported routes.
+  - **Check on the copied data:** counts and ids, 40 populated records, a month of day counts and the v1 page for the one local clinic with appointments: 50 checks, no differences beyond the two defaults below.
+
+### Behavior changes in the appointments port
+- **Website booking asks for birth date and sex** (decided 2026-12-10). The form (`PublicBookingClient`) always shows both, so it doesn't reveal who is already a patient; the server requires them only when it creates a new patient record (400 "Please enter your date of birth and sex."). Mongo saved such records without them (`validateBeforeSave: false`); Postgres keeps both NOT NULL. Website bookings now also send `patient.created` for a new record.
+- **The public doctor list** sends the specialty's name as `specialization` (from `specializations`); Mongo selected a `specialization` field the Doctor model doesn't have.
+- **Deleting an appointment** clears the links that pointed at it (queue entries, visit follow-ups, referrals, documents, waitlist, recurring and waitlist-fill links). Mongo deleted it and left them dangling.
+- **Validation:** a booking without a doctor or provider, or without a date and time or scheduledAt, answers 400 "Invalid appointment data". Mongoose's pre-save hook threw a plain error (500).
+- **Response shape:** single reads and writes no longer carry Mongoose's virtuals (`id`, `computedScheduledAt`, `computedDate`, `computedTime`); no client reads them. Older records now carry `modality: 'in-person'`, and a record without a doctor omits `doctor` instead of sending `doctor: null`.
+- The confirm link's "yes" on a record already confirmed changes nothing and sends no webhook, as before; "no" now also sends no webhook when nothing changes.
+
 ## Still on Mongo in these files
 - `app/lib/dal.ts`: the patient and eMCR session functions (Patient, EmcrAccount, HealthSummaryShareLink). They move with the patients domain.
 - `lib/audit-log.ts`, `lib/audit-log-query.ts`, `lib/audit-archive.ts`, and `lib/account.ts` `loadAccountActivity` (audit reads). They move with platform.
@@ -191,7 +205,7 @@ Each unit's queries live in `lib/data/<domain>.ts` and are covered by `pnpm test
 - Specialty reads in `app/api/patients/_lib/doctor-summary.ts`, `app/api/patients/me/referrals/_lib/referral-view.ts`, `app/api/referrals/form-context`, `lib/appointments-page.ts`, `lib/clinic-website.ts` and `lib/referral-letter.ts`.
 
 ## Next
-- **Web app first (decided 2026-12-10):** appointments, queue and visits next (with the patient routes that read them), then prescriptions and lab, billing and HMO, inventory, platform, messaging (with `broadcast`, `communications/*`, `[id]/messages`), reports, automations.
+- **Web app first (decided 2026-12-10):** the queue and visits next (with the patient routes that read them and the appointment automations above), then prescriptions and lab, billing and HMO, inventory, platform, messaging (with `broadcast`, `communications/*`, `[id]/messages`), reports, automations.
 - **Then the apps' APIs**, before the single cutover: mobile devices and health-summary share links (the rest of `revokeAllPatientAccess`, `lib/push-notifications.ts`, `lib/health-summary-share.ts`), the patient app (`me/*`), eMCR and the rep app.
 - `models/staff-user-link.ts` is still used by the Doctor and Admin models (seed scripts) and the rep app sign-up (`INITIAL_PASSWORD_LOCAL`). Remove it when the reps domain moves.
 - `user_permissions.permission_id` has no ON DELETE CASCADE (see the roles port).

@@ -10,7 +10,7 @@ import { checkGracePeriod, isActionAllowed } from '@/lib/subscription-grace-peri
 import { countOpenTenantUsers } from '@/lib/data/users';
 import { countActiveDoctors } from '@/lib/data/doctors';
 import { countClinicPatients } from '@/lib/data/patients';
-import Appointment from '@/models/Appointment';
+import { countAppointmentsCreated } from '@/lib/data/appointments';
 import Visit from '@/models/Visit';
 import SmsUsage from '@/models/SmsUsage';
 import { Types } from 'mongoose';
@@ -139,15 +139,10 @@ export async function checkSubscriptionLimit(
         // Check both monthly and daily limits
         const { startOfMonth, startOfDay, endOfDay } = await clinicWindows(tenantId, now);
 
-        const monthlyCount = await Appointment.countDocuments({
-          tenantId: tid(tenantId),
-          createdAt: { $gte: startOfMonth },
-        });
-
-        const dailyCount = await Appointment.countDocuments({
-          tenantId: tid(tenantId),
-          createdAt: { $gte: startOfDay, $lte: endOfDay },
-        });
+        const [monthlyCount, dailyCount] = await Promise.all([
+          countAppointmentsCreated(String(tenantId), startOfMonth),
+          countAppointmentsCreated(String(tenantId), startOfDay, endOfDay),
+        ]);
 
         // Check monthly limit
         const monthlyLimit = await checkLimit(plan, 'appointmentsPerMonth', monthlyCount);
@@ -259,14 +254,8 @@ export async function getSubscriptionUsage(tenantId: string | Types.ObjectId): P
       countClinicPatients(String(tenantId)),
       countOpenTenantUsers(String(tenantId)),
       countActiveDoctors(String(tenantId)),
-      Appointment.countDocuments({
-        tenantId: tenantObjectId,
-        createdAt: { $gte: startOfMonth },
-      }),
-      Appointment.countDocuments({
-        tenantId: tenantObjectId,
-        createdAt: { $gte: startOfDay, $lte: endOfDay },
-      }),
+      countAppointmentsCreated(String(tenantId), startOfMonth),
+      countAppointmentsCreated(String(tenantId), startOfDay, endOfDay),
       Visit.countDocuments({
         tenantId: tenantObjectId,
         createdAt: { $gte: startOfMonth },

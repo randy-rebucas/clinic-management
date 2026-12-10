@@ -1,12 +1,14 @@
-import { Types } from 'mongoose';
-import Appointment from '@/models/Appointment';
-import { nextSequence, formatCode, maxCodeSeed } from '@/lib/counters';
+import type { Types } from 'mongoose';
 import { dayRangeInTz, formatInTz, combineDateAndTimeInTz } from '@/lib/tz';
+import {
+  SlotTakenError,
+  doctorsBookedTimes,
+  nextAppointmentCode as nextCode,
+  nextWalkInNumber as nextWalkIn,
+} from '@/lib/data/appointments';
 
 /** Statuses that occupy a doctor's time slot. */
 export const ACTIVE_APPOINTMENT_STATUSES = ['pending', 'scheduled', 'confirmed', 'rescheduled'];
-
-const toObjectId = (id: string | Types.ObjectId) => new Types.ObjectId(String(id));
 
 /** "9:5" / "09:05" → minutes since midnight, or null. */
 export function timeToMinutes(time: string | null | undefined): number | null {
@@ -54,17 +56,11 @@ export async function findDoctorConflict(opts: {
   const end = start + (opts.duration || 30);
   const { start: dayStart, end: dayEnd } = appointmentDayRange(opts.appointmentDate, opts.tz);
 
-  const query: Record<string, unknown> = {
-    tenantId: toObjectId(opts.tenantId),
-    doctor: toObjectId(opts.doctorId),
-    appointmentDate: { $gte: dayStart, $lte: dayEnd },
-    status: { $in: ACTIVE_APPOINTMENT_STATUSES },
-  };
-  if (opts.excludeId) query._id = { $ne: toObjectId(opts.excludeId) };
-
-  const sameDay = await Appointment.find(query).select('appointmentTime duration appointmentCode').lean();
+  const sameDay = await doctorsBookedTimes(String(opts.tenantId), [String(opts.doctorId)], dayStart, dayEnd, {
+    excludeId: opts.excludeId ? String(opts.excludeId) : undefined,
+  });
   return (
-    sameDay.find((apt: any) => {
+    sameDay.find((apt) => {
       const s = timeToMinutes(apt.appointmentTime);
       if (s === null) return false;
       const e = s + (apt.duration || 30);
@@ -73,39 +69,24 @@ export async function findDoctorConflict(opts: {
   );
 }
 
-/** Allocate the next APT-xxxxxx code for a tenant. */
+/** Allocate the next APT-xxxxxx code for a tenant (the Postgres counter, for every caller). */
 export async function nextAppointmentCode(tenantId: string | Types.ObjectId): Promise<string> {
-  const tid = toObjectId(tenantId);
-  const seq = await nextSequence(
-    tid,
-    'appointment',
-    maxCodeSeed(Appointment, 'appointmentCode', { tenantId: tid, appointmentCode: { $exists: true, $ne: null } })
-  );
-  return formatCode('APT', seq);
+  return nextCode(String(tenantId));
 }
 
 /** Allocate the next walk-in queue number for the clinic-local day. */
 export async function nextWalkInNumber(tenantId: string | Types.ObjectId, tz: string, date: Date = new Date()): Promise<number> {
-  const tid = toObjectId(tenantId);
   const { start, end } = dayRangeInTz(date, tz);
-  return nextSequence(tid, `walkin:${formatInTz(date, 'yyyy-MM-dd', tz)}`, async () => {
-    const last = await Appointment.findOne({
-      tenantId: tid,
-      isWalkIn: true,
-      appointmentDate: { $gte: start, $lte: end },
-    })
-      .sort({ queueNumber: -1 })
-      .select('queueNumber')
-      .lean() as any;
-    return last?.queueNumber || 0;
-  });
+  return nextWalkIn(String(tenantId), { key: formatInTz(date, 'yyyy-MM-dd', tz), start, end });
 }
 
 /** Open online requests one person may hold at a clinic: a pending request blocks its slot for everyone else. */
 export const MAX_PENDING_ONLINE_REQUESTS = 3;
 
-/** True for a duplicate-key error on the doctor/time slot index (as opposed to a code collision). */
+/** True for a taken doctor/time slot (as opposed to a code collision). */
 export function isSlotDuplicateError(error: any): boolean {
+  if (error instanceof SlotTakenError) return true;
+  // Mongo, for the routes still writing appointments there.
   if (error?.code !== 11000) return false;
   const keys = Object.keys(error?.keyPattern || error?.keyValue || {});
   return keys.length === 0 || keys.includes('appointmentTime') || keys.includes('doctor');

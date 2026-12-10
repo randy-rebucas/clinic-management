@@ -45,6 +45,19 @@ export function patientCreatedWebhook(patient: Record<string, unknown>) {
   swallow(() => events().then((m) => m.onPatientCreated(patient)));
 }
 
+/** appointment.created for an appointment written to Postgres (no save hook there). */
+export function appointmentCreatedWebhook(appointment: Record<string, unknown>) {
+  swallow(() => events().then((m) => m.onAppointmentCreated(appointment)));
+}
+
+/**
+ * appointment.status_changed for Postgres writes: the ids whose status actually changed, each
+ * with the status it had before. Nothing is sent for an empty list.
+ */
+export function appointmentStatusWebhook(changes: Array<{ id: string; previous?: string }>) {
+  if (changes.length) swallow(() => events().then((m) => m.onAppointmentStatusChanged(changes)));
+}
+
 export function attachPatientWebhookHooks(schema: Schema) {
   schema.pre('save', function (next) {
     this.$locals.wasNew = this.isNew;

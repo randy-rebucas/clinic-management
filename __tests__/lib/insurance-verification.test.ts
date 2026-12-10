@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+vi.mock('server-only', () => ({}));
 import { verifyInsurance, batchVerifyInsurance } from '@/lib/automations/insurance-verification';
 import { Types } from 'mongoose';
 

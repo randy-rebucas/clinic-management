@@ -1,5 +1,5 @@
 import { Types } from 'mongoose';
-import Tenant from '@/models/Tenant';
+import { activeClinicName } from '@/lib/data/tenants';
 import { getTenantContext } from '@/lib/tenant';
 import { isValidId } from '@/lib/api/tenant-session';
 
@@ -12,6 +12,6 @@ export async function resolvePublicTenant(explicitTenantId: unknown): Promise<Ty
   const ctx = await getTenantContext();
   if (ctx.tenantId) return new Types.ObjectId(ctx.tenantId);
   if (!isValidId(explicitTenantId)) return null;
-  const tenant = (await Tenant.findOne({ _id: explicitTenantId, status: 'active' }).select('_id').lean()) as any;
-  return tenant ? (tenant._id as Types.ObjectId) : null;
+  const id = String(explicitTenantId).toLowerCase();
+  return (await activeClinicName(id)) !== null ? new Types.ObjectId(id) : null;
 }

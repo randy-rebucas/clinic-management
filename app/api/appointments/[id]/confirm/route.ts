@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { processConfirmationResponse } from '@/lib/automations/appointment-confirmation';
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
+import { getAppointmentAnyClinic } from '@/lib/data/appointments';
 import { verifyAppointmentActionToken } from '@/lib/appointment-links';
 import { isValidId } from '@/lib/api/tenant-session';
 
@@ -66,8 +65,7 @@ export async function GET(request: NextRequest, { params }: Params) {
     const link = await resolve(request, params);
     if (!link) return invalidLink();
 
-    await connectDB();
-    const appointment = await Appointment.findById(link.appointmentId).select('_id status').lean();
+    const appointment = await getAppointmentAnyClinic(link.appointmentId);
     if (!appointment) return invalidLink();
 
     const confirming = link.action === 'yes';
@@ -91,11 +89,10 @@ export async function POST(request: NextRequest, { params }: Params) {
     const link = await resolve(request, params);
     if (!link) return invalidLink();
 
-    await connectDB();
-    const appointment = await Appointment.findById(link.appointmentId).select('_id tenantId').lean() as any;
+    const appointment = await getAppointmentAnyClinic(link.appointmentId);
     if (!appointment) return invalidLink();
 
-    const result = await processConfirmationResponse(link.appointmentId, link.action, appointment.tenantId);
+    const result = await processConfirmationResponse(link.appointmentId, link.action, appointment.tenantId ?? undefined);
     if (!result.success) {
       return htmlPage('Unable to update', '<div class="title">We couldn\'t update this appointment</div><div class="message">Please contact the clinic.</div>', 400);
     }

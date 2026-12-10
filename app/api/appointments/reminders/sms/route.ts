@@ -1,20 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
+import { getAppointment } from '@/lib/data/appointments';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { sendSMS, isSMSConfigured } from '@/lib/sms';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { normalizePhone } from '@/lib/phone';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { formatInTz } from '@/lib/tz';
-import { Types } from 'mongoose';
-
-function populateFor(tenantObjectId: Types.ObjectId) {
-  return [
-    { path: 'patient', select: 'firstName lastName phone', match: { tenantIds: tenantObjectId } },
-    { path: 'doctor', select: 'firstName lastName', match: { tenantId: tenantObjectId } },
-  ];
-}
 
 // Send SMS reminder for a specific appointment
 export async function POST(request: NextRequest) {
@@ -25,7 +16,6 @@ export async function POST(request: NextRequest) {
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const body = await request.json().catch(() => ({}));
     const appointmentId = body?.appointmentId;
 
@@ -36,8 +26,11 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const appointment = await Appointment.findOne(tenantFilter(ctx.tenantId, { _id: appointmentId }))
-      .populate(populateFor(ctx.tenantObjectId));
+    const appointment = await getAppointment(ctx.tenantId, appointmentId, {
+      patientFields: ['firstName', 'lastName', 'phone'],
+      doctorSpecialty: false,
+      provider: false,
+    });
 
     if (!appointment) return notFound('Appointment');
 

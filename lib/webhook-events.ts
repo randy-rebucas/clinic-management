@@ -32,11 +32,8 @@ export async function onAppointmentCreated(appointment: Record<string, any>) {
 
 export async function onAppointmentStatusChanged(changes: Array<{ id: string; previous?: string }>) {
   if (!changes.length) return;
-  await connectDB();
-  const Appointment = (await import('@/models/Appointment')).default;
-  const rows = await Appointment.find({ _id: { $in: changes.map((c) => c.id) } })
-    .select('tenantId appointmentCode patient doctor appointmentDate appointmentTime scheduledAt duration status modality isWalkIn queueNumber reason createdAt updatedAt')
-    .lean<any[]>();
+  const { appointmentsByIds } = await import('@/lib/data/appointments');
+  const rows = (await appointmentsByIds(changes.map((c) => c.id))) as any[];
   const previous = new Map(changes.map((c) => [c.id, c.previous]));
   const tzCache = new Map<string, string>();
   for (const a of rows) {

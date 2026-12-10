@@ -317,6 +317,26 @@ export async function clinicHasPatientEmail(tenantId: string, email: string, db:
   return !!row;
 }
 
+/**
+ * The patient of this clinic with this email and one of these phone spellings (public booking
+ * reuses a record only when both match). Oldest id first when several do.
+ */
+export async function clinicPatientByEmailAndPhone(
+  tenantId: string,
+  email: string,
+  phones: string[],
+  db: DbOrTx = getDb()
+): Promise<{ id: string; firstName: string; lastName: string; phone: string } | null> {
+  if (!phones.length) return null;
+  const [row] = await db
+    .select({ id: patients.id, firstName: patients.firstName, lastName: patients.lastName, phone: patients.phone })
+    .from(patients)
+    .where(patientInTenant(tenantId, eq(patients.email, email), inArray(patients.phone, phones)))
+    .orderBy(asc(patients.id))
+    .limit(1);
+  return row ?? null;
+}
+
 // ── Contact basics ───────────────────────────────────────────────────────────────────
 
 export type PatientContact = {

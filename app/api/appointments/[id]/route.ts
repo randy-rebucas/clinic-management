@@ -1,12 +1,8 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
 import { logRecordOpened } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
-import Doctor from '@/models/Doctor';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { Types } from 'mongoose';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId, zShortText, zLongText } from '@/lib/api/validate';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import {
@@ -15,7 +11,17 @@ import {
   normalizeTime,
   isSlotDuplicateError,
 } from '@/lib/appointment-booking';
-import { newRoomName } from '@/lib/teleconsult';
+import {
+  AppointmentInputError,
+  deleteAppointment,
+  getAppointment,
+  getAppointmentRow,
+  populateAppointments,
+  updateAppointment,
+  type AppointmentValues,
+} from '@/lib/data/appointments';
+import { doctorExists } from '@/lib/data/doctors';
+import { appointmentStatusWebhook } from '@/lib/webhook-model-hooks';
 
 const STATUSES = ['pending', 'scheduled', 'confirmed', 'rescheduled', 'no-show', 'completed', 'cancelled'] as const;
 
@@ -34,18 +40,6 @@ const updateAppointmentSchema = z.object({
   _skipAutomation: z.boolean().optional(),
 });
 
-function populateOptions(tenantObjectId: Types.ObjectId) {
-  return {
-    patient: { path: 'patient', select: 'firstName lastName email phone', match: { tenantIds: tenantObjectId } },
-    doctor: {
-      path: 'doctor',
-      select: 'firstName lastName specializationId',
-      populate: { path: 'specializationId', select: 'name' },
-      match: { tenantId: tenantObjectId },
-    },
-  };
-}
-
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -59,14 +53,10 @@ export async function GET(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Appointment');
 
-    const pop = populateOptions(ctx.tenantObjectId);
-    const appointment = await Appointment.findOne(tenantFilter(ctx.tenantId, { _id: id }))
-      .populate(pop.patient)
-      .populate(pop.doctor);
+    const appointment = await getAppointment(ctx.tenantId, id, { provider: false });
     if (!appointment) return notFound('Appointment');
     after(() =>
       logRecordOpened({
@@ -74,7 +64,7 @@ export async function GET(
         tenantId: ctx.tenantId,
         resource: 'appointment',
         resourceId: id,
-        patientId: (appointment.patient as any)?._id,
+        patientId: (appointment.patient as { _id?: string } | null)?._id,
         request,
       })
     );
@@ -102,7 +92,6 @@ export async function PUT(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Appointment');
 
@@ -110,13 +99,12 @@ export async function PUT(
     if (isValidationError(parsed)) return parsed;
     const { _skipAutomation, ...fields } = parsed.data;
 
-    const query = tenantFilter(tenantId, { _id: id });
-    const oldAppointment = await Appointment.findOne(query).lean() as any;
+    const oldAppointment = await getAppointmentRow(tenantId, id);
     if (!oldAppointment) return notFound('Appointment');
 
-    const update: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(fields)) {
-      if (value !== undefined) update[key] = value;
+    const update: AppointmentValues = {};
+    for (const key of ['status', 'room', 'duration', 'reason', 'notes', 'estimatedWaitTime', 'modality'] as const) {
+      if (fields[key] !== undefined) (update as Record<string, unknown>)[key] = fields[key];
     }
     if (fields.appointmentTime) {
       const t = normalizeTime(fields.appointmentTime);
@@ -131,17 +119,16 @@ export async function PUT(
       }
     }
     if (fields.doctor) {
-      const doctor = await Doctor.exists({ _id: fields.doctor, tenantId: tenantObjectId });
-      if (!doctor) {
+      if (!(await doctorExists(tenantId, fields.doctor.toLowerCase()))) {
         return NextResponse.json(
           { success: false, error: 'Invalid doctor selected. Please select a doctor from this clinic.' },
           { status: 400 }
         );
       }
-      update.doctor = new Types.ObjectId(fields.doctor);
+      update.doctorId = fields.doctor.toLowerCase();
     }
 
-    // Switching to video needs the plan, and a room (updates skip the model's validate hook).
+    // Switching to video needs the plan (updateAppointment gives it a room).
     if (fields.modality === 'teleconsult' && oldAppointment.modality !== 'teleconsult') {
       if (oldAppointment.isWalkIn) {
         return NextResponse.json({ success: false, error: 'A walk-in can’t be a video visit.' }, { status: 400 });
@@ -151,22 +138,21 @@ export async function PUT(
       if (!plan.allowed) {
         return NextResponse.json({ success: false, error: 'Video visits are part of the Professional and Enterprise plans.' }, { status: 403 });
       }
-      if (!oldAppointment.teleconsult?.roomName) update['teleconsult.roomName'] = newRoomName();
     }
 
     const next = { ...oldAppointment, ...update };
-    const slotChanged = ['doctor', 'appointmentDate', 'appointmentTime', 'duration'].some((k) => k in update)
+    const slotChanged = (['doctorId', 'appointmentDate', 'appointmentTime', 'duration'] as const).some((k) => k in update)
       || (fields.status && !ACTIVE_APPOINTMENT_STATUSES.includes(oldAppointment.status) && ACTIVE_APPOINTMENT_STATUSES.includes(fields.status));
-    if (slotChanged && next.doctor && next.appointmentDate && next.appointmentTime && !next.isWalkIn
+    if (slotChanged && next.doctorId && next.appointmentDate && next.appointmentTime && !next.isWalkIn
       && ACTIVE_APPOINTMENT_STATUSES.includes(next.status)) {
       const conflict = await findDoctorConflict({
         tenantId,
-        doctorId: next.doctor,
+        doctorId: next.doctorId,
         appointmentDate: fields.appointmentDate && /^\d{4}-\d{2}-\d{2}$/.test(fields.appointmentDate)
           ? fields.appointmentDate
           : next.appointmentDate,
         appointmentTime: next.appointmentTime,
-        duration: next.duration,
+        duration: next.duration ?? undefined,
         tz: await getTenantTimezone(tenantId),
         excludeId: id,
       });
@@ -178,15 +164,9 @@ export async function PUT(
       }
     }
 
-    const pop = populateOptions(tenantObjectId);
-    let appointment;
+    let saved;
     try {
-      appointment = await Appointment.findOneAndUpdate(query, { $set: update }, {
-        new: true,
-        runValidators: true,
-      })
-        .populate(pop.patient)
-        .populate(pop.doctor);
+      saved = await updateAppointment(tenantId, id, update);
     } catch (err: any) {
       if (isSlotDuplicateError(err)) {
         return NextResponse.json(
@@ -196,13 +176,17 @@ export async function PUT(
       }
       throw err;
     }
-    if (!appointment) return notFound('Appointment');
+    if (!saved) return notFound('Appointment');
+    if (saved.before.status !== saved.after.status) {
+      appointmentStatusWebhook([{ id: saved.after.id, previous: saved.before.status }]);
+    }
+    const [appointment] = await populateAppointments(tenantId, [saved.after], { provider: false });
 
     const statusChangedToCancelled = oldAppointment.status !== 'cancelled' && fields.status === 'cancelled';
     if (statusChangedToCancelled) {
       after(() =>
         import('@/lib/automations/waitlist-management').then(({ fillCancelledSlot }) => {
-          return fillCancelledSlot(appointment._id, tenantObjectId)
+          return fillCancelledSlot(saved.after.id, tenantObjectId)
             .catch((error) => {
               console.error('Error filling cancelled slot from waitlist:', error);
             });
@@ -218,8 +202,8 @@ export async function PUT(
       after(() =>
         import('@/lib/automations/queue-from-appointment').then(({ updateQueueFromAppointment }) => {
           return updateQueueFromAppointment({
-            appointmentId: appointment._id,
-            patientId: appointment.patient,
+            appointmentId: saved.after.id,
+            patientId: saved.after.patientId,
             newAppointmentStatus: newStatus,
             tenantId: tenantObjectId,
           }).catch((error) => {
@@ -233,7 +217,7 @@ export async function PUT(
 
     return NextResponse.json({ success: true, data: appointment });
   } catch (error: any) {
-    if (error.name === 'ValidationError' || error.name === 'CastError') {
+    if (error instanceof AppointmentInputError) {
       return NextResponse.json(
         { success: false, error: 'Invalid appointment data' },
         { status: 400 }
@@ -260,12 +244,10 @@ export async function DELETE(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Appointment');
 
-    const appointment = await Appointment.findOneAndDelete(tenantFilter(ctx.tenantId, { _id: id }));
-    if (!appointment) return notFound('Appointment');
+    if (!(await deleteAppointment(ctx.tenantId, id))) return notFound('Appointment');
     return NextResponse.json({ success: true, data: {} });
   } catch (error) {
     console.error('Error deleting appointment:', error);
