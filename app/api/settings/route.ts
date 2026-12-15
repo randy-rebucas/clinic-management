@@ -342,7 +342,7 @@ export async function PUT(request: NextRequest) {
     if (zoneChanged) {
       await setTenantTimezone(ctx.tenantId, timezone!);
       clearTenantCache();
-      clearTimezoneCache(ctx.tenantObjectId);
+      clearTimezoneCache(ctx.tenantId);
     }
 
     // The version check is part of the write, so two saves at the same moment can't both pass it.
@@ -355,7 +355,7 @@ export async function PUT(request: NextRequest) {
     if (!updatedAt && zoneChanged) {
       await setTenantTimezone(ctx.tenantId, oldZone);
       clearTenantCache();
-      clearTimezoneCache(ctx.tenantObjectId);
+      clearTimezoneCache(ctx.tenantId);
     }
     if (!updatedAt && version) {
       return NextResponse.json(

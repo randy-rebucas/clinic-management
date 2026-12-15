@@ -2,7 +2,6 @@ import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
 import logger from '@/lib/logger';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
-import { Types } from 'mongoose';
 import { getTenantContext } from '@/lib/tenant';
 import { isValidId } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
@@ -56,11 +55,11 @@ export async function POST(request: NextRequest) {
 
     // The clinic comes from the subdomain; an explicit id is accepted only for an active clinic.
     const ctx = await getTenantContext();
-    let tenantObjectId: Types.ObjectId | null = ctx.tenantId ? new Types.ObjectId(ctx.tenantId) : null;
-    if (!tenantObjectId && isValidId(requestedTenantId) && (await activeClinicName(String(requestedTenantId))) !== null) {
-      tenantObjectId = new Types.ObjectId(String(requestedTenantId).toLowerCase());
+    let publicTenantId: string | null = ctx.tenantId ? String(ctx.tenantId).toLowerCase() : null;
+    if (!publicTenantId && isValidId(requestedTenantId) && (await activeClinicName(String(requestedTenantId))) !== null) {
+      publicTenantId = String(requestedTenantId).toLowerCase();
     }
-    if (!tenantObjectId) {
+    if (!publicTenantId) {
       return NextResponse.json(
         { success: false, error: 'Clinic not found. Please register through your clinic\'s page.' },
         { status: 400 }
@@ -73,13 +72,13 @@ export async function POST(request: NextRequest) {
     }
 
     // A proven number already passed the captcha to get its code, and captcha tokens work once.
-    const proven = !!phone && phoneProofMatches(phoneProof, phone, tenantObjectId, 'registration');
+    const proven = !!phone && phoneProofMatches(phoneProof, phone, publicTenantId, 'registration');
     if (!proven) {
       if (publicPhoneProofRequired()) return phoneProofRequiredResponse();
       const captchaRejected = await turnstileRejection(request, turnstileToken);
       if (captchaRejected) return captchaRejected;
       const unprovenLimited =
-        (await applyRateLimit(request, rateLimiters.publicUnprovenClinic, String(tenantObjectId))) ||
+        (await applyRateLimit(request, rateLimiters.publicUnprovenClinic, String(publicTenantId))) ||
         (await applyRateLimit(request, rateLimiters.publicUnprovenGlobal, 'all'));
       if (unprovenLimited) return unprovenLimited;
     }
@@ -90,7 +89,7 @@ export async function POST(request: NextRequest) {
       if (phoneLimited) return phoneLimited;
     }
 
-    const limitCheck = await checkSubscriptionLimit(tenantObjectId, 'createPatient');
+    const limitCheck = await checkSubscriptionLimit(publicTenantId, 'createPatient');
     if (!limitCheck.allowed) {
       return NextResponse.json(
         { success: false, error: 'This clinic is not accepting online registrations right now. Please contact the clinic.' },
@@ -101,9 +100,9 @@ export async function POST(request: NextRequest) {
     const data: Record<string, any> = cleanPatientInput(fields);
 
     if (data.email) {
-      const existingPatient = await clinicHasPatientEmail(String(tenantObjectId), data.email);
+      const existingPatient = await clinicHasPatientEmail(String(publicTenantId), data.email);
       if (existingPatient) {
-        logger.info('Public registration for an email already on file', { tenantId: String(tenantObjectId) });
+        logger.info('Public registration for an email already on file', { tenantId: String(publicTenantId) });
         // An anonymous caller gets the same answer either way, so the form can't be used to learn
         // who is a patient here. A caller who proved the phone sees their code, so refuse instead.
         if (!proven) return submittedResponse();
@@ -118,7 +117,7 @@ export async function POST(request: NextRequest) {
     }
 
     // The code comes from the global sequence (createClinicPatient retries a taken legacy code).
-    const patient = await createClinicPatient(String(tenantObjectId), data, { selfRegistered: true });
+    const patient = await createClinicPatient(String(publicTenantId), data, { selfRegistered: true });
     // Mongoose's save hook sent patient.created; Postgres has no hook, so it goes out here.
     patientCreatedWebhook(patient);
 
@@ -129,7 +128,7 @@ export async function POST(request: NextRequest) {
 
     if (proven && smsPromoConsent) {
       after(() =>
-        setSmsPreference({ phone, tenantId: tenantObjectId, promoOptIn: true, source: 'registration' }).catch((error) =>
+        setSmsPreference({ phone, tenantId: publicTenantId, promoOptIn: true, source: 'registration' }).catch((error) =>
           logger.error('Saving SMS consent failed', error as Error)
         )
       );
@@ -139,7 +138,7 @@ export async function POST(request: NextRequest) {
       import('@/lib/automations/welcome-messages').then(({ sendWelcomeMessage }) => {
         return sendWelcomeMessage({
           patientId: patient._id,
-          tenantId: tenantObjectId,
+          tenantId: publicTenantId,
           sendSMS: true,
           sendEmail: true,
           sendNotification: false,

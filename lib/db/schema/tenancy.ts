@@ -15,9 +15,9 @@ import {
 } from 'drizzle-orm/pg-core';
 import { idPk, idRef } from '../ids';
 import { timestamps } from './core';
-import type { ITenantSettings } from '@/models/Tenant';
-import type { IBusinessHours, ISettings } from '@/models/Settings';
-import type { ApiScope } from '@/models/ApiKey';
+import type { ITenantSettings } from '@/lib/domain/Tenant';
+import type { IBusinessHours, ISettings } from '@/lib/domain/Settings';
+import type { ApiScope } from '@/lib/domain/ApiKey';
 import type { RepVisitSettings } from '@/lib/rep-visit-rules';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import { clinicSponsorships } from './billing';

@@ -15,7 +15,7 @@ import {
 import { idPk, idRef } from '../ids';
 import { timestamps } from './core';
 import { tenants, users } from './tenancy';
-import type { IDosageRange } from '@/models/Medicine';
+import type { IDosageRange } from '@/lib/domain/Medicine';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import { prescriptions } from './clinical';
 import { medicalRepresentatives } from './reps';

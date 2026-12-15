@@ -2,14 +2,13 @@
 // Checks treatmentPlan.followUp.date on closed visits and sends reminders
 // to patients who have not yet received a follow-up reminder.
 
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
+import { markTreatmentFollowUpReminded, treatmentFollowUpsDue } from '@/lib/data/automations';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
 import { sendPushToPatientDevices } from '@/lib/push-notifications';
 import { dayRangeInTz, dayRangeOffsetInTz } from '@/lib/tz';
-import { Types } from 'mongoose';
 import { forEachTenant, daysUntilInTz, displayDate, errorMessage, BATCH_LIMIT, type AutomationTenant } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 /** Days before the follow-up date to send the reminder */
 const REMINDER_DAYS_BEFORE = 2;
@@ -29,22 +28,15 @@ async function processTenant(tenant: AutomationTenant): Promise<VisitFollowUpRes
   const windowStart = dayRangeInTz(now, tz).start;
   const windowEnd = dayRangeOffsetInTz(REMINDER_DAYS_BEFORE, now, tz).end;
 
-  const visits = await Visit.find({
-    tenantId: tenant.tenantObjectId,
-    status: 'closed',
-    'treatmentPlan.followUp.date': { $gte: windowStart, $lte: windowEnd },
-    'treatmentPlan.followUp.reminderSent': { $ne: true },
-  })
-    .populate('patient', 'firstName lastName email phone')
-    .limit(BATCH_LIMIT);
+  const visits = await treatmentFollowUpsDue(tenant.tenantId, windowStart, windowEnd, BATCH_LIMIT);
 
   for (const visit of visits) {
     result.processed++;
-    const patient = visit.patient as any;
-    const followUpDate: Date | undefined = (visit.treatmentPlan as any)?.followUp?.date;
-    if (!patient || !followUpDate) continue;
+    const patient = visit.patient;
+    const followUpDate = visit.followUpDate;
+    if (!patient) continue;
 
-    const followUpInstructions: string = (visit.treatmentPlan as any)?.followUp?.instructions ?? '';
+    const followUpInstructions = visit.instructions;
     const followUpDateStr = displayDate(followUpDate, tz);
     const daysUntil = daysUntilInTz(followUpDate, tz, now);
     const when = daysUntil <= 0 ? 'today' : `${daysUntil} day${daysUntil === 1 ? '' : 's'} away`;
@@ -56,7 +48,7 @@ async function processTenant(tenant: AutomationTenant): Promise<VisitFollowUpRes
 
     try {
       if (patient.phone) {
-        await sendSMS({ tenantId: tenant.tenantObjectId, category: 'transactional', template: 'visit-followup', patientId: patient._id, to: patient.phone, message: smsMessage });
+        await sendSMS({ tenantId: tenant.tenantId, category: 'transactional', template: 'visit-followup', patientId: patient._id, to: patient.phone, message: smsMessage });
       }
 
       if (patient.email) {
@@ -88,7 +80,7 @@ async function processTenant(tenant: AutomationTenant): Promise<VisitFollowUpRes
             body: `Your follow-up visit is on ${followUpDateStr} (${when}). ${appointmentId ? 'Tap for details.' : 'Tap to book a time.'}`,
             tag: `followup-${visit._id}`,
             ...(appointmentId ? { data: { appointmentId } } : {}),
-          }, { tenantId: tenant.tenantObjectId });
+          }, { tenantId: tenant.tenantId });
         } catch (error) {
           console.error('Error sending follow-up reminder push notification:', error);
         }
@@ -103,10 +95,7 @@ async function processTenant(tenant: AutomationTenant): Promise<VisitFollowUpRes
     }
 
     try {
-      await Visit.updateOne(
-        { _id: visit._id, tenantId: tenant.tenantObjectId },
-        { $set: { 'treatmentPlan.followUp.reminderSent': true } }
-      );
+      await markTreatmentFollowUpReminded(tenant.tenantId, visit._id);
     } catch (err) {
       result.errors.push(`Visit ${visit.visitCode || visit._id}: failed to record reminder (${errorMessage(err)})`);
     }
@@ -121,9 +110,8 @@ async function processTenant(tenant: AutomationTenant): Promise<VisitFollowUpRes
  * Without a tenantId every active tenant is processed.
  */
 export async function processVisitFollowUpReminders(
-  tenantId?: Types.ObjectId | string
+  tenantId?: IdLike | string
 ): Promise<VisitFollowUpResult> {
-  await connectDB();
   const total: VisitFollowUpResult = { processed: 0, sent: 0, failed: 0, errors: [] };
 
   try {

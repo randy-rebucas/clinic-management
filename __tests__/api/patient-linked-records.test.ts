@@ -1,10 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { Types } from 'mongoose';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn(), find: vi.fn(), updateMany: vi.fn() } }));
-vi.mock('@/models/MobileDevice', () => ({ default: {} }));
 vi.mock('@/app/lib/dal', () => ({}));
 vi.mock('@/app/lib/refresh-tokens', () => ({}));
 vi.mock('@/lib/data/patient-auth', () => ({ getSignInPatient: vi.fn(), linkCandidates: vi.fn(), setLoginGroup: vi.fn() }));
@@ -12,9 +8,9 @@ vi.mock('@/lib/data/patient-auth', () => ({ getSignInPatient: vi.fn(), linkCandi
 import { getSignInPatient, linkCandidates, setLoginGroup } from '@/lib/data/patient-auth';
 import { linkRecordsByVerifiedPhone, recordAtClinic } from '@/app/api/patients/me/_lib/linked-records';
 
-const SELF = new Types.ObjectId('507f1f77bcf86cd799439033');
-const OTHER = new Types.ObjectId('507f1f77bcf86cd799439044');
-const CHILD = new Types.ObjectId('507f1f77bcf86cd799439055');
+const SELF = '507f1f77bcf86cd799439033';
+const OTHER = '507f1f77bcf86cd799439044';
+const CHILD = '507f1f77bcf86cd799439055';
 const DOB = new Date('1990-05-01T00:00:00Z');
 
 

@@ -1,9 +1,6 @@
 import 'server-only';
 import type { NextRequest } from 'next/server';
-import { Types } from 'mongoose';
-import Doctor from '@/models/Doctor';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
+import { referralPartyRecords } from '@/lib/data/referrals';
 import { createAuditLog } from '@/lib/audit';
 import type { TenantSession } from '@/lib/api/tenant-session';
 import { DIRECTION_LABEL, directionOf } from '@/lib/referrals';
@@ -86,22 +83,19 @@ const dayWords = (iso: unknown, tz: string) =>
   blank(iso) ? null : new Date(String(iso)).toLocaleDateString('en-US', { timeZone: tz, month: 'short', day: 'numeric', year: 'numeric' });
 
 const validIds = (values: unknown[]) =>
-  [...new Set(values.filter((v) => !blank(v)).map((v) => String(idOf(v))))].filter((v) => Types.ObjectId.isValid(v));
+  [...new Set(values.filter((v) => !blank(v)).map((v) => String(idOf(v))))].filter((v) => /^[0-9a-fA-F]{24}$/.test(v));
 
 /** Doctors, patients and visits by id, as names and visit codes. */
-async function namesFor(tenantObjectId: Types.ObjectId, ids: { doctors?: unknown[]; patients?: unknown[]; visits?: unknown[] }) {
-  const doctorIds = validIds(ids.doctors ?? []);
-  const patientIds = validIds(ids.patients ?? []);
-  const visitIds = validIds(ids.visits ?? []);
-  const [doctors, patients, visits] = await Promise.all([
-    doctorIds.length ? Doctor.find({ tenantId: tenantObjectId, _id: { $in: doctorIds } }).select('title firstName lastName').lean<any[]>() : [],
-    patientIds.length ? Patient.find({ tenantIds: tenantObjectId, _id: { $in: patientIds } }).select('firstName lastName suffix').lean<any[]>() : [],
-    visitIds.length ? Visit.find({ tenantId: tenantObjectId, _id: { $in: visitIds } }).select('visitCode').lean<any[]>() : [],
-  ]);
+async function namesFor(tenantId: string, ids: { doctors?: unknown[]; patients?: unknown[]; visits?: unknown[] }) {
+  const { doctors, patients, visits } = await referralPartyRecords(tenantId, {
+    doctors: validIds(ids.doctors ?? []),
+    patients: validIds(ids.patients ?? []),
+    visits: validIds(ids.visits ?? []),
+  });
   return new Map<string, string>([
-    ...doctors.map((d) => [String(d._id), doctorLabel(d)] as [string, string]),
-    ...patients.map((p) => [String(p._id), patientLabel(p)] as [string, string]),
-    ...visits.map((v) => [String(v._id), v.visitCode] as [string, string]),
+    ...doctors.map((d) => [String(d._id), doctorLabel(d as any)] as [string, string]),
+    ...patients.map((p) => [String(p._id), patientLabel(p as any)] as [string, string]),
+    ...visits.map((v) => [String(v._id), v.visitCode ?? ''] as [string, string]),
   ]);
 }
 
@@ -110,7 +104,7 @@ async function namesFor(tenantObjectId: Types.ObjectId, ids: { doctors?: unknown
  * cleared). Values are in words; clinical text is named, not copied.
  */
 export async function referralChanges(
-  tenantObjectId: Types.ObjectId,
+  tenantId: string,
   before: Snapshot,
   after: Snapshot,
   fields: Iterable<string>,
@@ -135,7 +129,7 @@ export async function referralChanges(
   }
 
   const values = (...fs: string[]) => raw.filter((c) => fs.includes(c.field)).flatMap((c) => [c.oldValue, c.newValue]);
-  const names = await namesFor(tenantObjectId, {
+  const names = await namesFor(tenantId, {
     doctors: values('referringDoctor', 'receivingDoctor'),
     patients: values('referringPatient'),
     visits: values('visit'),
@@ -174,9 +168,9 @@ export const changedSentence = (code: string, changes: Change[]) =>
  * Who the new referral is to or from, for "Referred to Dr. Ana Reyes (REF-0012)". The parties are
  * looked up by id; a name typed in (another clinic, a contact) is used as written.
  */
-export async function partiesWords(tenantObjectId: Types.ObjectId, r: Snapshot): Promise<string> {
+export async function partiesWords(tenantId: string, r: Snapshot): Promise<string> {
   const direction = directionOf(r);
-  const names = await namesFor(tenantObjectId, { doctors: [r.receivingDoctor], patients: [r.referringPatient] });
+  const names = await namesFor(tenantId, { doctors: [r.receivingDoctor], patients: [r.referringPatient] });
   const name = (v: unknown) => (blank(v) ? null : names.get(String(idOf(v))) ?? null);
   switch (direction) {
     case 'internal':

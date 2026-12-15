@@ -1,15 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Invoice from '@/models/Invoice';
-import Visit from '@/models/Visit';
-import User from '@/models/User';
-import Membership from '@/models/Membership';
+import { membershipOfPatient } from '@/lib/data/memberships';
+import { getClinicPatient } from '@/lib/data/patients';
+import { patientVisits, populateVisits } from '@/lib/data/visits';
+import { invoicesForVisits, lastInsuranceOf, patientOpenInvoices } from '@/lib/data/invoices';
 import { billingDiscount, membershipState } from '@/lib/memberships';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter, patientTenantFilter, isValidId, notFound } from '@/lib/api/tenant-session';
-import { OPEN_STATUSES } from '@/lib/invoices';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 
 const VISIT_WINDOW_DAYS = 120;
 
@@ -33,45 +29,33 @@ export async function GET(request: NextRequest) {
   if (!isValidId(patientId)) return notFound('Patient');
 
   try {
-    await connectDB();
-    const pid = new Types.ObjectId(patientId);
-    const patient = await Patient.findOne(patientTenantFilter(tenantId, { _id: pid }))
-      .select('firstName lastName patientCode phone dateOfBirth discountEligibility identifiers.philHealth')
-      .lean();
-    if (!patient) return notFound('Patient');
+    const record = await getClinicPatient(tenantId, patientId);
+    if (!record) return notFound('Patient');
+    const patient: Record<string, unknown> = { _id: record._id };
+    for (const f of ['firstName', 'lastName', 'patientCode', 'phone', 'dateOfBirth', 'discountEligibility'] as const) {
+      if (record[f] !== undefined) patient[f] = record[f];
+    }
+    const philHealth = (record.identifiers as { philHealth?: string } | undefined)?.philHealth;
+    if (philHealth) patient.identifiers = { philHealth };
 
     const since = new Date(Date.now() - VISIT_WINDOW_DAYS * 86_400_000);
     const [openInvoices, visits, membership] = await Promise.all([
-      Invoice.find(tenantFilter(tenantId, { patient: pid, status: { $in: OPEN_STATUSES } }))
-        .select('invoiceNumber createdAt outstandingBalance status')
-        .sort({ createdAt: -1 })
-        .limit(20)
-        .lean(),
-      Visit.find(tenantFilter(tenantId, { patient: pid, date: { $gte: since }, status: { $ne: 'cancelled' } }))
-        .select('visitCode date visitType status provider')
-        .populate({ path: 'provider', select: 'name', model: User })
-        .sort({ date: -1 })
-        .limit(10)
-        .lean(),
-      Membership.findOne(tenantFilter(tenantId, { patient: pid }))
-        .select('membershipNumber tier status expiryDate discountPercentage points')
-        .lean<{ _id: Types.ObjectId; membershipNumber: string; tier: string; status: string; expiryDate?: Date; discountPercentage?: number; points: number }>(),
+      patientOpenInvoices(tenantId, patientId, 20).then((rows) =>
+        rows.map((r) => ({ _id: r._id, invoiceNumber: r.invoiceNumber, createdAt: r.createdAt, outstandingBalance: r.outstandingBalance ?? undefined, status: r.status }))
+      ),
+      patientVisits(tenantId, patientId, { onOrAfter: since, statusNotIn: ['cancelled'], limit: 10 }).then((docs) =>
+        populateVisits(tenantId, docs, { providerFields: ['name'] })
+      ),
+      membershipOfPatient(tenantId, patientId),
     ]);
     // The loyalty membership's discount, offered on the form while the membership is in date.
     const memberDiscount = membership ? billingDiscount(membership) : null;
 
-    const billed = visits.length
-      ? await Invoice.find(tenantFilter(tenantId, { visit: { $in: visits.map((v) => v._id) } }))
-          .select('visit invoiceNumber')
-          .lean()
-      : [];
-    const invoiceFor = new Map(billed.map((b: any) => [String(b.visit), { _id: String(b._id), invoiceNumber: b.invoiceNumber }]));
+    const billed = await invoicesForVisits(tenantId, visits.map((v) => v._id));
+    const invoiceFor = new Map([...billed].map(([visit, b]) => [visit, { _id: b.id, invoiceNumber: b.invoiceNumber }]));
 
     // The HMO card used last, so the cashier doesn't retype the member ID every visit.
-    const lastClaim = await Invoice.findOne(tenantFilter(tenantId, { patient: pid, 'insurance.provider': { $nin: [null, ''] } }))
-      .select('insurance.hmo insurance.provider insurance.memberId insurance.policyNumber')
-      .sort({ createdAt: -1 })
-      .lean<{ insurance?: { hmo?: Types.ObjectId; provider?: string; memberId?: string; policyNumber?: string } } | null>();
+    const lastClaim = await lastInsuranceOf(tenantId, patientId);
 
     return NextResponse.json({
       success: true,
@@ -79,7 +63,7 @@ export async function GET(request: NextRequest) {
         patient,
         membership: membership
           ? {
-              _id: String(membership._id),
+              _id: membership.id,
               membershipNumber: membership.membershipNumber,
               tier: membership.tier,
               state: membershipState(membership),
@@ -89,12 +73,12 @@ export async function GET(request: NextRequest) {
           : null,
         openInvoices,
         openBalance: Math.round(openInvoices.reduce((s: number, i: any) => s + (i.outstandingBalance || 0), 0) * 100) / 100,
-        lastInsurance: lastClaim?.insurance
+        lastInsurance: lastClaim
           ? {
-              hmo: lastClaim.insurance.hmo ? String(lastClaim.insurance.hmo) : null,
-              provider: lastClaim.insurance.provider ?? '',
-              memberId: lastClaim.insurance.memberId ?? '',
-              policyNumber: lastClaim.insurance.policyNumber ?? '',
+              hmo: lastClaim.hmo ?? null,
+              provider: lastClaim.provider ?? '',
+              memberId: lastClaim.memberId ?? '',
+              policyNumber: lastClaim.policyNumber ?? '',
             }
           : null,
         visits: visits.map((v: any) => ({

@@ -2,15 +2,13 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest, NextResponse } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/app/lib/dal', () => ({ deleteSession: vi.fn(), revokeSessionToken: vi.fn(async () => undefined), revokeUserSessions: vi.fn() }));
 vi.mock('@/app/lib/refresh-tokens', () => ({
   findRefreshTokenSubject: vi.fn(),
   readRefreshTokenFromBody: vi.fn(),
   revokeRefreshToken: vi.fn(),
 }));
-vi.mock('@/models/MedicalRepresentative', () => ({ default: { findOne: vi.fn() } }));
-vi.mock('@/models/MobileDevice', () => ({ default: { updateOne: vi.fn() } }));
+vi.mock('@/lib/data/devices', () => ({ revokeUserDevice: vi.fn() }));
 vi.mock('@/app/api/medical-representatives/_lib/rep-session', () => ({
   requireRepSession: vi.fn(),
   isRepSessionError: (r: unknown) => r instanceof NextResponse,
@@ -18,10 +16,9 @@ vi.mock('@/app/api/medical-representatives/_lib/rep-session', () => ({
   REP_PRIVATE_FIELDS: '',
 }));
 
-import { Types } from 'mongoose';
 import { revokeUserSessions } from '@/app/lib/dal';
 import { readRefreshTokenFromBody, revokeRefreshToken, findRefreshTokenSubject } from '@/app/lib/refresh-tokens';
-import MobileDevice from '@/models/MobileDevice';
+import { revokeUserDevice } from '@/lib/data/devices';
 import { requireRepSession } from '@/app/api/medical-representatives/_lib/rep-session';
 import { DELETE } from '@/app/api/medical-representatives/session/route';
 
@@ -34,7 +31,7 @@ describe('DELETE /api/medical-representatives/session', () => {
     vi.clearAllMocks();
     vi.mocked(readRefreshTokenFromBody).mockResolvedValue('rt');
     vi.mocked(findRefreshTokenSubject).mockResolvedValue(null as any);
-    vi.mocked(requireRepSession).mockResolvedValue({ userObjectId: new Types.ObjectId(USER), session: { userId: USER } } as any);
+    vi.mocked(requireRepSession).mockResolvedValue({ userObjectId: String(USER), session: { userId: USER } } as any);
   });
 
   it('sign out everywhere with an expired access token: 401, refresh token left alone so the app can refresh and retry', async () => {
@@ -66,6 +63,6 @@ describe('DELETE /api/medical-representatives/session', () => {
     const res = await signOut('?deviceId=d1');
     expect(res.status).toBe(200);
     expect(revokeRefreshToken).toHaveBeenCalledWith('rt', 'user');
-    expect(vi.mocked(MobileDevice.updateOne).mock.calls[0][0]).toMatchObject({ deviceId: 'd1' });
+    expect(revokeUserDevice).toHaveBeenCalledWith(USER, 'd1');
   });
 });

@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import MobileDevice from '@/models/MobileDevice';
+import { deviceDoc, registerUserDevice, revokeUserDevice } from '@/lib/data/devices';
 import logger from '@/lib/logger';
 import { requireRepSession, isRepSessionError } from '../_lib/rep-session';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * POST /api/medical-representatives/devices
@@ -17,7 +17,7 @@ export async function POST(request: NextRequest) {
 
   let body: Record<string, any>;
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request format' }, { status: 400 });
   }
@@ -35,43 +35,17 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
-    // A device is signed in to one account at a time: drop any other user's registration of it
-    // so pushes stop going to the previous account.
-    await MobileDevice.deleteMany({
-      deviceId,
-      patientId: { $exists: false },
-      userId: { $ne: rep.userObjectId },
-    });
-    // The same push token under another rep or deviceId is this phone too (a reinstall makes a new
-    // deviceId but can keep the token): drop it, or the other account's pushes reach this phone.
-    if (pushToken) {
-      await MobileDevice.deleteMany({
+    // A device is signed in to one account at a time: other users' registrations of it, and of
+    // the same push token under another rep or deviceId (a reinstall), are dropped.
+    const device = deviceDoc(
+      await registerUserDevice(rep.session.userId, {
+        deviceId,
+        platform,
         pushToken,
-        patientId: { $exists: false },
-        $or: [{ userId: { $ne: rep.userObjectId } }, { deviceId: { $ne: deviceId } }],
-      });
-    }
-
-    const device = await MobileDevice.findOneAndUpdate(
-      { userId: rep.userObjectId, deviceId },
-      {
-        $set: {
-          platform,
-          pushToken,
-          appVersion,
-          lastSeenAt: new Date(),
-          revokedAt: null,
-        },
-        $setOnInsert: {
-          userId: rep.userObjectId,
-          deviceId,
-          ...(rep.ownerFilter.tenantId ? { tenantId: rep.ownerFilter.tenantId } : {}),
-        },
-      },
-      { upsert: true, new: true, runValidators: true }
-    ).lean();
+        appVersion,
+        tenantId: rep.owner.tenantId,
+      })
+    );
 
     logger.info('Medical representative mobile device registered', { userId: rep.session.userId, deviceId, platform });
 
@@ -96,14 +70,7 @@ export async function DELETE(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
-    const result = await MobileDevice.updateOne(
-      { userId: rep.userObjectId, deviceId },
-      { $set: { revokedAt: new Date(), pushToken: null } }
-    );
-
-    if (result.matchedCount === 0) {
+    if (!(await revokeUserDevice(rep.session.userId, deviceId))) {
       return NextResponse.json({ success: false, error: 'Device not found' }, { status: 404 });
     }
 

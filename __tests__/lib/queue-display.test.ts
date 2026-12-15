@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Queue', () => ({ default: { find: vi.fn(), aggregate: vi.fn() } }));
-vi.mock('@/models/Doctor', () => ({}));
-vi.mock('@/models/Room', () => ({}));
+vi.mock('@/lib/data/queue', () => ({
+  listQueue: vi.fn(async () => []),
+  populateQueue: vi.fn(async (_t: string, rows: unknown[]) => rows),
+  consultAverages: vi.fn(async () => []),
+}));
 vi.mock('@/app/lib/dal', () => ({ verifySession: vi.fn() }));
 vi.mock('@/lib/clinic-checkin', () => ({ checkInQr: vi.fn() }));
 vi.mock('@/lib/settings', () => ({ getSettings: vi.fn() }));
@@ -12,7 +13,7 @@ vi.mock('@/lib/clinic-timezone', () => ({ getTenantTimezone: vi.fn(async () => '
 
 import { getSettings } from '@/lib/settings';
 import { verifySession } from '@/app/lib/dal';
-import Queue from '@/models/Queue';
+import { consultAverages, listQueue } from '@/lib/data/queue';
 import {
   boardName,
   canViewQueueDisplay,
@@ -198,9 +199,8 @@ describe('loadQueueDisplay', () => {
   const doctorId = '507f1f77bcf86cd799439033';
 
   function queueReturns(entries: unknown[]) {
-    const chain = { select: () => chain, populate: () => chain, sort: () => chain, limit: () => chain, lean: async () => entries };
-    vi.mocked(Queue.find).mockReturnValue(chain as never);
-    vi.mocked(Queue.aggregate).mockResolvedValue([] as never);
+    vi.mocked(listQueue).mockResolvedValue(entries as never);
+    vi.mocked(consultAverages).mockResolvedValue([] as never);
     vi.mocked(getSettings).mockResolvedValue({
       queueSettings: { displayByDoctor: true, displayTicker: 'Hello' },
       businessHours: [{ day: 'wednesday', open: '08:00', close: '08:01' }],
@@ -210,8 +210,8 @@ describe('loadQueueDisplay', () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-11-04T12:00:00Z'));
-    vi.mocked(Queue.find).mockClear();
-    vi.mocked(Queue.aggregate).mockClear();
+    vi.mocked(listQueue).mockClear();
+    vi.mocked(consultAverages).mockClear();
   });
   afterEach(() => vi.useRealTimers());
 
@@ -220,11 +220,11 @@ describe('loadQueueDisplay', () => {
     const [one, two] = await Promise.all([loadQueueDisplay(tenantId), loadQueueDisplay(tenantId)]);
     expect(two).toBe(one);
     await loadQueueDisplay(tenantId);
-    expect(Queue.find).toHaveBeenCalledTimes(1);
+    expect(listQueue).toHaveBeenCalledTimes(1);
     vi.setSystemTime(new Date('2026-11-04T12:00:06Z'));
     await loadQueueDisplay(tenantId);
-    expect(Queue.find).toHaveBeenCalledTimes(2);
-    expect(Queue.aggregate).toHaveBeenCalledTimes(1);
+    expect(listQueue).toHaveBeenCalledTimes(2);
+    expect(consultAverages).toHaveBeenCalledTimes(1);
   });
 
   it('keeps each doctor screen separate, and a single-doctor screen is never grouped', async () => {
@@ -232,7 +232,7 @@ describe('loadQueueDisplay', () => {
     vi.setSystemTime(new Date('2026-11-04T12:01:00Z'));
     const whole = await loadQueueDisplay(tenantId);
     const single = await loadQueueDisplay(tenantId, { doctorId });
-    expect(Queue.find).toHaveBeenCalledTimes(2);
+    expect(listQueue).toHaveBeenCalledTimes(2);
     expect(whole.lines).toEqual([]);
     expect(single.lines).toBeNull();
     expect(single.ticker).toBe('Hello');
@@ -251,16 +251,16 @@ describe('loadQueueDisplay', () => {
     vi.setSystemTime(new Date('2026-11-04T12:10:00Z'));
     queueReturns([entry(1, 'in-progress', { _id: 'a' })]);
     await loadQueueDisplay(tenantId);
-    expect(Queue.aggregate).toHaveBeenCalledTimes(1);
+    expect(consultAverages).toHaveBeenCalledTimes(1);
 
     vi.setSystemTime(new Date('2026-11-04T12:10:06Z'));
     await loadQueueDisplay(tenantId);
-    expect(Queue.aggregate).toHaveBeenCalledTimes(1);
+    expect(consultAverages).toHaveBeenCalledTimes(1);
 
     vi.setSystemTime(new Date('2026-11-04T12:10:12Z'));
     queueReturns([]);
     await loadQueueDisplay(tenantId);
-    expect(Queue.aggregate).toHaveBeenCalledTimes(2);
+    expect(consultAverages).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
 import logger from '@/lib/logger';
-import RepAppSignup from '@/models/RepAppSignup';
+import { resetSignupEmailCode } from '@/lib/data/reps';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { isValidationError, parseBody } from '@/lib/api/validate';
 import { OTP_EXPIRY_MINUTES } from '@/lib/otp';
@@ -40,7 +39,6 @@ export async function POST(request: NextRequest) {
     if (isValidationError(parsed)) return parsed;
     const { signupId, channel } = parsed.data;
 
-    await connectDB();
     const signup = await findAppSignup(signupId);
     if (!signup) return signupExpiredResponse();
 
@@ -55,10 +53,7 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ success: true, expiresInMinutes: EMAIL_CODE_TTL_MINUTES });
       }
       const code = await newEmailCode();
-      await RepAppSignup.updateOne(
-        { _id: signup._id },
-        { $set: { emailCodeHash: code.hash, emailCodeExpiresAt: code.expiresAt, emailCodeAttempts: 0 } }
-      );
+      await resetSignupEmailCode(signup._id, code.hash, code.expiresAt);
       if (!(await sendSignupEmailCode(signup.email, signup.fields.firstName, code.code))) {
         return NextResponse.json({ success: false, error: 'We couldn’t email a new code. Please try again.' }, { status: 502 });
       }

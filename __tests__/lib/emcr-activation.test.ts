@@ -9,6 +9,7 @@ vi.mock('@/lib/data/emcr-vouchers', () => ({
   extendEmcrActivation: vi.fn(),
   batchCodesEncrypted: vi.fn(),
 }));
+vi.mock('@/lib/data/voucher-purchases', () => ({ voucherPurchaseTerms: vi.fn() }));
 vi.mock('@/lib/emcr/account', () => ({ findAccountForSession: vi.fn() }));
 
 import {
@@ -18,6 +19,7 @@ import {
   getVoucherBatch,
   releaseActivationCode,
 } from '@/lib/data/emcr-vouchers';
+import { voucherPurchaseTerms } from '@/lib/data/voucher-purchases';
 import { findAccountForSession } from '@/lib/emcr/account';
 import {
   activationView,
@@ -108,6 +110,33 @@ describe('redeemActivationCode', () => {
     codeRow('unsold');
     batch('unpaid');
     expect(await redeemActivationCode(ACCOUNT, 'ABCD-EFGH-JKMN', NOW)).toEqual({ ok: false, reason: 'not_paid' });
+    expect(claimActivationCode).not.toHaveBeenCalled();
+  });
+
+  it('redeems a code bought online once its purchase is paid, with no batch or clinic in the history', async () => {
+    const PURCHASE = '507f1f77bcf86cd799439077';
+    vi.mocked(findActivationCode).mockResolvedValue({ id: CODE_ID, batchId: null, tenantId: null, purchaseId: PURCHASE, status: 'unsold' } as any);
+    vi.mocked(voucherPurchaseTerms).mockResolvedValue({ status: 'pending', days: 365 });
+    expect(await redeemActivationCode(ACCOUNT, 'ABCD-EFGH-JKMN', NOW)).toEqual({ ok: false, reason: 'not_paid' });
+    expect(claimActivationCode).not.toHaveBeenCalled();
+
+    vi.mocked(voucherPurchaseTerms).mockResolvedValue({ status: 'paid', days: 365 });
+    vi.mocked(claimActivationCode).mockResolvedValue(true);
+    const expiresAt = new Date(NOW.getTime() + 365 * DAY);
+    vi.mocked(extendEmcrActivation).mockResolvedValue({ activation: { plan: 'basic', expiresAt } } as any);
+    const r = await redeemActivationCode(ACCOUNT, 'ABCD-EFGH-JKMN', NOW);
+    expect(r).toMatchObject({ ok: true, plan: 'basic', clinicName: 'MyClinicSoft (online)' });
+    expect(voucherPurchaseTerms).toHaveBeenCalledWith(PURCHASE);
+    expect(getVoucherBatch).not.toHaveBeenCalled();
+    const [, grant] = vi.mocked(extendEmcrActivation).mock.calls[0];
+    expect(grant).toMatchObject({ plan: 'basic', days: 365, entry: { source: 'code', ref: CODE_ID } });
+    expect(grant.entry).not.toHaveProperty('batchId');
+    expect(grant.entry).not.toHaveProperty('tenantId');
+  });
+
+  it('refuses a code with neither a batch nor a purchase', async () => {
+    vi.mocked(findActivationCode).mockResolvedValue({ id: CODE_ID, batchId: null, tenantId: null, purchaseId: null, status: 'unsold' } as any);
+    expect(await redeemActivationCode(ACCOUNT, 'ABCD-EFGH-JKMN', NOW)).toEqual({ ok: false, reason: 'invalid' });
     expect(claimActivationCode).not.toHaveBeenCalled();
   });
 

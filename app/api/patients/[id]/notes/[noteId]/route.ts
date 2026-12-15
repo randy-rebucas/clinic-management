@@ -3,6 +3,7 @@ import { deletePatientNote, getPatientNote, updatePatientNote, type NotePriority
 import { requirePermission, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 import { logPatientChange } from '../../../_lib/patient-audit';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * PUT /api/patients/[id]/notes/[noteId]
@@ -36,7 +37,7 @@ export async function PUT(
       return refuseAccess(session, 'You do not have permission to edit this note', 'patients', 'update');
     }
 
-    const body = await request.json().catch(() => ({}));
+    const body = await readJson(request).catch(() => ({}));
     const { content, visibility, priority, tags } = body ?? {};
     const was = { content: note.content, visibility: note.visibility, priority: note.priority, tags: [...(note.tags ?? [])] };
     const changes: Partial<{ content: string; visibility: NoteVisibility; priority: NotePriority; tags: string[] }> = {};

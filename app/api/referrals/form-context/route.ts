@@ -1,11 +1,8 @@
 import { NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Referral from '@/models/Referral';
-import Doctor from '@/models/Doctor';
-import '@/models/Specialization';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { myDoctorProfileId } from '@/lib/doctor-access';
+import { referralFormDoctors, referralSuggestions } from '@/lib/data/referrals';
 
 /**
  * GET /api/referrals/form-context
@@ -16,40 +13,20 @@ import { myDoctorProfileId } from '@/lib/doctor-access';
 export async function GET() {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'referrals', 'write');
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
-    const [doctors, me, clinics, specialties] = await Promise.all([
-      Doctor.find({ tenantId: tenantObjectId, status: { $in: ['active', 'on-leave'] } })
-        .select('firstName lastName title status specializationId')
-        .populate('specializationId', 'name')
-        .sort({ lastName: 1, firstName: 1 })
-        .lean<any[]>(),
+    const [doctors, me, { clinics, specialties }] = await Promise.all([
+      referralFormDoctors(tenantId),
       myDoctorProfileId(tenantId, session.userId),
-      Referral.aggregate([
-        { $match: { tenantId: tenantObjectId } },
-        { $project: { names: ['$receivingClinic', '$referringClinic'] } },
-        { $unwind: '$names' },
-        { $project: { name: { $trim: { input: { $ifNull: ['$names', ''] } } } } },
-        { $match: { name: { $ne: '' } } },
-        { $group: { _id: { $toLower: '$name' }, name: { $first: '$name' }, n: { $sum: 1 } } },
-        { $sort: { n: -1, _id: 1 } },
-        { $limit: 40 },
-      ]),
-      Referral.aggregate([
-        { $match: { tenantId: tenantObjectId, specialty: { $nin: [null, ''] } } },
-        { $group: { _id: { $toLower: { $trim: { input: '$specialty' } } }, name: { $first: { $trim: { input: '$specialty' } } }, n: { $sum: 1 } } },
-        { $sort: { n: -1, _id: 1 } },
-        { $limit: 40 },
-      ]),
+      referralSuggestions(tenantId),
     ]);
 
-    const doctorSpecialties = doctors.map((d) => d.specializationId?.name).filter(Boolean) as string[];
-    const specialtyNames = [...new Map([...(specialties as { name: string }[]).map((s) => s.name), ...doctorSpecialties].map((n) => [n.toLowerCase(), n])).values()];
+    const doctorSpecialties = doctors.map((d) => d.specialty).filter(Boolean) as string[];
+    const specialtyNames = [...new Map([...specialties, ...doctorSpecialties].map((n) => [n.toLowerCase(), n])).values()];
 
     return NextResponse.json({
       success: true,
@@ -57,11 +34,11 @@ export async function GET() {
         doctors: doctors.map((d) => ({
           _id: String(d._id),
           name: `Dr. ${d.firstName} ${d.lastName}`.trim(),
-          specialty: d.specializationId?.name ?? null,
+          specialty: d.specialty ?? null,
           onLeave: d.status === 'on-leave',
         })),
         myDoctorId: me,
-        clinics: (clinics as { name: string }[]).map((c) => c.name),
+        clinics,
         specialties: specialtyNames,
       },
     });

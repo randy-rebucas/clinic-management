@@ -4,15 +4,14 @@
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
-import type { Types } from 'mongoose';
-import { isHexId } from '@/lib/db/ids';
+import { isHexId, type IdLike } from '@/lib/db/ids';
 import { patientContacts } from '@/lib/data/patients';
 import { automationEnabled, delivered } from './shared';
 
 export interface WelcomeMessageOptions {
-  patientId: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId; // legacy, for backward compatibility
-  tenantIds?: (string | Types.ObjectId)[]; // multi-tenant support
+  patientId: string | IdLike;
+  tenantId?: string | IdLike; // legacy, for backward compatibility
+  tenantIds?: (string | IdLike)[]; // multi-tenant support
   sendSMS?: boolean;
   sendEmail?: boolean;
   sendNotification?: boolean;

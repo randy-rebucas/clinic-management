@@ -2,14 +2,12 @@
 // Reminds patients about pending referral follow-up dates.
 // Also escalates referrals that have been pending too long.
 
-import connectDB from '@/lib/mongodb';
-import Referral from '@/models/Referral';
-import User from '@/models/User';
+import { activeDoctorLoginId, markReferralSent, referralFollowUpsDue, staleUrgentReferrals } from '@/lib/data/automations';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
 import { dayRangeInTz, dayRangeOffsetInTz } from '@/lib/tz';
-import { Types } from 'mongoose';
 import { forEachTenant, safeNotify, displayDate, errorMessage, BATCH_LIMIT, type AutomationTenant } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 /** Days before follow-up date to send a reminder */
 const REMINDER_DAYS_BEFORE = 3;
@@ -31,24 +29,21 @@ async function processTenant(tenant: AutomationTenant): Promise<ReferralFollowUp
   };
 
   const tz = tenant.timezone;
-  const tenantId = tenant.tenantObjectId;
+  const tenantId = tenant.tenantId;
   const now = new Date();
 
   // 1. Follow-up reminders: anything due within the next REMINDER_DAYS_BEFORE days, once.
   try {
-    const referrals = await Referral.find({
-      tenantId,
-      followUpRequired: true,
-      status: { $in: ['pending', 'accepted'] },
-      followUpDate: { $gte: dayRangeInTz(now, tz).start, $lte: dayRangeOffsetInTz(REMINDER_DAYS_BEFORE, now, tz).end },
-      followUpReminderSentAt: { $exists: false },
-    })
-      .populate('patient', 'firstName lastName email phone')
-      .limit(BATCH_LIMIT);
+    const referrals = await referralFollowUpsDue(
+      tenant.tenantId,
+      dayRangeInTz(now, tz).start,
+      dayRangeOffsetInTz(REMINDER_DAYS_BEFORE, now, tz).end,
+      BATCH_LIMIT
+    );
 
     for (const referral of referrals) {
       result.reminders.processed++;
-      const patient = referral.patient as any;
+      const patient = referral.patient;
       if (!patient) continue;
 
       const followUpDateStr = displayDate(referral.followUpDate, tz);
@@ -85,7 +80,7 @@ async function processTenant(tenant: AutomationTenant): Promise<ReferralFollowUp
         result.errors.push(`Reminder ${referral.referralCode}: ${errorMessage(err)}`);
       }
 
-      await Referral.updateOne({ _id: referral._id, tenantId }, { $set: { followUpReminderSentAt: new Date() } }).catch((err) =>
+      await markReferralSent(tenant.tenantId, referral._id, 'followUpReminderSentAt').catch((err) =>
         result.errors.push(`Marker ${referral.referralCode}: ${errorMessage(err)}`)
       );
     }
@@ -97,22 +92,13 @@ async function processTenant(tenant: AutomationTenant): Promise<ReferralFollowUp
   try {
     const escalationCutoff = new Date(now.getTime() - ESCALATION_DAYS * 24 * 60 * 60 * 1000);
 
-    const staleReferrals = await Referral.find({
-      tenantId,
-      status: 'pending',
-      urgency: { $in: ['urgent', 'stat'] },
-      referredDate: { $lte: escalationCutoff },
-      escalationSentAt: { $exists: false },
-    })
-      .populate('patient', 'firstName lastName')
-      .populate('referringDoctor', 'firstName lastName email')
-      .limit(BATCH_LIMIT);
+    const staleReferrals = await staleUrgentReferrals(tenant.tenantId, escalationCutoff, BATCH_LIMIT);
 
     for (const referral of staleReferrals) {
       result.escalations.processed++;
 
-      const doctor = referral.referringDoctor as any;
-      const patient = referral.patient as any;
+      const doctor = referral.referringDoctor;
+      const patient = referral.patient;
       if (!doctor?.email) continue;
 
       try {
@@ -137,10 +123,10 @@ async function processTenant(tenant: AutomationTenant): Promise<ReferralFollowUp
         });
 
         // In-app notification only when the doctor has a linked user account.
-        const doctorUser = await User.findOne({ tenantId, doctorProfile: doctor._id, status: 'active' }).select('_id').lean<any>();
-        if (doctorUser) {
+        const doctorUserId = await activeDoctorLoginId(tenant.tenantId, doctor._id);
+        if (doctorUserId) {
           await safeNotify({
-            userId: doctorUser._id,
+            userId: doctorUserId,
             tenantId,
             type: 'referral_escalation',
             priority: 'high',
@@ -156,7 +142,7 @@ async function processTenant(tenant: AutomationTenant): Promise<ReferralFollowUp
         result.errors.push(`Escalation ${referral.referralCode}: ${errorMessage(err)}`);
       }
 
-      await Referral.updateOne({ _id: referral._id, tenantId }, { $set: { escalationSentAt: new Date() } }).catch((err) =>
+      await markReferralSent(tenant.tenantId, referral._id, 'escalationSentAt').catch((err) =>
         result.errors.push(`Marker ${referral.referralCode}: ${errorMessage(err)}`)
       );
     }
@@ -172,9 +158,8 @@ async function processTenant(tenant: AutomationTenant): Promise<ReferralFollowUp
  * Without a tenantId every active tenant is processed.
  */
 export async function processReferralFollowUps(
-  tenantId?: Types.ObjectId | string
+  tenantId?: IdLike | string
 ): Promise<ReferralFollowUpResult> {
-  await connectDB();
 
   const total: ReferralFollowUpResult = {
     reminders: { processed: 0, sent: 0, failed: 0 },

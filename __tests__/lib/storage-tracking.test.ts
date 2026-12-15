@@ -1,38 +1,29 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { calculateStorageUsage, checkStorageLimit, formatBytes } from '@/lib/storage-tracking';
-import { Types } from 'mongoose';
 
-vi.mock('@/lib/mongodb', () => ({
-  default: vi.fn(),
-}));
-
-vi.mock('@/models/Document', () => ({ default: { aggregate: vi.fn(), find: vi.fn() } }));
-vi.mock('@/models/Patient', () => ({ default: { aggregate: vi.fn() } }));
-vi.mock('@/models/Visit', () => ({ default: { aggregate: vi.fn() } }));
-vi.mock('@/models/LabResult', () => ({ default: { aggregate: vi.fn() } }));
+vi.mock('@/lib/data/documents', () => ({ storageTotals: vi.fn() }));
 vi.mock('@/lib/data/settings', () => ({ displayAdBytes: vi.fn() }));
 
 vi.mock('@/lib/subscription', () => ({
   checkSubscriptionStatus: vi.fn(),
 }));
 
-import Document from '@/models/Document';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
-import LabResult from '@/models/LabResult';
+import { storageTotals } from '@/lib/data/documents';
 import { displayAdBytes } from '@/lib/data/settings';
 import { checkSubscriptionStatus } from '@/lib/subscription';
 
 describe('Storage Tracking', () => {
-  const tenantId = new Types.ObjectId();
+  const tenantId = '507f1f77bcf86cd799439011';
 
   beforeEach(() => {
     vi.clearAllMocks();
     // 1 MB on Cloudinary + 500 KB base64 documents
-    vi.mocked(Document.aggregate).mockResolvedValue([{ total: 1500000, cloudinary: 1000000 }] as any);
-    vi.mocked(Patient.aggregate).mockResolvedValue([] as any);
-    vi.mocked(Visit.aggregate).mockResolvedValue([{ total: 2000, base64: 2000 }] as any);
-    vi.mocked(LabResult.aggregate).mockResolvedValue([] as any);
+    // Patient, visit and lab files: 2 KB of inline visit files.
+    vi.mocked(storageTotals).mockResolvedValue({
+      documentsBytes: 1500000,
+      documentsCloudinaryBytes: 1000000,
+      attachments: [{ total: 0, base64: 0 }, { total: 2000, base64: 2000 }, { total: 0, base64: 0 }],
+    });
     vi.mocked(displayAdBytes).mockResolvedValue(0);
     vi.mocked(checkSubscriptionStatus).mockResolvedValue({
       isActive: true,
@@ -65,10 +56,7 @@ describe('Storage Tracking', () => {
       expect(usage.base64Bytes).toBe(502000);
       expect(usage.limitGB).toBe(5); // Basic plan
 
-      const docMatch = vi.mocked(Document.aggregate).mock.calls[0][0][0] as any;
-      expect(docMatch.$match.tenantId).toEqual(tenantId);
-      const patientMatch = vi.mocked(Patient.aggregate).mock.calls[0][0][0] as any;
-      expect(patientMatch.$match).toEqual({ tenantIds: tenantId });
+      expect(storageTotals).toHaveBeenCalledWith(tenantId);
     });
 
     it('counts the waiting-room ad images as Cloudinary storage', async () => {

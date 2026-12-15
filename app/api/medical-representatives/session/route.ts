@@ -1,15 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import MobileDevice from '@/models/MobileDevice';
+import { getOwnRepDoc } from '@/lib/data/reps';
+import { revokeUserDevice } from '@/lib/data/devices';
 import { deleteSession, revokeSessionToken, revokeUserSessions } from '@/app/lib/dal';
 import { findRefreshTokenSubject, readRefreshTokenFromBody, revokeRefreshToken } from '@/app/lib/refresh-tokens';
 import {
   requireRepSession,
   isRepSessionError,
-  repProfileFilter,
-  REP_PRIVATE_FIELDS,
+  repOwnProfile,
 } from '../_lib/rep-session';
 
 /**
@@ -21,13 +18,9 @@ export async function GET(request: NextRequest) {
     const rep = await requireRepSession();
     if (isRepSessionError(rep)) return rep;
 
-    await connectDB();
+    const doc = await getOwnRepDoc(rep.owner);
 
-    const medicalRep = await MedicalRepresentative.findOne(repProfileFilter(rep))
-      .select(REP_PRIVATE_FIELDS)
-      .lean();
-
-    if (!medicalRep) {
+    if (!doc) {
       return NextResponse.json(
         { success: false, error: 'Medical representative not found' },
         { status: 404 }
@@ -36,7 +29,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      data: medicalRep,
+      data: repOwnProfile(doc),
     });
   } catch (error: any) {
     console.error('Get medical representative session error:', error);
@@ -75,19 +68,9 @@ export async function DELETE(request: NextRequest) {
     if (refreshToken) await revokeRefreshToken(refreshToken, 'user');
 
     if (tokenOwner && deviceId) {
-      await connectDB();
-      await MobileDevice.updateOne(
-        { userId: new Types.ObjectId(tokenOwner.subjectId), deviceId, patientId: { $exists: false } },
-        { $set: { revokedAt: new Date(), pushToken: null } }
-      );
+      await revokeUserDevice(tokenOwner.subjectId, deviceId);
     } else if (rep) {
-      await connectDB();
-      if (deviceId) {
-        await MobileDevice.updateOne(
-          { userId: rep.userObjectId, deviceId },
-          { $set: { revokedAt: new Date(), pushToken: null } }
-        );
-      }
+      if (deviceId) await revokeUserDevice(rep.session.userId, deviceId);
       if (all) await revokeUserSessions(rep.session.userId);
     }
 

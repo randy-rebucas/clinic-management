@@ -1,11 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
-import Doctor from '@/models/Doctor';
-import User from '@/models/User';
+import { calendarFeedOwner } from '@/lib/data/doctors';
+import { doctorCalendarAppointments } from '@/lib/data/appointments';
+import { isHexId } from '@/lib/db/ids';
 import { verifyCalendarFeedToken } from '@/app/lib/auth-helpers';
 import { buildICalFeed } from '@/lib/ical';
-import { Types } from 'mongoose';
 
 /**
  * GET /api/staff/[id]/calendar.ics?token=<hmac>
@@ -30,26 +28,17 @@ export async function GET(
     return new NextResponse('Server misconfiguration', { status: 503 });
   }
 
-  if (!token || !Types.ObjectId.isValid(id)) {
+  if (!token || !isHexId(id.toLowerCase())) {
     return new NextResponse('Unauthorized', { status: 401 });
   }
 
   try {
-    await connectDB();
-
-    const linkedUser = await User.findOne({ doctorProfile: new Types.ObjectId(id) })
-      .select('sessionVersion status')
-      .lean<{ sessionVersion?: number; status?: string } | null>();
+    const doctor = await calendarFeedOwner(id);
     if (
-      !linkedUser ||
-      linkedUser.status !== 'active' ||
-      !verifyCalendarFeedToken(id, linkedUser.sessionVersion ?? 0, token)
+      !doctor ||
+      doctor.userStatus !== 'active' ||
+      !verifyCalendarFeedToken(id, doctor.sessionVersion, token)
     ) {
-      return new NextResponse('Unauthorized', { status: 401 });
-    }
-
-    const doctor = await Doctor.findById(id).select('firstName lastName tenantId').lean() as any;
-    if (!doctor) {
       return new NextResponse('Unauthorized', { status: 401 });
     }
 
@@ -61,14 +50,7 @@ export async function GET(
     const sixMonthsAhead = new Date();
     sixMonthsAhead.setMonth(sixMonthsAhead.getMonth() + 6);
 
-    const appointments = await Appointment.find({
-      ...(doctor.tenantId ? { tenantId: doctor.tenantId } : {}),
-      doctor: new Types.ObjectId(id),
-      status: { $nin: ['cancelled'] },
-      appointmentDate: { $gte: sixMonthsAgo, $lte: sixMonthsAhead },
-    })
-      .populate('patient', 'firstName lastName')
-      .lean() as any[];
+    const appointments = (await doctorCalendarAppointments(doctor.tenantId, id, sixMonthsAgo, sixMonthsAhead)) as any[];
 
     const events = appointments.map((appt: any) => {
       const patient = appt.patient;

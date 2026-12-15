@@ -2,6 +2,7 @@ import 'server-only';
 import { z } from 'zod';
 import { zRecordKey } from '@/lib/api/validate';
 import { SHORTCUT_RE, type ClinicalTemplateDTO } from '@/lib/clinical-templates';
+import type { TemplateDoc } from '@/lib/data/clinical-templates';
 
 const text = (max: number) => z.string().max(max).optional();
 
@@ -59,31 +60,16 @@ export const updateTemplateSchema = z.object({
   medications: z.array(medication).max(30).optional(),
 });
 
-type TemplateRow = {
-  _id: { toString(): string };
-  kind: ClinicalTemplateDTO['kind'];
-  name: string;
-  specialty?: string;
-  shared?: boolean;
-  ownerId: { toString(): string } | { _id: { toString(): string }; name?: string };
-  shortcut?: string;
-  text?: string;
-  visit?: ClinicalTemplateDTO['visit'] & { physicalExam?: Record<string, string> | Map<string, string> };
-  medications?: ClinicalTemplateDTO['medications'];
-  usageCount?: number;
-  lastUsedAt?: Date;
-};
+type TemplateRow = TemplateDoc;
 
 /** The owner's id, whether or not `ownerId` was populated. */
 export function ownerIdOf(row: Pick<TemplateRow, 'ownerId'>): string {
-  const owner = row.ownerId as { _id?: { toString(): string } };
-  return owner?._id ? owner._id.toString() : row.ownerId.toString();
+  return row.ownerId._id;
 }
 
 export function toDTO(row: TemplateRow, userId: string, admin: boolean): ClinicalTemplateDTO {
-  const owner = row.ownerId as { name?: string };
+  const owner = row.ownerId;
   const mine = ownerIdOf(row) === userId;
-  const pe = row.visit?.physicalExam;
   return {
     _id: row._id.toString(),
     kind: row.kind,
@@ -95,15 +81,9 @@ export function toDTO(row: TemplateRow, userId: string, admin: boolean): Clinica
     ownerName: owner?.name,
     shortcut: row.shortcut || undefined,
     text: row.text,
-    visit: row.visit
-      ? { ...row.visit, physicalExam: pe instanceof Map ? Object.fromEntries(pe) : pe }
-      : undefined,
-    medications: row.medications,
+    visit: (row.visit ?? undefined) as ClinicalTemplateDTO['visit'],
+    medications: (row.medications ?? undefined) as ClinicalTemplateDTO['medications'],
     usageCount: row.usageCount ?? 0,
     lastUsedAt: row.lastUsedAt ? new Date(row.lastUsedAt).toISOString() : undefined,
   };
-}
-
-export function duplicateShortcut(error: unknown): boolean {
-  return (error as { code?: number })?.code === 11000;
 }

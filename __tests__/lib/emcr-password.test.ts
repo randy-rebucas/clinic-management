@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import bcrypt from 'bcryptjs';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/data/emcr-accounts', () => ({
   saveEmcrAccountPassword: vi.fn(),
   clearEmcrAccountPassword: vi.fn(),
@@ -18,7 +17,8 @@ vi.mock('@/app/api/patients/auth/shared', () => ({
   revokeAllPatientAccess: vi.fn(),
 }));
 
-import { Types } from 'mongoose';
+import { randomBytes } from 'crypto';
+const newHexId = () => randomBytes(12).toString('hex');
 import { clearEmcrAccountPassword, findEmcrAccountWithPassword, saveEmcrAccountPassword } from '@/lib/data/emcr-accounts';
 import { findAccountForSession } from '@/lib/emcr/account';
 import { replacePatientPasswords } from '@/lib/data/patient-auth';
@@ -36,16 +36,16 @@ import {
 } from '@/lib/emcr/password';
 
 const PHONE = '+639171234567';
-const CLINIC = new Types.ObjectId();
+const CLINIC = newHexId();
 /** The account write of setAccountPassword: [id, { hash, by, tenant }]. */
 const saved = (n = 0) => vi.mocked(saveEmcrAccountPassword).mock.calls[n] as [string, { hash: string; by: string; tenant: unknown }];
 /** The record write of replaceRecordPasswords: [ids, hash, { onlyTenant, clearTenant }]. */
 const replaced = () => vi.mocked(replacePatientPasswords).mock.calls[0] as [string[], string, { onlyTenant?: string | null; clearTenant: boolean }];
 
 describe('applyPatientPasswordChange', () => {
-  const ACCOUNT = new Types.ObjectId();
-  const OWN = new Types.ObjectId();
-  const SIBLING = new Types.ObjectId();
+  const ACCOUNT = newHexId();
+  const OWN = newHexId();
+  const SIBLING = newHexId();
   const session = { patientId: String(OWN) };
   const hasAccount = (extra: Record<string, unknown> = {}) =>
     vi.mocked(findAccountForSession).mockResolvedValue({ _id: ACCOUNT, passwordSetAt: new Date(), ...extra } as any);
@@ -114,7 +114,7 @@ describe('applyPatientPasswordChange', () => {
   });
 
   it("a clinic-scoped session cannot replace another clinic's password", async () => {
-    hasAccount({ passwordTenantId: new Types.ObjectId() });
+    hasAccount({ passwordTenantId: newHexId() });
     await applyPatientPasswordChange({ ...session, tid: String(CLINIC) }, 'brand-new-pw', { phoneProven: false });
     expect(saveEmcrAccountPassword).not.toHaveBeenCalled();
   });
@@ -146,7 +146,7 @@ describe('eMCR account passwords', () => {
   });
 
   it('a staff-set password must be changed; a user-set one need not', async () => {
-    const id = new Types.ObjectId();
+    const id = newHexId();
     await setAccountPassword(id, 'temp-pass-1', 'staff', CLINIC);
     expect(saved(0)[1].by).toBe('staff');
     await setAccountPassword(id, 'Mine-12345', 'user');
@@ -154,7 +154,7 @@ describe('eMCR account passwords', () => {
   });
 
   it("replacing a password ends the account's guardian sessions; so does cancelling a clinic password", async () => {
-    const id = new Types.ObjectId();
+    const id = newHexId();
     await setAccountPassword(id, 'Mine-12345', 'user');
     expect(revokeEmcrAccountSessions).toHaveBeenCalledWith(String(id));
     await cancelClinicPassword(id);
@@ -163,20 +163,20 @@ describe('eMCR account passwords', () => {
 
   it("a first password keeps the account's guardian sessions (older apps don't ask for a fresh pair)", async () => {
     vi.mocked(saveEmcrAccountPassword).mockResolvedValue(false);
-    await setAccountPassword(new Types.ObjectId(), 'Mine-12345', 'user');
+    await setAccountPassword(newHexId(), 'Mine-12345', 'user');
     expect(saveEmcrAccountPassword).toHaveBeenCalled();
     expect(revokeEmcrAccountSessions).not.toHaveBeenCalled();
   });
 
   it('a staff-set password is tied to its clinic, and refused without one', async () => {
-    const id = new Types.ObjectId();
+    const id = newHexId();
     await setAccountPassword(id, 'temp-pass-1', 'staff', CLINIC);
     expect(saved()[1].tenant).toBe(String(CLINIC));
     await expect(setAccountPassword(id, 'temp-pass-1', 'staff')).rejects.toThrow();
   });
 
   it('replacing a password lifts the clinic tie only after phone proof', async () => {
-    const id = new Types.ObjectId();
+    const id = newHexId();
     await setAccountPassword(id, 'Mine-12345', 'user');
     expect(saved(0)[1].tenant).toBe('keep');
     await setAccountPassword(id, 'Mine-12345', 'user', undefined, { phoneProven: true });
@@ -184,7 +184,7 @@ describe('eMCR account passwords', () => {
   });
 
   it('cancelling a clinic password removes it completely', async () => {
-    const id = new Types.ObjectId();
+    const id = newHexId();
     await cancelClinicPassword(id);
     expect(clearEmcrAccountPassword).toHaveBeenCalledWith(String(id));
   });

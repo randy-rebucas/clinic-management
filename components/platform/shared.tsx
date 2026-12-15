@@ -1,6 +1,6 @@
 import Link from 'next/link';
 import { LIFECYCLE_LABEL, type TenantLifecycle } from '@/lib/platform-metrics';
-import type { SupportStatus } from '@/models/SupportRequest';
+import type { SupportStatus } from '@/lib/data/support';
 import type { VoucherBatch } from '@/lib/data/emcr-vouchers';
 
 type VoucherBatchStatus = VoucherBatch['status'];

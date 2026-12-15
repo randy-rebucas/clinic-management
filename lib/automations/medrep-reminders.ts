@@ -1,10 +1,7 @@
 // Medical Representative Reminders
 // Rep inbox + push to the rep mobile app: upcoming visits and products about to expire.
 
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
-import Product from '@/models/Product';
+import { markProductsAlerted, markVisitsReminded, mutedRepUserIds, productsDueExpiryAlert, visitsDueReminder } from '@/lib/data/rep-field';
 import type { PushPayload } from '@/lib/push-notifications';
 import { notifyRep, type RepNotificationKind } from '@/lib/rep-notify';
 import { BATCH_LIMIT, errorMessage } from './shared';
@@ -20,8 +17,8 @@ export interface MedrepReminderResult {
   errors: string[];
 }
 
-type Visit = { _id: unknown; userId: unknown; clinicName: string; date: Date; time: string };
-type ExpiringProduct = { _id: unknown; userId: unknown; name: string; expiryDate: Date };
+type Visit = { _id: string; userId: string; clinicName: string; date: Date; time: string };
+type ExpiringProduct = { _id: string; userId: string; name: string; expiryDate: Date };
 
 function groupByUser<T extends { userId: unknown }>(rows: T[]): Map<string, T[]> {
   const groups = new Map<string, T[]>();
@@ -30,15 +27,6 @@ function groupByUser<T extends { userId: unknown }>(rows: T[]): Map<string, T[]>
     groups.set(key, [...(groups.get(key) ?? []), row]);
   }
   return groups;
-}
-
-/** Reps who switched push off in the app's settings. */
-async function mutedUserIds(userIds: string[]): Promise<Set<string>> {
-  if (!userIds.length) return new Set();
-  const muted = await MedicalRepresentative.find({ userId: { $in: userIds }, notificationsEnabled: false })
-    .select('userId')
-    .lean<Array<{ userId: unknown }>>();
-  return new Set(muted.map((r) => String(r.userId)));
 }
 
 /** One inbox record + push (muted reps get the record only). Returns whether a push went out. */
@@ -103,42 +91,24 @@ export function expiryAlertMessage(products: ExpiringProduct[]): PushPayload {
  */
 export async function processMedrepReminders(now: Date = new Date()): Promise<MedrepReminderResult> {
   const result: MedrepReminderResult = { success: true, visitReminders: 0, expiryAlerts: 0, errors: [] };
-  await connectDB();
 
   const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
 
   const [visits, products] = await Promise.all([
-    MedicalRepresentativeVisit.find({
-      status: 'scheduled',
-      date: { $gte: todayStart, $lte: new Date(now.getTime() + DAY_MS) },
-      reminderSentAt: null,
-    })
-      .select('userId clinicName date time')
-      .limit(BATCH_LIMIT)
-      .lean<Visit[]>(),
-    Product.find({
-      status: 'active',
-      expiryDate: { $gte: now, $lte: new Date(now.getTime() + PRODUCT_EXPIRY_WINDOW_DAYS * DAY_MS) },
-      expiryAlertSentAt: null,
-    })
-      .select('userId name expiryDate')
-      .limit(BATCH_LIMIT)
-      .lean<ExpiringProduct[]>(),
+    visitsDueReminder(todayStart, new Date(now.getTime() + DAY_MS), BATCH_LIMIT),
+    productsDueExpiryAlert(now, new Date(now.getTime() + PRODUCT_EXPIRY_WINDOW_DAYS * DAY_MS), BATCH_LIMIT),
   ]);
 
   const visitGroups = groupByUser(visits);
   const productGroups = groupByUser(products);
-  const muted = await mutedUserIds([...new Set([...visitGroups.keys(), ...productGroups.keys()])]);
+  const muted = await mutedRepUserIds([...new Set([...visitGroups.keys(), ...productGroups.keys()])]);
 
   for (const [userId, rows] of visitGroups) {
     try {
       if (await notifyBatch(userId, muted.has(userId), 'reminder', visitReminderMessage(rows, now), 'medrep-visit')) {
         result.visitReminders++;
       }
-      await MedicalRepresentativeVisit.updateMany(
-        { _id: { $in: rows.map((r) => r._id) } },
-        { $set: { reminderSentAt: now } }
-      );
+      await markVisitsReminded(rows.map((r) => r._id), now);
     } catch (error) {
       result.errors.push(`visits for ${userId}: ${errorMessage(error)}`);
     }
@@ -149,10 +119,7 @@ export async function processMedrepReminders(now: Date = new Date()): Promise<Me
       if (await notifyBatch(userId, muted.has(userId), 'expiry', expiryAlertMessage(rows), 'medrep-product-expiry')) {
         result.expiryAlerts++;
       }
-      await Product.updateMany(
-        { _id: { $in: rows.map((r) => r._id) } },
-        { $set: { expiryAlertSentAt: now } }
-      );
+      await markProductsAlerted(rows.map((r) => r._id), now);
     } catch (error) {
       result.errors.push(`products for ${userId}: ${errorMessage(error)}`);
     }

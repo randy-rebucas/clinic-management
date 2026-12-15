@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { Types } from 'mongoose';
 
 vi.mock('server-only', () => ({}));
 vi.mock('@/app/lib/dal', () => ({ verifySession: vi.fn() }));
@@ -10,9 +9,6 @@ import { getTenantContext } from '@/lib/tenant';
 import {
   requireTenantSession,
   isTenantSessionError,
-  tenantFilter,
-  patientTenantFilter,
-  isValidId,
 } from '@/lib/api/tenant-session';
 
 const TENANT_A = '507f1f77bcf86cd799439011';
@@ -60,8 +56,6 @@ describe('requireTenantSession', () => {
     expect(isTenantSessionError(res)).toBe(false);
     if (isTenantSessionError(res)) return;
     expect(res.tenantId).toBe(TENANT_A);
-    expect(res.tenantObjectId).toBeInstanceOf(Types.ObjectId);
-    expect(String(res.tenantObjectId)).toBe(TENANT_A);
   });
 
   it('succeeds on the root domain (no subdomain tenant)', async () => {
@@ -71,17 +65,3 @@ describe('requireTenantSession', () => {
   });
 });
 
-describe('tenant filter helpers', () => {
-  it('builds tenantId and tenantIds filters that override caller-supplied values', () => {
-    const f = tenantFilter(TENANT_A, { _id: 'x', tenantId: TENANT_B });
-    expect(String(f.tenantId)).toBe(TENANT_A);
-    const p = patientTenantFilter(TENANT_A, { tenantIds: TENANT_B });
-    expect(String(p.tenantIds)).toBe(TENANT_A);
-  });
-
-  it('validates ids', () => {
-    expect(isValidId(TENANT_A)).toBe(true);
-    expect(isValidId('nope')).toBe(false);
-    expect(isValidId({ $ne: null })).toBe(false);
-  });
-});

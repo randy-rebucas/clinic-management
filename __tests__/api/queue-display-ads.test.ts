@@ -17,7 +17,6 @@ vi.mock('@/lib/cloudinary', () => ({
   ownedUploadOptions: (o: { tenantSlug: string; tenantId: string }, type: string) => ({ folder: `myclinicsoft/${o.tenantSlug}/${type}`, tags: [`tenant_${o.tenantId}`] }),
 }));
 vi.mock('@/lib/tenant', () => ({ getTenantSubdomain: vi.fn(async () => 'sunrise-clinic') }));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/data/settings', () => ({ ensureSettings: vi.fn(), addDisplayAdFile: vi.fn() }));
 vi.mock('@/lib/storage-tracking', () => ({ checkStorageLimit: vi.fn() }));
 

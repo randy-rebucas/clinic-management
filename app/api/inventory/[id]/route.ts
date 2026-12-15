@@ -1,20 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import mongoose from 'mongoose';
-import InventoryItem from '@/models/Inventory';
-import Medicine from '@/models/Medicine';
-import User from '@/models/User';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter, isValidId, notFound } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
-import { inventoryUpdateSchema, medicinePopulate } from '../schema';
+import { inventoryUpdateSchema } from '../schema';
 import { applyStockChange } from '@/lib/inventory-stock';
+import { clinicMedicineExists, deleteItem, getInventoryItem, getInventoryRow, itemDoc, populateItems, SkuTakenError } from '@/lib/data/inventory';
 import { changedSentence, inventoryChanges, logInventoryChange, stockWords } from '../_lib/inventory-audit';
-
-function ensureModels() {
-  if (!mongoose.models.Medicine) void Medicine;
-  if (!mongoose.models.User) void User;
-}
 
 export async function GET(
   request: NextRequest,
@@ -30,15 +21,7 @@ export async function GET(
   if (!isValidId(id)) return notFound('Inventory item');
 
   try {
-    await connectDB();
-    ensureModels();
-
-    const item = await InventoryItem.findOne(tenantFilter(ctx.tenantId, { _id: id }))
-      .populate(medicinePopulate(tenantFilter(ctx.tenantId)))
-      .populate('lastRestockedBy', 'name')
-      .lean()
-      .exec();
-
+    const item = await getInventoryItem(ctx.tenantId, id);
     if (!item) return notFound('Inventory item');
 
     return NextResponse.json({ success: true, data: item });
@@ -70,12 +53,8 @@ export async function PUT(
   const { expiryDate, ...fields } = rest;
 
   try {
-    await connectDB();
-    ensureModels();
-
     if (fields.medicineId) {
-      const medicine = await Medicine.findOne(tenantFilter(ctx.tenantId, { _id: fields.medicineId })).select('_id').lean();
-      if (!medicine) {
+      if (!(await clinicMedicineExists(ctx.tenantId, fields.medicineId))) {
         return NextResponse.json(
           { success: false, error: 'Invalid medicine selected. Please select a medicine from this clinic.' },
           { status: 400 }
@@ -84,14 +63,13 @@ export async function PUT(
     }
 
     // The details too, so an edit can be logged with what it changed.
-    const current = await InventoryItem.findOne(tenantFilter(ctx.tenantId, { _id: id }))
-      .select('name category sku unit reorderLevel reorderQuantity unitCost supplier location expiryDate notes medicineId quantity')
-      .lean<{ quantity: number; expiryDate?: Date } & Record<string, any>>();
-    if (!current) return notFound('Inventory item');
+    const row = await getInventoryRow(ctx.tenantId, id);
+    if (!row) return notFound('Inventory item');
+    const current = itemDoc(row);
 
     const result = await applyStockChange({
-      filter: tenantFilter(ctx.tenantId, { _id: id }),
-      tenantId: ctx.tenantObjectId,
+      tenantId: ctx.tenantId,
+      itemId: row.id,
       current,
       input: { fields, expiryDate, delta, kind, reasonCode, reason, reference, batchExpiry, discardExpired },
       performedBy: ctx.session.userId,
@@ -115,7 +93,7 @@ export async function PUT(
     // in and out is the ledger's; neither is logged here.
     if (!restocking) {
       const sent = [...Object.keys(fields), ...(expiryDate !== undefined ? ['expiryDate'] : [])].filter((k) => k !== 'quantity');
-      const changes = sent.length ? await inventoryChanges(ctx.tenantId, current, item.toObject(), sent) : [];
+      const changes = sent.length ? await inventoryChanges(ctx.tenantId, current, item, sent) : [];
       if (changes.length) {
         await logInventoryChange(ctx, request, {
           action: 'update',
@@ -126,24 +104,16 @@ export async function PUT(
       }
     }
 
-    await item.populate(medicinePopulate(tenantFilter(ctx.tenantId)));
-    await item.populate('lastRestockedBy', 'name');
-
-    return NextResponse.json({ success: true, data: item });
+    const [data] = await populateItems(ctx.tenantId, [item]);
+    return NextResponse.json({ success: true, data });
   } catch (error: any) {
-    console.error('Error updating inventory item:', error);
-    if (error?.name === 'ValidationError') {
-      return NextResponse.json(
-        { success: false, error: 'Invalid inventory item data' },
-        { status: 400 }
-      );
-    }
-    if (error?.code === 11000) {
+    if (error instanceof SkuTakenError) {
       return NextResponse.json(
         { success: false, error: 'An inventory item with this SKU already exists' },
         { status: 409 }
       );
     }
+    console.error('Error updating inventory item:', error);
     return NextResponse.json(
       { success: false, error: 'Failed to update inventory item' },
       { status: 500 }
@@ -165,10 +135,9 @@ export async function DELETE(
   if (!isValidId(id)) return notFound('Inventory item');
 
   try {
-    await connectDB();
-
-    const item = await InventoryItem.findOneAndDelete(tenantFilter(ctx.tenantId, { _id: id }));
-    if (!item) return notFound('Inventory item');
+    const row = await deleteItem(ctx.tenantId, id);
+    if (!row) return notFound('Inventory item');
+    const item = itemDoc(row);
 
     // The item's ledger can't be opened once it is gone, so the stock it held is kept here.
     await logInventoryChange(ctx, request, {

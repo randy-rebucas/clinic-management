@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/data/patient-family', () => ({ getFamilyRecord: vi.fn(), familyGroupRecords: vi.fn() }));
 vi.mock('@/lib/data/patient-auth', () => ({ loginGroupRecords: vi.fn().mockResolvedValue([]) }));
 vi.mock('@/app/lib/dal', () => ({ verifyPatientSession: vi.fn() }));

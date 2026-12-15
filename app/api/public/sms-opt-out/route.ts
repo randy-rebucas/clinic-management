@@ -4,6 +4,7 @@ import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { maskPhone } from '@/lib/phone';
 import { readSmsOptOutToken } from '@/lib/sms-opt-out-link';
 import { setSmsPreference } from '@/lib/sms-preferences';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * POST /api/public/sms-opt-out  { token }
@@ -14,7 +15,7 @@ export async function POST(request: NextRequest) {
   const limited = await applyRateLimit(request, rateLimiters.public);
   if (limited) return limited;
 
-  const body = await request.json().catch(() => null);
+  const body = await readJson(request).catch(() => null);
   const link = readSmsOptOutToken(body?.token);
   if (!link) return NextResponse.json({ success: false, error: 'This link doesn’t work any more.' }, { status: 400 });
 

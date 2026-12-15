@@ -1,9 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
-import PlatformAnnouncement from '@/models/PlatformAnnouncement';
+import { activeClinicIds } from '@/lib/data/chat';
+import { createAnnouncement, setAnnouncementReach } from '@/lib/data/support';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 import { requirePlatformApi, isPlatformError } from '@/lib/platform-auth';
 import { notifyStaff } from '@/lib/notify';
@@ -34,26 +32,21 @@ export async function POST(request: NextRequest) {
   if (isValidationError(parsed)) return parsed;
   const b = parsed.data;
 
-  await connectDB();
-  const filter: Record<string, unknown> = { status: 'active' };
-  if (b.tenantIds.length) filter._id = { $in: b.tenantIds.map((id) => new Types.ObjectId(id)) };
-  const tenants = await Tenant.find(filter).select('_id').limit(MAX_CLINICS + 1).lean<{ _id: Types.ObjectId }[]>();
+  const tenants = await activeClinicIds(b.tenantIds, MAX_CLINICS + 1);
   if (!tenants.length) return NextResponse.json({ success: false, error: 'No active clinic matches.' }, { status: 400 });
   if (tenants.length > MAX_CLINICS) {
     return NextResponse.json({ success: false, error: `One announcement can reach ${MAX_CLINICS} clinics. Choose clinics.` }, { status: 400 });
   }
 
   // The record first, so each notification can carry its id (read counts on the Notify page).
-  const doc = await PlatformAnnouncement.create({
+  const id = await createAnnouncement({
     title: b.title,
     message: b.message,
     priority: b.priority,
     audience: b.audience,
-    tenantIds: b.tenantIds.map((id) => new Types.ObjectId(id)),
+    tenantIds: b.tenantIds,
     actionUrl: b.actionUrl,
     sentByEmail: admin.email,
-    clinics: 0,
-    recipients: 0,
   });
 
   let recipients = 0;
@@ -61,7 +54,7 @@ export async function POST(request: NextRequest) {
   try {
     for (const t of tenants) {
       const r = await notifyStaff({
-        tenantId: String(t._id),
+        tenantId: t,
         audience: b.audience === 'admins' ? { roles: ['admin', 'owner'] } : { allStaff: true },
         type: 'announcement',
         title: b.title,
@@ -71,15 +64,15 @@ export async function POST(request: NextRequest) {
         sender: { kind: 'platform', name: 'MyClinicSoft' },
         // An everyday note to every staff member stays in the app; anything flagged is pushed.
         push: b.priority !== 'normal' || b.audience === 'admins',
-        metadata: { platformAnnouncement: true, announcementId: String(doc._id) },
+        metadata: { platformAnnouncement: true, announcementId: id },
       });
       recipients += r.recipients;
       if (r.recipients) clinics++;
     }
   } finally {
     // Also after a failure part-way, so the record says how far it got.
-    await PlatformAnnouncement.updateOne({ _id: doc._id }, { $set: { clinics, recipients } });
+    await setAnnouncementReach(id, clinics, recipients);
   }
 
-  return NextResponse.json({ success: true, data: { id: String(doc._id), clinics, recipients } }, { status: 201 });
+  return NextResponse.json({ success: true, data: { id, clinics, recipients } }, { status: 201 });
 }

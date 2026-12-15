@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import SupportRequestModel from '@/models/SupportRequest';
+import { ownsSupportRequest } from '@/lib/data/support';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { addSupportReply, ReplySchema } from '@/lib/support';
-import { requireRepSession, isRepSessionError } from '../../../_lib/rep-session';
+import { requireRepSession, isRepSessionError, repOwner } from '../../../_lib/rep-session';
 
 /**
  * POST /api/medical-representatives/support/:id/replies
@@ -22,9 +21,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (isValidationError(parsed)) return parsed;
 
   try {
-    await connectDB();
     // Only the rep's own request: addSupportReply itself checks nothing but the id.
-    const own = await SupportRequestModel.exists({ _id: id, ...rep.ownerFilter });
+    const own = await ownsSupportRequest(id, repOwner(rep));
     if (!own) return notFound('Support request');
 
     const result = await addSupportReply({

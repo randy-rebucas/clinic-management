@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { getOwnRepDoc, getOwnRepRow, updateRep } from '@/lib/data/reps';
 import { requireRepSession, isRepSessionError, repOwnProfile } from '../_lib/rep-session';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * PUT /api/medical-representatives/notifications
@@ -14,7 +14,7 @@ export async function PUT(request: NextRequest) {
 
     let body;
     try {
-      body = await request.json();
+      body = await readJson(request);
     } catch {
       return NextResponse.json(
         { success: false, error: 'Invalid request body' },
@@ -22,11 +22,7 @@ export async function PUT(request: NextRequest) {
       );
     }
 
-    await connectDB();
-
-    const repFilter: Record<string, unknown> = { userId: rep.userObjectId };
-    if (rep.ownerFilter.tenantId) repFilter.tenantIds = rep.ownerFilter.tenantId;
-    const medicalRep = await MedicalRepresentative.findOne(repFilter);
+    const medicalRep = await getOwnRepRow(rep.owner);
 
     if (!medicalRep) {
       return NextResponse.json(
@@ -35,16 +31,13 @@ export async function PUT(request: NextRequest) {
       );
     }
 
-    if (typeof body?.notificationsEnabled === 'boolean') {
-      medicalRep.notificationsEnabled = body.notificationsEnabled;
-    }
-    if (typeof body?.emailNotifications === 'boolean') {
-      medicalRep.emailNotifications = body.emailNotifications;
-    }
+    await updateRep(medicalRep.id, {
+      notificationsEnabled: typeof body?.notificationsEnabled === 'boolean' ? body.notificationsEnabled : undefined,
+      emailNotifications: typeof body?.emailNotifications === 'boolean' ? body.emailNotifications : undefined,
+    });
 
-    await medicalRep.save();
-
-    const result = repOwnProfile(medicalRep);
+    const doc = await getOwnRepDoc(rep.owner);
+    const result = doc ? repOwnProfile(doc) : null;
 
     return NextResponse.json({
       success: true,

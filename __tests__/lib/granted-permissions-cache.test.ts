@@ -1,15 +1,15 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { newId } from '@/lib/db/ids';
 
 vi.mock('server-only', () => ({}));
 vi.mock('@/lib/data/roles', () => ({ listGrantedPermissions: vi.fn() }));
 vi.mock('@/app/lib/dal', () => ({ verifySession: vi.fn() }));
 vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
 
-import { Types } from 'mongoose';
 import { listGrantedPermissions } from '@/lib/data/roles';
 import { forgetGrantedPermissions, hasPermission } from '@/app/lib/auth-helpers';
 
-const id = () => String(new Types.ObjectId());
+const id = () => String(newId());
 const TENANT_A = id();
 const TENANT_B = id();
 const USER = id();

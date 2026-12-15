@@ -1,11 +1,9 @@
 // Automatic Inventory Reordering Automation
 // Auto-creates purchase orders when stock hits reorder point or expiry is approaching
 
-import connectDB from '@/lib/mongodb';
-import Inventory from '@/models/Inventory';
+import { reorderCandidates } from '@/lib/data/inventory';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
-import { Types } from 'mongoose';
 import {
   forEachTenant,
   automationEnabled,
@@ -15,9 +13,10 @@ import {
   BATCH_LIMIT,
   type AutomationTenant,
 } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface ReorderRequest {
-  inventoryId: Types.ObjectId;
+  inventoryId: string;
   inventoryItem: any;
   quantity: number;
   reason: 'low-stock' | 'expiring-soon' | 'out-of-stock';
@@ -134,7 +133,7 @@ function generateReorderRequest(item: any): ReorderRequest | null {
  */
 async function sendReorderNotification(
   requests: ReorderRequest[],
-  tenantId: Types.ObjectId
+  tenantId: IdLike
 ): Promise<{ sent: boolean; error?: string }> {
   try {
     const urgent = requests.filter(r => r.priority === 'urgent');
@@ -224,28 +223,10 @@ async function processTenant(tenant: AutomationTenant): Promise<ReorderResult> {
   const settings = await getSettings(tenant.tenantId);
   if (!automationEnabled(settings, 'autoInventoryReordering')) return out;
 
-  const tenantId = tenant.tenantObjectId;
+  const tenantId = tenant.tenantId;
   const ninetyDaysFromNow = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000);
 
-  const [lowStockItems, expiringItems] = await Promise.all([
-    Inventory.find({
-      tenantId,
-      $or: [{ status: { $in: ['low-stock', 'out-of-stock'] } }, { quantity: { $lte: 0 } }],
-    })
-      .limit(BATCH_LIMIT)
-      .lean(),
-    Inventory.find({
-      tenantId,
-      expiryDate: { $exists: true, $lte: ninetyDaysFromNow, $gte: new Date() },
-      quantity: { $gt: 0 },
-    })
-      .limit(BATCH_LIMIT)
-      .lean(),
-  ]);
-
-  const byId = new Map<string, any>();
-  for (const item of [...lowStockItems, ...expiringItems] as any[]) byId.set(String(item._id), item);
-  const allItems = Array.from(byId.values());
+  const allItems = await reorderCandidates(tenant.tenantId, ninetyDaysFromNow, BATCH_LIMIT);
 
   const requests: ReorderRequest[] = [];
   for (const item of allItems) {
@@ -276,10 +257,9 @@ async function processTenant(tenant: AutomationTenant): Promise<ReorderResult> {
  * Without a tenantId every active tenant is processed.
  */
 export async function processInventoryReordering(
-  tenantId?: string | Types.ObjectId
+  tenantId?: string | IdLike
 ): Promise<ReorderResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoInventoryReordering' });
     const total = emptyResult();
     total.success = runs.every((r) => r.success);

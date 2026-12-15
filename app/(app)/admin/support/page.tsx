@@ -1,10 +1,8 @@
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
-import { Types } from 'mongoose';
 import { requireAdmin } from '@/app/lib/auth-helpers';
 import { verifySession } from '@/app/lib/dal';
-import connectDB from '@/lib/mongodb';
-import SupportRequest from '@/models/SupportRequest';
+import { clinicSupportRequests } from '@/lib/data/support';
 import { supportReference } from '@/lib/platform-console';
 import NewSupportRequest from '@/components/admin/NewSupportRequest';
 import { SupportStatusBadge, ago } from '@/components/platform/shared';
@@ -16,12 +14,7 @@ export default async function AdminSupportPage() {
   const session = await verifySession();
   if (!session?.tenantId) redirect('/login');
 
-  await connectDB();
-  const rows = await SupportRequest.find({ tenantId: new Types.ObjectId(session.tenantId) })
-    .select('subject status lastReplyBy lastActivityAt createdAt')
-    .sort({ lastActivityAt: -1, createdAt: -1 })
-    .limit(50)
-    .lean<any[]>();
+  const rows = await clinicSupportRequests(session.tenantId, 50);
 
   return (
     <div className="mx-auto max-w-4xl space-y-8">
@@ -34,7 +27,7 @@ export default async function AdminSupportPage() {
         <h2 id="yours" className="text-sm font-semibold text-gray-900">Your clinic&rsquo;s requests</h2>
         <ul className="mt-3 divide-y divide-gray-100 rounded-lg border border-gray-200 bg-white">
           {rows.map((r) => {
-            const id = String(r._id);
+            const id = r.id;
             const answered = r.lastReplyBy === 'platform' && (r.status === 'open' || r.status === 'in-progress');
             return (
               <li key={id} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3">

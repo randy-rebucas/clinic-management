@@ -619,3 +619,30 @@ export async function userNames(ids: string[], db: DbOrTx = getDb()): Promise<Ma
   const rows = await db.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, valid));
   return new Map(rows.filter((r) => r.name).map((r) => [r.id, r.name as string]));
 }
+
+/**
+ * Active accounts of this clinic holding one of these role names (the clinic's own role or a
+ * system one), up to 200, as { _id, name, email }. Automations use it to reach admins and others.
+ */
+export async function tenantStaffByRole(
+  tenantId: string,
+  roleNames: string[],
+  db: DbOrTx = getDb()
+): Promise<{ _id: string; name: string; email: string }[]> {
+  if (!roleNames.length || !isHexId(tenantId.toLowerCase())) return [];
+  const rows = await db
+    .select({ id: users.id, name: users.name, email: users.email })
+    .from(users)
+    .innerJoin(roles, eq(roles.id, users.roleId))
+    .where(
+      and(
+        eq(users.tenantId, tenantId.toLowerCase()),
+        eq(users.status, 'active'),
+        inArray(roles.name, roleNames as (typeof roles.$inferSelect)['name'][]),
+        or(eq(roles.tenantId, tenantId.toLowerCase()), isNull(roles.tenantId))
+      )
+    )
+    .orderBy(asc(users.id))
+    .limit(200);
+  return rows.map((r) => ({ _id: r.id, name: r.name, email: r.email }));
+}

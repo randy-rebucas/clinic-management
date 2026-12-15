@@ -1,7 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 
 import { coveredRange, RECORDS_SECTION_LIMIT } from '@/lib/medical-records';
 import { isDownloadable, patientRequestStatus } from '@/lib/document-requests';

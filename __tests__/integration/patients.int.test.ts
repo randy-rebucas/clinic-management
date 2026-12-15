@@ -14,6 +14,7 @@ import {
   visits,
 } from '@/lib/db/schema';
 import {
+  broadcastAudience,
   countClinicPatients,
   createClinicPatient,
   getClinicPatient,
@@ -281,5 +282,25 @@ describe('removing a patient', () => {
     expect((await removeClinicPatient(t, id)).outcome).toBe('in-use');
     expect(await getClinicPatient(t, id)).not.toBeNull();
     expect(await links(id)).toEqual([[t, 0]]);
+  });
+});
+
+describe('broadcast audience', () => {
+  it('takes the clinic’s active patients, filtered by city and insurance', async () => {
+    const a = await tenant('alpha');
+    const b = await tenant('beta');
+    const cebu = await seedPatient([a], { addressCity: 'Cebu City' });
+    const insured = await seedPatient([a], { addressCity: 'Manila', identifiersPhilHealth: '12-345678901-2' });
+    const otherId = await seedPatient([a], { addressCity: 'Cebu', identifiersOther: { hmo: 'Maxicare' } });
+    await seedPatient([a], { addressCity: 'Cebu', active: false });
+    await seedPatient([b], { addressCity: 'Cebu' });
+
+    const ids = async (f: { city?: string; hasInsurance?: boolean }, limit = 10) => (await broadcastAudience(a, f, limit)).map((p) => p._id).sort();
+    expect(await ids({})).toEqual([cebu, insured, otherId].sort());
+    expect(await ids({ city: 'cebu' })).toEqual([cebu, otherId].sort());
+    expect(await ids({ hasInsurance: true })).toEqual([insured, otherId].sort());
+    expect(await ids({ city: 'cebu', hasInsurance: true })).toEqual([otherId]);
+    expect(await ids({ city: '%' })).toEqual([]);
+    expect(await ids({}, 2)).toHaveLength(2);
   });
 });

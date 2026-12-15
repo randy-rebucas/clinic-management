@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Queue from '@/models/Queue';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { Types } from 'mongoose';
-import { requireTenantSession, isTenantSessionError, isValidId, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
+import { mergeQueueVitals, queueDoc } from '@/lib/data/queue';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { vitalsSchema } from '@/lib/visit-schema';
 
@@ -23,7 +21,6 @@ export async function PATCH(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) {
       return NextResponse.json({ success: false, error: 'Invalid queue ID' }, { status: 400 });
@@ -32,32 +29,22 @@ export async function PATCH(
     const parsed = await parseBody(request, vitalsBodySchema);
     if (isValidationError(parsed)) return parsed;
 
-    const filter = tenantFilter(ctx.tenantId, { _id: new Types.ObjectId(id) });
-    const currentQueue = await Queue.findOne(filter).select('vitals').lean() as any;
-    if (!currentQueue) {
+    // Merged in one statement: existing fields are kept, new ones added or updated.
+    const updated = await mergeQueueVitals(ctx.tenantId, id, parsed.data.vitals);
+    if (!updated) {
       return NextResponse.json(
         { success: false, error: 'Queue entry not found' },
         { status: 404 }
       );
     }
-
-    // Merge vitals - preserve existing fields and add/update new ones
-    const mergedVitals = { ...(currentQueue.vitals || {}), ...parsed.data.vitals };
-
-    const updatedDoc = await Queue.findOneAndUpdate(filter, { $set: { vitals: mergedVitals } }, { new: true, lean: true });
-    if (!updatedDoc) {
-      return NextResponse.json(
-        { success: false, error: 'Queue entry not found' },
-        { status: 404 }
-      );
-    }
+    const updatedDoc = queueDoc(updated);
 
     return NextResponse.json({
       success: true,
       data: updatedDoc,
       message: 'Vital signs recorded successfully'
     });
-  } catch (error: any) {
+  } catch (error) {
     console.error('Error updating vitals:', error);
     return NextResponse.json(
       { success: false, error: 'Failed to update vital signs' },

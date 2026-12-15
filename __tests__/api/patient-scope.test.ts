@@ -1,18 +1,15 @@
 import { describe, it, expect } from 'vitest';
-import { Types } from 'mongoose';
 import {
   memberTenantIds,
   parsePagination,
-  resolveTenantFilter,
+  resolveTenantScope,
   scopedTenantIds,
   sessionTenantId,
-  tenantScopeFilter,
 } from '@/app/api/patients/me/_lib/patient-scope';
 
 const A = '507f1f77bcf86cd799439011';
 const B = '507f1f77bcf86cd799439022';
 const C = '507f1f77bcf86cd799439033';
-const oid = (s: string) => new Types.ObjectId(s);
 
 describe('patient clinic scope', () => {
   it('reads tid only when it is a valid ObjectId string', () => {
@@ -25,24 +22,19 @@ describe('patient clinic scope', () => {
   it("without tid: the patient's clinics, or unrestricted for a legacy patient", () => {
     expect(scopedTenantIds([A, B], {})).toEqual([A, B]);
     expect(scopedTenantIds([], {})).toBeNull();
-    expect(tenantScopeFilter([], {})).toEqual({});
   });
 
-  it("with tid: intersects the patient's clinics with the session's clinic (keeping stored values)", () => {
-    const stored = [oid(A), oid(B)];
-    const scope = scopedTenantIds(stored, { tid: B });
-    expect(scope).toEqual([stored[1]]);
-    expect(scope![0]).toBe(stored[1]);
-    expect(tenantScopeFilter(stored, { tid: B })).toEqual({ tenantId: { $in: [stored[1]] } });
+  it("with tid: intersects the patient's clinics with the session's clinic", () => {
+    expect(scopedTenantIds([A, B], { tid: B })).toEqual([B]);
+    expect(scopedTenantIds([A.toUpperCase(), B], { tid: A.toUpperCase() })).toEqual([A]);
   });
 
   it("with tid outside the patient's clinics: nothing in scope (matches no records)", () => {
     expect(scopedTenantIds([A], { tid: C })).toEqual([]);
-    expect(tenantScopeFilter([A], { tid: C })).toEqual({ tenantId: { $in: [] } });
   });
 
   it('with tid and a legacy patient (no clinic list): the session clinic only', () => {
-    expect(scopedTenantIds([], { tid: C })!.map(String)).toEqual([C]);
+    expect(scopedTenantIds([], { tid: C })).toEqual([C]);
   });
 
   it('memberTenantIds is strict: never unrestricted, never adds the session clinic', () => {
@@ -53,42 +45,42 @@ describe('patient clinic scope', () => {
   });
 });
 
-describe('resolveTenantFilter (tenantId query param)', () => {
+describe('resolveTenantScope (tenantId query param)', () => {
   it('no param: the whole scope', () => {
-    const r = resolveTenantFilter([A, B], {}, null);
-    expect(r.ok && r.filter).toEqual({ tenantId: { $in: [A, B] } });
+    const r = resolveTenantScope([A, B], {}, null);
+    expect(r.ok && r.scope).toEqual([A, B]);
   });
 
   it('malformed tenantId → 400', async () => {
     for (const bad of ['xyz', '123', 'aaaaaaaaaaaa', `${A}0`]) {
-      const r = resolveTenantFilter([A], {}, bad);
+      const r = resolveTenantScope([A], {}, bad);
       expect(r.ok).toBe(false);
       if (!r.ok) expect(r.response.status).toBe(400);
     }
   });
 
   it('tenantId outside the patient clinics → 403', () => {
-    const r = resolveTenantFilter([A], {}, B);
+    const r = resolveTenantScope([A], {}, B);
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.response.status).toBe(403);
   });
 
   it("tenantId of the patient's other clinic, on a session bound to one clinic → 403", () => {
-    const r = resolveTenantFilter([A, B], { tid: A }, B);
+    const r = resolveTenantScope([A, B], { tid: A }, B);
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.response.status).toBe(403);
   });
 
   it('tenantId inside scope narrows to that clinic', () => {
-    const r = resolveTenantFilter([A, B], {}, B);
-    expect(r.ok && r.filter).toEqual({ tenantId: B });
-    const bound = resolveTenantFilter([A, B], { tid: B }, B);
-    expect(bound.ok && bound.filter).toEqual({ tenantId: B });
+    const r = resolveTenantScope([A, B], {}, B);
+    expect(r.ok && r.scope).toEqual([B]);
+    const bound = resolveTenantScope([A, B], { tid: B }, B);
+    expect(bound.ok && bound.scope).toEqual([B]);
   });
 
   it('legacy unrestricted patient: a valid tenantId narrows (as before)', () => {
-    const r = resolveTenantFilter([], {}, A);
-    expect(r.ok && String((r.filter as any).tenantId)).toBe(A);
+    const r = resolveTenantScope([], {}, A);
+    expect(r.ok && r.scope).toEqual([A]);
   });
 });
 

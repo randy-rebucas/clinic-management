@@ -1,5 +1,4 @@
 import { redirect } from 'next/navigation';
-import connectDB from '@/lib/mongodb';
 import { verifySession } from '@/app/lib/dal';
 import { denyPage, getPermissionChecker } from '@/app/lib/auth-helpers';
 import { canSeeDoctorActivity, myDoctorProfileId } from '@/lib/doctor-access';
@@ -28,7 +27,6 @@ export async function loadDoctorPermissions(required: 'read' | 'write' | 'update
   const can = await getPermissionChecker(session);
   if (!can('doctors', required)) await denyPage(session, 'doctors', required, required === 'read' ? '/dashboard?error=access_denied' : '/doctors?error=access_denied');
 
-  await connectDB();
   const myDoctorId = session.tenantId ? await myDoctorProfileId(session.tenantId, session.userId) : null;
   return {
     canAdd: can('doctors', 'write'),

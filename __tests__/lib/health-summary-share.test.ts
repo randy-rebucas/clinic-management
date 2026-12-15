@@ -1,18 +1,22 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import { Types } from 'mongoose';
+import { randomBytes } from 'crypto';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), info: vi.fn() } }));
 vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn(), recordPatientRefused: vi.fn() }));
 vi.mock('@/lib/middleware/rate-limit', () => ({
   consumeRateLimit: vi.fn(async () => ({ allowed: true })),
   getClientIp: vi.fn(() => '203.0.113.7'),
 }));
-vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn() } }));
-vi.mock('@/models/HealthSummaryShareLink', () => ({
-  default: { countDocuments: vi.fn(), create: vi.fn(), find: vi.fn(), findOne: vi.fn(), findOneAndUpdate: vi.fn(), updateOne: vi.fn() },
+vi.mock('@/lib/data/patients', () => ({ getPatientRecord: vi.fn() }));
+vi.mock('@/lib/data/share-links', () => ({
+  countLiveShareLinks: vi.fn(),
+  insertShareLink: vi.fn(),
+  listShareLinksSince: vi.fn(),
+  noteShareLinkOpened: vi.fn(),
+  revokeOwnShareLink: vi.fn(),
+  shareLinkByTokenHash: vi.fn(),
 }));
 vi.mock('@/lib/patient-family', () => ({ familyAccess: vi.fn() }));
 vi.mock('@/lib/emcr/account', () => ({ accountAccess: vi.fn() }));
@@ -21,8 +25,8 @@ vi.mock('@/app/api/patients/me/_lib/linked-records', () => ({
 }));
 vi.mock('@/lib/health-summary-pdf', () => ({ renderHealthSummaryPdf: vi.fn() }));
 
-import HealthSummaryShareLink from '@/models/HealthSummaryShareLink';
-import Patient from '@/models/Patient';
+import * as shareData from '@/lib/data/share-links';
+import { getPatientRecord } from '@/lib/data/patients';
 import { createAuditLog } from '@/lib/audit';
 import { consumeRateLimit } from '@/lib/middleware/rate-limit';
 import { familyAccess } from '@/lib/patient-family';
@@ -45,24 +49,25 @@ import {
 } from '@/lib/health-summary-share';
 import { GET as openShare } from '@/app/api/share/[token]/route';
 
-const PATIENT = new Types.ObjectId();
-const PARENT = new Types.ObjectId();
-const ACCOUNT = new Types.ObjectId();
-const CLINIC_A = new Types.ObjectId();
-const CLINIC_B = new Types.ObjectId();
+const hexId = () => randomBytes(12).toString('hex');
+const PATIENT = hexId();
+const PARENT = hexId();
+const ACCOUNT = hexId();
+const CLINIC_A = hexId();
+const CLINIC_B = hexId();
 const NOW = new Date('2026-10-30T00:00:00Z');
 const DAY = 86_400_000;
 
-const lean = (value: unknown) => ({ lean: vi.fn().mockResolvedValue(value) });
-const selectLean = (value: unknown) => ({ select: vi.fn().mockReturnValue(lean(value)) });
 
 function link(overrides: Partial<ShareLinkLean> = {}): ShareLinkLean {
   return {
-    _id: new Types.ObjectId(),
+    _id: hexId(),
     patient: PATIENT,
     label: 'Dr. Santos, cardiology',
     expiresAt: new Date(NOW.getTime() + DAY),
+    revokedAt: null,
     accessCount: 0,
+    lastAccessedAt: null,
     createdAt: new Date(NOW.getTime() - DAY),
     ...overrides,
   };
@@ -92,7 +97,7 @@ describe('share tokens', () => {
   it('rejects malformed tokens without a lookup', async () => {
     for (const bad of ['', 'short', 'x'.repeat(44), 'a.b', 42, null]) expect(isWellFormedShareToken(bad)).toBe(false);
     expect(await resolveShareLink('../../etc', NOW)).toEqual({ ok: false, reason: 'invalid' });
-    expect(HealthSummaryShareLink.findOne).not.toHaveBeenCalled();
+    expect(shareData.shareLinkByTokenHash).not.toHaveBeenCalled();
   });
 });
 
@@ -129,61 +134,64 @@ describe('status', () => {
 
 describe('createShareLink', () => {
   beforeEach(() => {
-    vi.mocked(HealthSummaryShareLink.create).mockImplementation((async (doc: any) => ({ toObject: () => ({ _id: new Types.ObjectId(), createdAt: NOW, ...doc }) })) as any);
+    vi.mocked(shareData.insertShareLink).mockImplementation(async (v) => ({
+      _id: hexId(),
+      patient: v.patientId,
+      expiresAt: v.expiresAt,
+      revokedAt: null,
+      accessCount: 0,
+      lastAccessedAt: null,
+      createdAt: NOW,
+    }));
   });
 
   it('stores the hash, the session scope and the chosen expiry', async () => {
-    vi.mocked(HealthSummaryShareLink.countDocuments).mockResolvedValue(0 as any);
-    const result = await createShareLink({ patientId: String(PATIENT), tid: String(CLINIC_A) }, { duration: '30d', label: 'Dr. S' }, NOW);
+    vi.mocked(shareData.countLiveShareLinks).mockResolvedValue(0);
+    const result = await createShareLink({ patientId: PATIENT, tid: CLINIC_A }, { duration: '30d', label: 'Dr. S' }, NOW);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    const doc = vi.mocked(HealthSummaryShareLink.create).mock.calls[0][0] as any;
+    const doc = vi.mocked(shareData.insertShareLink).mock.calls[0][0];
     expect(doc.tokenHash).toBe(hashShareToken(result.token));
     expect(JSON.stringify(doc)).not.toContain(result.token);
-    expect(String(doc.tid)).toBe(String(CLINIC_A));
+    expect(doc.tid).toBe(CLINIC_A);
+    expect(doc.label).toBe('Dr. S');
     expect(doc.expiresAt.getTime()).toBe(NOW.getTime() + 30 * DAY);
-    expect(doc.sharedBy).toBeUndefined();
-    expect(doc.account).toBeUndefined();
+    expect(doc.sharedById).toBeNull();
+    expect(doc.accountId).toBeNull();
   });
 
   it('records the sharer when made for a family member', async () => {
-    vi.mocked(HealthSummaryShareLink.countDocuments).mockResolvedValue(0 as any);
-    await createShareLink({ patientId: String(PATIENT), guardianId: String(PARENT), acc: String(ACCOUNT) }, { duration: '24h' }, NOW);
-    const doc = vi.mocked(HealthSummaryShareLink.create).mock.calls[0][0] as any;
-    expect(String(doc.patient)).toBe(String(PATIENT));
-    expect(String(doc.sharedBy)).toBe(String(PARENT));
-    expect(String(doc.account)).toBe(String(ACCOUNT));
+    vi.mocked(shareData.countLiveShareLinks).mockResolvedValue(0);
+    await createShareLink({ patientId: PATIENT, guardianId: PARENT, acc: ACCOUNT }, { duration: '24h' }, NOW);
+    const doc = vi.mocked(shareData.insertShareLink).mock.calls[0][0];
+    expect(doc.patientId).toBe(PATIENT);
+    expect(doc.sharedById).toBe(PARENT);
+    expect(doc.accountId).toBe(ACCOUNT);
   });
 
   it('caps live links per patient', async () => {
-    vi.mocked(HealthSummaryShareLink.countDocuments).mockResolvedValue(MAX_ACTIVE_SHARE_LINKS as any);
-    expect(await createShareLink({ patientId: String(PATIENT) }, { duration: '24h' }, NOW)).toEqual({ ok: false, reason: 'limit' });
-    expect(HealthSummaryShareLink.create).not.toHaveBeenCalled();
-    expect(HealthSummaryShareLink.countDocuments).toHaveBeenCalledWith({ patient: PATIENT, revokedAt: null, expiresAt: { $gt: NOW } });
+    vi.mocked(shareData.countLiveShareLinks).mockResolvedValue(MAX_ACTIVE_SHARE_LINKS);
+    expect(await createShareLink({ patientId: PATIENT }, { duration: '24h' }, NOW)).toEqual({ ok: false, reason: 'limit' });
+    expect(shareData.insertShareLink).not.toHaveBeenCalled();
+    expect(shareData.countLiveShareLinks).toHaveBeenCalledWith(PATIENT, NOW);
   });
 });
 
 describe('revokeShareLink', () => {
-  const chain = (value: unknown) => ({ select: vi.fn().mockReturnValue(lean(value)) });
-
   it('revokes only the patient’s own link', async () => {
     const row = link({ revokedAt: NOW });
-    vi.mocked(HealthSummaryShareLink.findOneAndUpdate).mockReturnValue(chain(row) as any);
-    expect(await revokeShareLink(String(PATIENT), String(row._id), NOW)).toEqual({ link: row, changed: true });
-    expect(HealthSummaryShareLink.findOneAndUpdate).toHaveBeenCalledWith(
-      { _id: row._id, patient: PATIENT, revokedAt: null },
-      { $set: { revokedAt: NOW } },
-      { new: true }
-    );
+    vi.mocked(shareData.revokeOwnShareLink).mockResolvedValue({ link: row, changed: true });
+    expect(await revokeShareLink(PATIENT, row._id, NOW)).toEqual({ link: row, changed: true });
+    expect(shareData.revokeOwnShareLink).toHaveBeenCalledWith(PATIENT, row._id, NOW);
   });
 
   it('is a no-op twice and 404 for someone else’s link', async () => {
     const row = link({ revokedAt: NOW });
-    vi.mocked(HealthSummaryShareLink.findOneAndUpdate).mockReturnValue(chain(null) as any);
-    vi.mocked(HealthSummaryShareLink.findOne).mockReturnValueOnce(chain(row) as any).mockReturnValueOnce(chain(null) as any);
-    expect(await revokeShareLink(String(PATIENT), String(row._id), NOW)).toEqual({ link: row, changed: false });
-    expect(await revokeShareLink(String(PATIENT), String(new Types.ObjectId()), NOW)).toBeNull();
-    expect(await revokeShareLink(String(PATIENT), 'nope', NOW)).toBeNull();
+    vi.mocked(shareData.revokeOwnShareLink).mockResolvedValueOnce({ link: row, changed: false }).mockResolvedValueOnce(null);
+    expect(await revokeShareLink(PATIENT, row._id, NOW)).toEqual({ link: row, changed: false });
+    expect(await revokeShareLink(PATIENT, hexId(), NOW)).toBeNull();
+    expect(await revokeShareLink(PATIENT, 'nope', NOW)).toBeNull();
+    expect(shareData.revokeOwnShareLink).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -191,60 +199,60 @@ describe('resolveShareLink', () => {
   const token = generateShareToken();
 
   it('looks up by hash and refuses revoked and expired links', async () => {
-    vi.mocked(HealthSummaryShareLink.findOne).mockReturnValueOnce(lean(null) as any);
+    vi.mocked(shareData.shareLinkByTokenHash).mockResolvedValueOnce(null);
     expect(await resolveShareLink(token, NOW)).toEqual({ ok: false, reason: 'invalid' });
-    expect(HealthSummaryShareLink.findOne).toHaveBeenCalledWith({ tokenHash: hashShareToken(token) });
+    expect(shareData.shareLinkByTokenHash).toHaveBeenCalledWith(hashShareToken(token));
 
-    vi.mocked(HealthSummaryShareLink.findOne).mockReturnValueOnce(lean(link({ revokedAt: NOW })) as any);
+    vi.mocked(shareData.shareLinkByTokenHash).mockResolvedValueOnce(link({ revokedAt: NOW }));
     expect(await resolveShareLink(token, NOW)).toEqual({ ok: false, reason: 'revoked' });
 
-    vi.mocked(HealthSummaryShareLink.findOne).mockReturnValueOnce(lean(link({ expiresAt: new Date(NOW.getTime() - 1) })) as any);
+    vi.mocked(shareData.shareLinkByTokenHash).mockResolvedValueOnce(link({ expiresAt: new Date(NOW.getTime() - 1) }));
     expect(await resolveShareLink(token, NOW)).toEqual({ ok: false, reason: 'expired' });
   });
 
   it('keeps the clinic scope of the session that shared it', async () => {
-    vi.mocked(HealthSummaryShareLink.findOne).mockReturnValueOnce(lean(link({ tid: CLINIC_A })) as any);
-    expect(await resolveShareLink(token, NOW)).toMatchObject({ ok: true, patientId: String(PATIENT), tid: String(CLINIC_A) });
-    vi.mocked(HealthSummaryShareLink.findOne).mockReturnValueOnce(lean(link()) as any);
+    vi.mocked(shareData.shareLinkByTokenHash).mockResolvedValueOnce(link({ tid: CLINIC_A }));
+    expect(await resolveShareLink(token, NOW)).toMatchObject({ ok: true, patientId: PATIENT, tid: CLINIC_A });
+    vi.mocked(shareData.shareLinkByTokenHash).mockResolvedValueOnce(link());
     const open = await resolveShareLink(token, NOW);
     expect(open.ok && open.tid).toBeFalsy();
   });
 
   it('ends a family member’s link once the sharer no longer manages them', async () => {
-    vi.mocked(HealthSummaryShareLink.findOne).mockReturnValue(lean(link({ sharedBy: PARENT })) as any);
+    vi.mocked(shareData.shareLinkByTokenHash).mockResolvedValue(link({ sharedBy: PARENT }));
     vi.mocked(familyAccess).mockResolvedValueOnce(null);
     expect(await resolveShareLink(token, NOW)).toEqual({ ok: false, reason: 'ended' });
 
     vi.mocked(familyAccess).mockResolvedValueOnce({});
     expect(await resolveShareLink(token, NOW)).toMatchObject({ ok: true });
-    expect(familyAccess).toHaveBeenCalledWith(String(PARENT), String(PATIENT));
+    expect(familyAccess).toHaveBeenCalledWith(PARENT, PATIENT);
   });
 
   it('narrows to a staff-made family link’s clinic', async () => {
-    vi.mocked(HealthSummaryShareLink.findOne).mockReturnValueOnce(lean(link({ account: ACCOUNT })) as any);
-    vi.mocked(accountAccess).mockResolvedValueOnce({ tid: String(CLINIC_B) });
-    expect(await resolveShareLink(token, NOW)).toMatchObject({ ok: true, tid: String(CLINIC_B) });
+    vi.mocked(shareData.shareLinkByTokenHash).mockResolvedValueOnce(link({ account: ACCOUNT }));
+    vi.mocked(accountAccess).mockResolvedValueOnce({ tid: CLINIC_B });
+    expect(await resolveShareLink(token, NOW)).toMatchObject({ ok: true, tid: CLINIC_B });
 
-    vi.mocked(HealthSummaryShareLink.findOne).mockReturnValueOnce(lean(link({ account: ACCOUNT, tid: CLINIC_A })) as any);
-    vi.mocked(accountAccess).mockResolvedValueOnce({ tid: String(CLINIC_B) });
+    vi.mocked(shareData.shareLinkByTokenHash).mockResolvedValueOnce(link({ account: ACCOUNT, tid: CLINIC_A }));
+    vi.mocked(accountAccess).mockResolvedValueOnce({ tid: CLINIC_B });
     expect(await resolveShareLink(token, NOW)).toEqual({ ok: false, reason: 'ended' });
   });
 });
 
 describe('audit', () => {
   it('logs creation once per clinic in scope, with the IP', async () => {
-    vi.mocked(Patient.findById).mockReturnValue(selectLean({ _id: PATIENT, tenantIds: [CLINIC_A, CLINIC_B] }) as any);
+    vi.mocked(getPatientRecord).mockResolvedValue({ _id: PATIENT, tenantIds: [CLINIC_A, CLINIC_B] } as any);
     await logShareLinkEvent({
       event: 'created',
       link: link({ tid: CLINIC_A }),
-      session: { patientId: String(PATIENT), email: 'p@x.y' },
+      session: { patientId: PATIENT, email: 'p@x.y' },
       request: new NextRequest('http://localhost/api/patients/me/share-links', { method: 'POST' }),
     });
     expect(createAuditLog).toHaveBeenCalledTimes(1);
     expect(vi.mocked(createAuditLog).mock.calls[0][0]).toMatchObject({
       tenantId: CLINIC_A,
       action: 'data_export',
-      dataSubject: String(PATIENT),
+      dataSubject: PATIENT,
       ipAddress: '203.0.113.7',
       isSensitive: true,
     });
@@ -257,11 +265,11 @@ describe('GET /api/share/:token', () => {
   it('serves the PDF privately, counts the open and audits it per clinic', async () => {
     // The route reads the clock itself; keep the fixture link inside its validity window.
     const row = link({ tid: CLINIC_A, expiresAt: new Date(Date.now() + DAY) });
-    vi.mocked(HealthSummaryShareLink.findOne).mockReturnValue(lean(row) as any);
+    vi.mocked(shareData.shareLinkByTokenHash).mockResolvedValue(row);
     vi.mocked(renderHealthSummaryPdf).mockResolvedValue({
       pdf: new Uint8Array([37, 80, 68, 70]),
       filename: 'Health-summary.pdf',
-      summary: { clinics: [{ tenantId: String(CLINIC_A), name: 'A', patientCode: null }] } as any,
+      summary: { clinics: [{ tenantId: CLINIC_A, name: 'A', patientCode: null }] } as any,
     });
 
     const res = await open(generateShareToken());
@@ -269,18 +277,18 @@ describe('GET /api/share/:token', () => {
     expect(res.headers.get('content-type')).toBe('application/pdf');
     expect(res.headers.get('cache-control')).toContain('no-store');
     expect(res.headers.get('x-robots-tag')).toContain('noindex');
-    expect(renderHealthSummaryPdf).toHaveBeenCalledWith(String(PATIENT), String(CLINIC_A));
-    expect(HealthSummaryShareLink.updateOne).toHaveBeenCalledWith({ _id: row._id }, { $inc: { accessCount: 1 }, $set: { lastAccessedAt: expect.any(Date) } });
-    expect(createAuditLog).toHaveBeenCalledWith(expect.objectContaining({ tenantId: String(CLINIC_A), action: 'download', ipAddress: '203.0.113.7' }));
+    expect(renderHealthSummaryPdf).toHaveBeenCalledWith(PATIENT, CLINIC_A);
+    expect(shareData.noteShareLinkOpened).toHaveBeenCalledWith(row._id, expect.any(Date));
+    expect(createAuditLog).toHaveBeenCalledWith(expect.objectContaining({ tenantId: CLINIC_A, action: 'download', ipAddress: '203.0.113.7' }));
   });
 
   it('410 for a revoked link, without rendering or counting', async () => {
-    vi.mocked(HealthSummaryShareLink.findOne).mockReturnValue(lean(link({ revokedAt: new Date(Date.now() - 1000) })) as any);
+    vi.mocked(shareData.shareLinkByTokenHash).mockResolvedValue(link({ revokedAt: new Date(Date.now() - 1000) }));
     const res = await open(generateShareToken());
     expect(res.status).toBe(410);
     expect(res.headers.get('x-robots-tag')).toContain('noindex');
     expect(renderHealthSummaryPdf).not.toHaveBeenCalled();
-    expect(HealthSummaryShareLink.updateOne).not.toHaveBeenCalled();
+    expect(shareData.noteShareLinkOpened).not.toHaveBeenCalled();
   });
 
   it('404 for an unknown link and 429 when rate limited', async () => {

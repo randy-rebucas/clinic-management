@@ -13,6 +13,7 @@ import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { normalizePhone } from '@/lib/phone';
 import { birthDay, firstNameMatches, normalizeName } from '@/lib/emcr/claim';
 import { sendSignInInstructions } from '@/lib/emcr/notify';
+import { readJson } from '@/lib/api/validate';
 
 const RequestSchema = z
   .object({
@@ -45,7 +46,7 @@ export async function POST(request: NextRequest) {
 
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request format' }, { status: 400 });
   }

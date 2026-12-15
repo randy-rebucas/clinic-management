@@ -1,4 +1,4 @@
-import type { NotificationPriority } from '@/models/Notification';
+import type { NotificationPriority } from '@/lib/db/schema';
 
 /**
  * Whether a push should interrupt someone right now. Only the interruption is held: the

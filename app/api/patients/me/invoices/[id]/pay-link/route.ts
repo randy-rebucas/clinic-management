@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import Invoice from '@/models/Invoice';
+import { patientInvoice } from '@/lib/data/patient-app-records';
+import { selectPaths } from '@/lib/data/patient-app';
 import logger from '@/lib/logger';
 import { createAuditLog } from '@/lib/audit';
 import { getSettings } from '@/lib/settings';
@@ -19,10 +20,12 @@ async function loadOffer(
   const ctx = await ownedRecordContext(request, id, 'Invoice');
   if (isOwnedRecordError(ctx)) return ctx;
 
-  const invoice = await Invoice.findOne(ctx.filter)
-    .select('tenantId patient invoiceNumber status total outstandingBalance professionalFeeDoctor paymentClaims.status payLinks.createdAt')
-    .lean<any>();
-  if (!invoice) return recordNotFound('Invoice');
+  const found = await patientInvoice(ctx.scope, ctx.id);
+  if (!found) return recordNotFound('Invoice');
+  const invoice = selectPaths(
+    found,
+    'tenantId patient invoiceNumber status total outstandingBalance professionalFeeDoctor paymentClaims.status payLinks.createdAt'
+  );
 
   const settled = payOnlineOffer(invoice, { currency: 'PHP', providers: [] });
   if (settled.code === 'REFUNDED' || settled.code === 'NOTHING_OWED') return { ctx, invoice, offer: settled };

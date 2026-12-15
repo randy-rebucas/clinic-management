@@ -1,6 +1,5 @@
 import 'server-only';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { repsByVerifiedPhone } from '@/lib/data/reps';
 import { phoneVariants } from '@/app/api/patients/auth/shared';
 
 /** How long a texted sign-in code works (lib/otp's fixed lifetime). */
@@ -12,10 +11,8 @@ export { OTP_EXPIRY_MINUTES as REP_LOGIN_CODE_MINUTES } from '@/lib/otp';
  * there must not hand a stranger the account. At most two are read: two means "ambiguous".
  */
 export async function findRepsByVerifiedPhone(phone: string) {
-  await connectDB();
-  return MedicalRepresentative.find({ phone: { $in: phoneVariants(phone) }, phoneVerifiedAt: { $type: 'date' } })
-    .select('_id userId email firstName lastName company status isActivated paymentStatus')
-    .limit(2);
+  const rows = await repsByVerifiedPhone(phoneVariants(phone), 2);
+  return rows.map((r) => ({ ...r, _id: r.id }));
 }
 
 export function repLoginCodeMessage(code: string, minutes: number): string {

@@ -1,6 +1,5 @@
 import { NextResponse } from 'next/server';
-import mongoose from 'mongoose';
-import connectDB from '@/lib/mongodb';
+import { pingDatabase } from '@/lib/data/install-reset';
 import { isFeatureEnabled } from '@/lib/env-validation';
 import { verifySession } from '@/app/lib/dal';
 import { isAdmin } from '@/app/lib/auth-helpers';
@@ -33,8 +32,8 @@ export function livenessResponse(extra: Record<string, unknown> = {}) {
 async function checkDatabase(): Promise<{ connected: boolean; failed: boolean; responseTimeMs: number }> {
   const start = Date.now();
   try {
-    await connectDB();
-    return { connected: mongoose.connection.readyState === 1, failed: false, responseTimeMs: Date.now() - start };
+    await pingDatabase();
+    return { connected: true, failed: false, responseTimeMs: Date.now() - start };
   } catch (error) {
     console.error('Health check: database connection failed', error);
     return { connected: false, failed: true, responseTimeMs: Date.now() - start };
@@ -45,7 +44,7 @@ export async function readinessResponse(request: Request, extra: Record<string, 
   const startTime = Date.now();
   const db = await checkDatabase();
   const services = {
-    mongodb: !!process.env.MONGODB_URI && db.connected,
+    postgres: !!process.env.DATABASE_URL && db.connected,
     sessionSecret: !!process.env.SESSION_SECRET,
   };
   const allReady = Object.values(services).every(Boolean);
@@ -66,7 +65,7 @@ export async function fullHealthResponse(request: Request, extra: Record<string,
   const startTime = Date.now();
   const db = await checkDatabase();
   const sessionConfigured = !!process.env.SESSION_SECRET;
-  const allHealthy = db.connected && !!process.env.MONGODB_URI && sessionConfigured;
+  const allHealthy = db.connected && !!process.env.DATABASE_URL && sessionConfigured;
   const detailed = await canSeeHealthDetails(request);
 
   const body: Record<string, unknown> = {
@@ -84,7 +83,7 @@ export async function fullHealthResponse(request: Request, extra: Record<string,
         responseTime: `${db.responseTimeMs}ms`,
       },
       services: {
-        mongodb: { configured: !!process.env.MONGODB_URI, status: db.connected ? 'available' : 'unavailable' },
+        postgres: { configured: !!process.env.DATABASE_URL, status: db.connected ? 'available' : 'unavailable' },
         session: flag(sessionConfigured),
         encryption: flag(!!process.env.ENCRYPTION_KEY),
         sms: flag(isFeatureEnabled('sms')),

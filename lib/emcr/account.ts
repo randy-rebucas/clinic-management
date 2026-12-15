@@ -1,5 +1,4 @@
 import 'server-only';
-import { Types } from 'mongoose';
 import { isHexId } from '@/lib/db/ids';
 import {
   emcrAccountsManaging,
@@ -46,7 +45,7 @@ export function accountDependentActive(
 export async function activeAccountDependents(
   account: Pick<EmcrAccountLean, 'dependents'>,
   now = new Date()
-): Promise<{ link: EmcrDependent; recordIds: Types.ObjectId[] }[]> {
+): Promise<{ link: EmcrDependent; recordIds: string[] }[]> {
   const links = account.dependents ?? [];
   if (!links.length) return [];
   const records = await activeFamilyRecords(links.map((d) => d.patientId));
@@ -142,12 +141,12 @@ export async function ensureAccountForSession(
  */
 export async function accountManagerRecordIds(
   patientId: string,
-  tenantId?: string | Types.ObjectId | null
-): Promise<Types.ObjectId[]> {
+  tenantId?: string | null
+): Promise<string[]> {
   const ids = await personRecordIds(patientId);
   if (!ids.length) return [];
   const accounts = await emcrAccountsManaging(ids, 20);
-  const out = new Map<string, Types.ObjectId>();
+  const out = new Map<string, string>();
   for (const account of accounts) {
     const dependents = await activeAccountDependents(account);
     // A staff-approved link only hears about its own clinic.
@@ -213,6 +212,7 @@ export async function listAccountDependents(
     return [
       {
         id: String(main._id),
+        recordIds: mine.map((r) => String(r._id)),
         firstName: main.firstName,
         lastName: main.lastName,
         dateOfBirth: main.dateOfBirth ? new Date(main.dateOfBirth).toISOString().slice(0, 10) : null,

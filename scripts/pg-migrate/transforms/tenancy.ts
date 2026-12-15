@@ -91,7 +91,8 @@ export const userTransform: Transform = {
       accountantProfileId: oid(d.accountantProfile),
       medicalRepresentativeProfileId: oid(d.medicalRepresentativeProfile),
       medicalTechnologistProfileId: oid(d.medicalTechnologistProfile),
-      status: str(d.status) ?? 'active',
+      // Older accounts were switched off with isActive: false, which sign-in still honoured.
+      status: d.isActive === false && (str(d.status) ?? 'active') === 'active' ? 'inactive' : str(d.status) ?? 'active',
       lastLogin: date(d.lastLogin),
       totpSecret: str(d.totpSecret),
       totpEnabled: d.totpEnabled === true,

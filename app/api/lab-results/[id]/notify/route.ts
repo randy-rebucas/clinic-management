@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import LabResult from '@/models/LabResult';
+import { getLab, markLabNotified } from '@/lib/data/lab-results';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { sendSMS, smsSent } from '@/lib/sms';
 import { sendEmail, generateLabResultEmail } from '@/lib/email';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { normalizePhone } from '@/lib/phone';
 import { isLabRole } from '@/lib/lab-results';
+import { readJson } from '@/lib/api/validate';
 
 export async function POST(
   request: NextRequest,
@@ -14,7 +14,7 @@ export async function POST(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'lab-results', 'update');
   if (permissionCheck) return permissionCheck;
@@ -24,17 +24,14 @@ export async function POST(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Lab result');
 
-    const body = await request.json().catch(() => ({}));
+    const body = await readJson(request).catch(() => ({}));
     const notificationMethod: 'email' | 'sms' | 'both' =
       body?.method === 'sms' || body?.method === 'both' ? body.method : 'email';
 
-    const labResult = await LabResult.findOne(tenantFilter(tenantId, { _id: id }))
-      .populate({ path: 'patient', select: 'firstName lastName email phone', match: { tenantIds: tenantObjectId } })
-      .populate({ path: 'visit', select: 'visitCode date', match: { tenantId: tenantObjectId } });
+    const labResult = await getLab(tenantId, id, { populate: { patientFields: ['firstName', 'lastName', 'email', 'phone'], users: [] } });
 
     if (!labResult) return notFound('Lab result');
 
@@ -101,10 +98,7 @@ export async function POST(
     const sent = results.emailSent || results.smsSent;
     // Only a message that actually went out is recorded; a failed attempt must not read as "patient told".
     if (sent) {
-      labResult.notificationSent = true;
-      labResult.notificationSentAt = new Date();
-      labResult.notificationMethod = results.emailSent && results.smsSent ? 'both' : results.smsSent ? 'sms' : 'email';
-      await labResult.save();
+      await markLabNotified(tenantId, labResult._id, results.emailSent && results.smsSent ? 'both' : results.smsSent ? 'sms' : 'email');
     }
 
     // The patient app already lists the result (its feed is built from lab results); push it to
@@ -115,7 +109,7 @@ export async function POST(
         String(patient._id),
         // Never the test name: it shows on the lock screen and goes through Apple/Google.
         { title: 'Lab result available', body: 'A new lab result is ready to view in the app.', tag: `lab-result-${labResult._id}` },
-        { tenantId: tenantObjectId }
+        { tenantId }
       );
     } catch (error: any) {
       console.error('Lab result push failed:', error);

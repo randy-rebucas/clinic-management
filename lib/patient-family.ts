@@ -1,5 +1,4 @@
 import 'server-only';
-import { Types } from 'mongoose';
 import { normalizePhone } from '@/lib/phone';
 import { phoneVariants } from '@/app/api/patients/auth/shared';
 import { linkedRecords } from '@/app/api/patients/me/_lib/linked-records';
@@ -31,8 +30,7 @@ import {
  * - `clinic`: staff link the two records at the front desk, after checking consent in person.
  *   Needed for adults (elderly parents) and for children registered under another number.
  *
- * Storage is Postgres (lib/data/patient-family.ts). personRecordIds and guardianRecordIds still
- * return ObjectIds for their Mongo-side callers; see linkedRecords.
+ * Storage is Postgres (lib/data/patient-family.ts). Ids are lowercase 24-hex strings.
  */
 
 export const ADULT_AGE = 18;
@@ -42,16 +40,18 @@ const CACHE_TTL_MS = 30 * 1000;
 export const FAMILY_RELATIONSHIPS = ['child', 'parent', 'spouse', 'sibling', 'grandparent', 'grandchild', 'other'] as const;
 
 export type GuardianEntry = {
-  patient: Types.ObjectId;
+  patient: string;
   relationship?: string;
   source: 'phone' | 'clinic';
-  tenantId?: Types.ObjectId;
+  tenantId?: string;
   addedAt?: Date;
 };
 
 export type FamilyMember = {
   /** The dependent's record id: what the app sends as `X-Patient-Profile`. */
   id: string;
+  /** Every record of this person in view, `id` included: a push may name any of them. */
+  recordIds: string[];
   firstName: string;
   lastName: string;
   dateOfBirth: string | null;
@@ -90,11 +90,9 @@ export function guardianshipActive(entry: Pick<GuardianEntry, 'source'>, depende
   return entry.source === 'clinic' || (entry.source === 'phone' && isMinor(dependentDob, now));
 }
 
-const oid = (id: unknown) => new Types.ObjectId(String(id));
-
 /** Every record id of the person `patientId` belongs to (their own plus phone-linked ones). */
-export async function personRecordIds(patientId: unknown): Promise<Types.ObjectId[]> {
-  const patient = await getFamilyRecord(String(patientId));
+export async function personRecordIds(patientId: unknown): Promise<string[]> {
+  const patient = await getFamilyRecord(String(patientId).toLowerCase());
   if (!patient) return [];
   return (await linkedRecords(patient)).patientIds;
 }
@@ -192,7 +190,7 @@ export async function listDependents(
 
   const records = await recordsGuardedBy(guardianIds, MAX_DEPENDENTS * 3, tenant);
 
-  const people = new Map<string, { record: FamilyRecord; entry: GuardianLink; tenantIds: string[] }>();
+  const people = new Map<string, { record: FamilyRecord; entry: GuardianLink; recordIds: string[]; tenantIds: string[] }>();
   for (const record of records) {
     const entry = record.guardians.find(
       (g) => guardianKeys.has(g.patient) && guardianshipActive(g, record.dateOfBirth, now) && linkInScope(g, tenant)
@@ -201,21 +199,23 @@ export async function listDependents(
     const personKey = String(record.accountId ?? record._id);
     const existing = people.get(personKey);
     if (existing) {
+      existing.recordIds.push(String(record._id));
       existing.tenantIds.push(...record.tenantIds);
       // A staff link outlives a phone link; show the stronger one.
       if (existing.entry.source === 'phone' && entry.source === 'clinic') existing.entry = entry;
     } else {
-      people.set(personKey, { record, entry, tenantIds: [...record.tenantIds] });
+      people.set(personKey, { record, entry, recordIds: [String(record._id)], tenantIds: [...record.tenantIds] });
     }
   }
 
   const names = await clinicDisplayNames([...people.values()].flatMap((p) => p.tenantIds));
   return [...people.values()]
     .slice(0, MAX_DEPENDENTS)
-    .map(({ record, entry, tenantIds }) => {
+    .map(({ record, entry, recordIds, tenantIds }) => {
       const adult = adulthoodDate(record.dateOfBirth);
       return {
         id: String(record._id),
+        recordIds,
         firstName: record.firstName,
         lastName: record.lastName,
         dateOfBirth: record.dateOfBirth ? new Date(record.dateOfBirth).toISOString().slice(0, 10) : null,
@@ -240,7 +240,7 @@ function suggestionKey(record: { firstName: string; dateOfBirth?: Date }): strin
  * Records of one child at several clinics (same first name and birth date) come back as one
  * suggestion. Only first name, last initial and birth year are shown before the guardian adds them.
  */
-async function phoneMinorRecords(guardian: FamilyRecord, guardianIds: Types.ObjectId[], now: Date, tenant?: string) {
+async function phoneMinorRecords(guardian: FamilyRecord, guardianIds: string[], now: Date, tenant?: string) {
   if (!guardian.phone || !normalizePhone(guardian.phone)) return [];
   const candidates = await recordsOnPhone(phoneVariants(guardian.phone), guardianIds, MAX_DEPENDENTS * 3, tenant);
   return candidates.filter((c) => isMinor(c.dateOfBirth, now));
@@ -362,8 +362,8 @@ export async function guardianRecordIds(
   dependentId: unknown,
   tenantId?: unknown,
   now = new Date()
-): Promise<Types.ObjectId[]> {
-  const dependent = await getFamilyRecord(String(dependentId));
+): Promise<string[]> {
+  const dependent = await getFamilyRecord(String(dependentId).toLowerCase());
   if (!dependent) return [];
   const records = await dependentRecords(dependent);
 
@@ -377,5 +377,5 @@ export async function guardianRecordIds(
     r.guardians.filter((g) => guardianshipActive(g, r.dateOfBirth ?? dependent.dateOfBirth, now) && inScope(g, r)).map((g) => g.patient)
   );
   if (!direct.length) return [];
-  return (await guardianSignInRecordIds(direct, 100)).map(oid);
+  return guardianSignInRecordIds(direct, 100);
 }

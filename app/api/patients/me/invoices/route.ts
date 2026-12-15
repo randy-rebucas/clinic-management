@@ -1,53 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import { recordPatientRefused } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Invoice from '@/models/Invoice';
+import { patientInvoicePage, patientOutstandingSummary } from '@/lib/data/patient-app-records';
+import { selectPaths } from '@/lib/data/patient-app';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
-import { parsePagination, resolveTenantFilter } from '../_lib/patient-scope';
+import { parsePagination, resolveTenantScope } from '../_lib/patient-scope';
+import { activeSessionPatient } from '../_lib/owned-record';
 import { linkedRecords } from '../_lib/linked-records';
-import { OPEN_INVOICE_STATUSES, PATIENT_INVOICE_SELECT } from '../_lib/invoice-fields';
+import { PATIENT_INVOICE_SELECT } from '../_lib/invoice-fields';
 
 const INVOICE_STATUSES = ['unpaid', 'partial', 'paid', 'refunded'];
-
-/** An id as an ObjectId: aggregate() does not cast filter values the way find() does. */
-function objectId(id: unknown): unknown {
-  return typeof id === 'string' && Types.ObjectId.isValid(id) ? new Types.ObjectId(id) : id;
-}
-
-function castIds(value: unknown): unknown {
-  if (value && typeof value === 'object' && '$in' in value && Array.isArray((value as { $in: unknown[] }).$in)) {
-    return { $in: (value as { $in: unknown[] }).$in.map(objectId) };
-  }
-  return objectId(value);
-}
-
-/**
- * Outstanding balance across every open invoice, summed in the database instead of loading each
- * one. Same rule as invoiceBalance() for unpaid/partial invoices: total - payments, floored at 0.
- */
-async function outstandingSummary(filter: Record<string, unknown>): Promise<{ outstandingBalance: number; unpaidCount: number }> {
-  const match: Record<string, unknown> = { ...filter, status: { $in: OPEN_INVOICE_STATUSES } };
-  if (match.patient !== undefined) match.patient = castIds(match.patient);
-  if (match.tenantId !== undefined) match.tenantId = castIds(match.tenantId);
-  const [row] = await Invoice.aggregate<{ outstandingBalance: number; unpaidCount: number }>([
-    { $match: match },
-    {
-      $group: {
-        _id: null,
-        outstandingBalance: {
-          $sum: {
-            $max: [0, { $subtract: [{ $ifNull: ['$total', 0] }, { $sum: { $ifNull: ['$payments.amount', []] } }] }],
-          },
-        },
-        unpaidCount: { $sum: 1 },
-      },
-    },
-  ]);
-  return { outstandingBalance: row?.outstandingBalance ?? 0, unpaidCount: row?.unpaidCount ?? 0 };
-}
 
 /**
  * GET /api/patients/me/invoices
@@ -61,16 +22,8 @@ export async function GET(request: NextRequest) {
   if (!session) return patientAuthError(request);
 
   try {
-    await connectDB();
-
-    const patient = await Patient.findById(session.patientId).select('active email tenantIds accountId').lean();
-    if (!patient) {
-      return NextResponse.json({ success: false, error: 'Patient not found.' }, { status: 404 });
-    }
-    if ((patient as any).active === false) {
-      await recordPatientRefused(patient as any, request, 'access');
-      return NextResponse.json({ success: false, error: 'Account is inactive.' }, { status: 403 });
-    }
+    const patient = await activeSessionPatient(request, session);
+    if (patient instanceof NextResponse) return patient;
 
     const searchParams = request.nextUrl.searchParams;
     const { page, limit, skip } = parsePagination(searchParams, { defaultLimit: 10, maxLimit: 50 });
@@ -80,28 +33,17 @@ export async function GET(request: NextRequest) {
     }
 
     // This person's records at every clinic (one per clinic when linked by phone).
-    const linked = await linkedRecords(patient as any);
-    const tenant = resolveTenantFilter(linked.tenantIds, session, searchParams.get('tenantId'));
+    const linked = await linkedRecords(patient);
+    const tenant = resolveTenantScope(linked.tenantIds, session, searchParams.get('tenantId'));
     if (!tenant.ok) return tenant.response;
 
-    const baseQuery: any = { patient: { $in: linked.patientIds }, ...tenant.filter };
-
-    const invoiceQuery = { ...baseQuery };
-    if (statusFilter) {
-      invoiceQuery.status = statusFilter;
-    }
-
-    const [invoices, total, summary] = await Promise.all([
-      Invoice.find(invoiceQuery)
-        .select(PATIENT_INVOICE_SELECT)
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      Invoice.countDocuments(invoiceQuery),
+    const scope = { patientIds: linked.patientIds, tenantIds: tenant.scope };
+    const [{ docs, total }, summary] = await Promise.all([
+      patientInvoicePage(scope, { skip, limit, status: statusFilter }),
       // Always the outstanding balance across all unpaid/partial invoices, whatever the filter.
-      outstandingSummary(baseQuery),
+      patientOutstandingSummary(scope),
     ]);
+    const invoices = docs.map((d) => selectPaths(d, PATIENT_INVOICE_SELECT));
 
     return NextResponse.json({
       success: true,

@@ -2,12 +2,10 @@
 // Automatically collects patient feedback after visits
 
 import { randomBytes } from 'crypto';
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
+import { claimFeedbackRequest, feedbackVisit, visitsAwaitingFeedback } from '@/lib/data/automations';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
-import { Types } from 'mongoose';
 import {
   forEachTenant,
   automationEnabled,
@@ -18,10 +16,11 @@ import {
   BATCH_LIMIT,
   type AutomationTenant,
 } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface FeedbackCollectionOptions {
-  visitId: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId;
+  visitId: string | IdLike;
+  tenantId?: string | IdLike;
   sendSMS?: boolean;
   sendEmail?: boolean;
 }
@@ -38,21 +37,17 @@ export async function sendFeedbackRequest(options: FeedbackCollectionOptions): P
   error?: string;
 }> {
   try {
-    await connectDB();
-
     if (!options.tenantId) {
       return { success: false, sent: false, error: 'Tenant is required' };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
+    const tenantId = String(options.tenantId).toLowerCase();
 
-    const settings = await getSettings(tenantId.toString());
+    const settings = await getSettings(tenantId);
     if (!automationEnabled(settings, 'autoFeedbackCollection')) {
       return { success: true, sent: false };
     }
 
-    const visit = await Visit.findOne({ _id: options.visitId, tenantId })
-      .populate('patient', 'firstName lastName email phone')
-      .populate('provider', 'name');
+    const visit = await feedbackVisit(tenantId, String(options.visitId));
 
     if (!visit) {
       return { success: false, sent: false, error: 'Visit not found' };
@@ -62,18 +57,14 @@ export async function sendFeedbackRequest(options: FeedbackCollectionOptions): P
       return { success: true, sent: false };
     }
 
-    const patient = visit.patient as any;
+    const patient = visit.patient;
     if (!patient) {
       return { success: false, sent: false, error: 'Patient not found' };
     }
 
     // Claim the visit before sending so concurrent/rerun jobs can't send twice.
-    let token = (visit as any).feedbackToken as string | undefined;
-    const claim = await Visit.updateOne(
-      { _id: visit._id, tenantId, feedbackRequested: { $ne: true } },
-      { $set: { feedbackRequested: true, ...(token ? {} : { feedbackToken: (token = randomBytes(24).toString('hex')) }) } }
-    );
-    if (claim.modifiedCount === 0) {
+    const token = await claimFeedbackRequest(tenantId, visit._id, randomBytes(24).toString('hex'));
+    if (!token) {
       return { success: true, sent: false };
     }
 
@@ -141,25 +132,21 @@ async function processTenant(tenant: AutomationTenant): Promise<FeedbackResult> 
   if (!automationEnabled(settings, 'autoFeedbackCollection')) return out;
 
   const now = Date.now();
-  const visits = await Visit.find({
-    tenantId: tenant.tenantObjectId,
-    status: 'closed',
-    date: {
-      $gte: new Date(now - MAX_VISIT_AGE_DAYS * 24 * 60 * 60 * 1000),
-      $lte: new Date(now - 24 * 60 * 60 * 1000),
-    },
-    feedbackRequested: { $ne: true },
-  })
-    .select('_id')
-    .limit(BATCH_LIMIT)
-    .lean();
+  const visits = (
+    await visitsAwaitingFeedback(
+      tenant.tenantId,
+      new Date(now - MAX_VISIT_AGE_DAYS * 24 * 60 * 60 * 1000),
+      new Date(now - 24 * 60 * 60 * 1000),
+      BATCH_LIMIT
+    )
+  ).map((_id) => ({ _id }));
 
   for (const visit of visits as any[]) {
     out.processed++;
     try {
       const result = await sendFeedbackRequest({
         visitId: visit._id,
-        tenantId: tenant.tenantObjectId,
+        tenantId: tenant.tenantId,
         sendSMS: true,
         sendEmail: true,
       });
@@ -179,9 +166,8 @@ async function processTenant(tenant: AutomationTenant): Promise<FeedbackResult> 
  * Process all completed visits and send feedback requests.
  * Without a tenantId every active tenant is processed.
  */
-export async function processFeedbackCollection(tenantId?: string | Types.ObjectId): Promise<FeedbackResult> {
+export async function processFeedbackCollection(tenantId?: string | IdLike): Promise<FeedbackResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoFeedbackCollection' });
     const total: FeedbackResult = { success: runs.every((r) => r.success), processed: 0, requestsSent: 0, errors: 0, results: [] };
     for (const run of runs) {

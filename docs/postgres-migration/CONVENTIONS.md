@@ -29,7 +29,7 @@ examples are `tenants`, `tenant_payments` and `users` in `lib/db/schema/tenancy.
 | Number (count, integer-like) | `integer()`. Use `doublePrecision()` for measurements such as vitals and lab values. |
 | Boolean | `boolean()` |
 | Date | `timestamp('x', { withTimezone: true })`. Use `date()` only if the model clearly stores a calendar date. |
-| Mixed, Map, free-form object | `jsonb('x').$type<…>()`, reusing the model's TS type where there is one |
+| Mixed, Map, free-form object | `jsonb('x').$type<…>()`, reusing the model's TS type where there is one. Use `json` when the key order is shown to people: jsonb reorders keys. |
 | `[String]` / `[Number]` | `text().array()` / `integer().array()` |
 | `timestamps: true` | spread `...timestamps` from `./core` |
 

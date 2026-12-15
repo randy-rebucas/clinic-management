@@ -27,6 +27,18 @@ function create() {
     idle_timeout: 60,
     connect_timeout: 10,
     prepare: false,
+    // The app relies on the database defaults (drizzle/0003: statement 30s, idle in transaction
+    // 60s, lock 10s). Long scripts on the *direct* endpoint set PG_STATEMENT_TIMEOUT=0 to lift
+    // them; the pooled endpoint does not accept startup parameters, so the app never sends one.
+    ...(process.env.PG_STATEMENT_TIMEOUT !== undefined
+      ? {
+          connection: {
+            statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT),
+            lock_timeout: Number(process.env.PG_STATEMENT_TIMEOUT),
+            idle_in_transaction_session_timeout: Number(process.env.PG_STATEMENT_TIMEOUT),
+          },
+        }
+      : {}),
   });
   return { client, db: drizzle(client, { schema, casing: 'snake_case' }) };
 }

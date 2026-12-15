@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import { requireRepSession, isRepSessionError } from '../_lib/rep-session';
-import connectDB from '@/lib/mongodb';
-import SupportRequestModel from '@/models/SupportRequest';
+import { requireRepSession, isRepSessionError, repOwner } from '../_lib/rep-session';
+import { createSupportRequest, repSupportRequests } from '@/lib/data/support';
 import { notifyPlatformTeam } from '@/lib/support';
 import { supportReference } from '@/lib/platform-console';
+import { readJson } from '@/lib/api/validate';
 
 const VALID_CATEGORIES = ['general', 'technical', 'billing', 'account', 'onboarding', 'other'] as const;
 type SupportCategory = typeof VALID_CATEGORIES[number];
@@ -22,21 +22,11 @@ export async function GET(request: NextRequest) {
     const page = Math.max(1, parseInt(searchParams.get('page') ?? '1', 10) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(searchParams.get('limit') ?? '20', 10) || 20));
 
-    await connectDB();
-
-    const [requests, total] = await Promise.all([
-      SupportRequestModel.find(rep.ownerFilter)
-        .select('email subject category message status replies createdAt updatedAt')
-        .sort({ createdAt: -1 })
-        .skip((page - 1) * limit)
-        .limit(limit)
-        .lean(),
-      SupportRequestModel.countDocuments(rep.ownerFilter),
-    ]);
+    const { rows: requests, total } = await repSupportRequests(repOwner(rep), page, limit);
 
     return NextResponse.json({
       success: true,
-      data: requests.map((r: any) => ({ ...r, reference: supportReference(String(r._id)) })),
+      data: requests.map((r) => ({ ...r, reference: supportReference(r._id) })),
       pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
     });
   } catch (error: any) {
@@ -61,7 +51,7 @@ export async function POST(request: NextRequest) {
 
     let body: { subject?: unknown; category?: unknown; message?: unknown; email?: unknown };
     try {
-      body = await request.json();
+      body = await readJson(request);
     } catch {
       return NextResponse.json(
         { success: false, error: 'Invalid request body. Expected JSON.' },
@@ -97,22 +87,17 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: false, error: 'Message must be 5000 characters or fewer.' }, { status: 400 });
     }
 
-    await connectDB();
-
-    const supportRequest = await SupportRequestModel.create({
-      ...rep.ownerFilter,
+    const owner = repOwner(rep);
+    const { id } = await createSupportRequest({
+      ...owner,
       email,
       subject,
-      category,
+      category: category as SupportCategory,
       message,
-      status: 'open',
       source: 'medical-rep',
-      lastActivityAt: new Date(),
-      lastReplyBy: 'requester',
     });
 
     // The platform team's list, as for clinic requests and rep replies. Failure never blocks the request.
-    const id = String(supportRequest._id);
     after(() => notifyPlatformTeam(id, subject, 'a medical representative account', email, message, true));
 
     return NextResponse.json({

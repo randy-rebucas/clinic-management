@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import Visit from '@/models/Visit';
 import logger from '@/lib/logger';
+import { patientVisit } from '@/lib/data/patient-app-records';
 import { ownedRecordContext, isOwnedRecordError, recordNotFound } from '../../_lib/owned-record';
-import { PATIENT_VISIT_EXCLUDE, PATIENT_VISIT_VISIBLE } from '../../_lib/visit-fields';
 
 /**
  * GET /api/patients/me/visits/[id]
- * Returns a single visit detail for the authenticated patient
+ * Returns a single visit detail for the authenticated patient (provider as `{ _id, name }`;
+ * the fields in _lib/visit-fields.ts left out; drafts are not found)
  */
 export async function GET(
   request: NextRequest,
@@ -18,12 +18,7 @@ export async function GET(
     const ctx = await ownedRecordContext(request, id, 'Visit', 'records');
     if (isOwnedRecordError(ctx)) return ctx;
 
-    const visit = await Visit.findOne({ ...ctx.filter, ...PATIENT_VISIT_VISIBLE })
-      .select(PATIENT_VISIT_EXCLUDE)
-      // `provider` refs User, which stores `name`.
-      .populate({ path: 'provider', select: 'name' })
-      .lean();
-
+    const visit = await patientVisit(ctx.scope, ctx.id);
     if (!visit) return recordNotFound('Visit');
 
     return NextResponse.json({ success: true, data: visit });

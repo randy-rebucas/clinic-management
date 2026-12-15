@@ -84,7 +84,7 @@ export async function PUT(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'appointments', 'update');
   if (permissionCheck) {
@@ -186,7 +186,7 @@ export async function PUT(
     if (statusChangedToCancelled) {
       after(() =>
         import('@/lib/automations/waitlist-management').then(({ fillCancelledSlot }) => {
-          return fillCancelledSlot(saved.after.id, tenantObjectId)
+          return fillCancelledSlot(saved.after.id, tenantId)
             .catch((error) => {
               console.error('Error filling cancelled slot from waitlist:', error);
             });
@@ -205,7 +205,7 @@ export async function PUT(
             appointmentId: saved.after.id,
             patientId: saved.after.patientId,
             newAppointmentStatus: newStatus,
-            tenantId: tenantObjectId,
+            tenantId,
           }).catch((error) => {
             console.error('[Appointment API] Error in queue automation:', error);
           });

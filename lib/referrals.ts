@@ -54,32 +54,6 @@ export function directionOf(r: DirectionFields): ReferralDirection {
   return 'in';
 }
 
-const BLANK = { $in: [null, ''] };
-const PRESENT = { $nin: [null, ''] };
-
-/** Mongo filter matching `directionOf` (keep the two in step). */
-export function directionFilter(direction: string): Record<string, unknown> | null {
-  switch (direction) {
-    case 'internal':
-      return { type: 'doctor_to_doctor' };
-    case 'patient':
-      return { type: 'patient_to_patient' };
-    case 'out':
-      return {
-        type: 'external',
-        $or: [{ referringDoctor: { $ne: null } }, { receivingClinic: PRESENT, referringClinic: BLANK, 'referringContact.name': BLANK }],
-      };
-    case 'in':
-      return {
-        type: 'external',
-        referringDoctor: null,
-        $or: [{ receivingClinic: BLANK }, { referringClinic: PRESENT }, { 'referringContact.name': PRESENT }],
-      };
-    default:
-      return null;
-  }
-}
-
 /** Days a referral has waited for a reply. Urgent ones are escalated by email after 7. */
 export const WAIT_BUCKETS = [
   { key: '0-2', label: 'Up to 2 days', short: '0–2 d', min: 0, max: 2 },

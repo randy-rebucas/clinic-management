@@ -110,7 +110,13 @@ export async function batchCodesEncrypted(batchId: string, db: DbOrTx = getDb())
 
 export async function findActivationCode(codeHash: string, db: DbOrTx = getDb()) {
   const [row] = await db
-    .select({ id: activationCodes.id, batchId: activationCodes.batchId, tenantId: activationCodes.tenantId, status: activationCodes.status })
+    .select({
+      id: activationCodes.id,
+      batchId: activationCodes.batchId,
+      tenantId: activationCodes.tenantId,
+      purchaseId: activationCodes.purchaseId,
+      status: activationCodes.status,
+    })
     .from(activationCodes)
     .where(eq(activationCodes.codeHash, codeHash));
   return row ?? null;

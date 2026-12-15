@@ -9,12 +9,10 @@ vi.mock('next/server', async (importOriginal) => ({
     afterTasks.push(Promise.resolve().then(fn));
   },
 }));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 // Every record is active at session version 0 (the subject's tokens carry pv 0).
 vi.mock('@/lib/data/patient-auth', () => ({
   patientSessionState: vi.fn(async () => ({ active: true, sessionVersion: 0, revoked: [] })),
 }));
-vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn(), find: vi.fn(), updateOne: vi.fn().mockResolvedValue({ modifiedCount: 1 }) } }));
 vi.mock('@/lib/data/tenants', async (orig) => ({ ...(await orig<typeof import('@/lib/data/tenants')>()), activeClinicName: vi.fn() }));
 vi.mock('@/lib/data/emcr-accounts', () => ({ findEmcrAccount: vi.fn(), emcrAccountSessionRow: vi.fn() }));
 vi.mock('@/lib/data/patient-family', () => ({ activeFamilyRecords: vi.fn() }));
@@ -35,8 +33,6 @@ vi.mock('@/lib/patient-family', async () => {
   return { ...actual, canActFor: vi.fn().mockResolvedValue(false), personRecordIds: vi.fn(async (id: unknown) => [id]) };
 });
 
-import { Types } from 'mongoose';
-import Patient from '@/models/Patient';
 import { activeClinicName } from '@/lib/data/tenants';
 import { emcrAccountSessionRow, findEmcrAccount } from '@/lib/data/emcr-accounts';
 import { activeFamilyRecords } from '@/lib/data/patient-family';
@@ -54,11 +50,9 @@ const STRANGER = '507f1f77bcf86cd799439044';
 const TENANT = '507f1f77bcf86cd799439055';
 const subject = { _id: CHILD, patientCode: 'P-1', email: 'c@x.y', sessionVersion: 0 };
 
-const selectLean = (value: unknown) => ({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(value) }) });
 
-/** Patient.findById: session state for any id; activeFamilyRecords: the minors' birth dates. */
+/** activeFamilyRecords: the minors' birth dates. */
 function patients() {
-  vi.mocked(Patient.findById).mockImplementation((() => selectLean({ active: true, sessionVersion: 0 })) as any);
   vi.mocked(activeFamilyRecords).mockResolvedValue([
     { _id: CHILD, dateOfBirth: new Date('2016-01-01') },
     { _id: SIBLING, dateOfBirth: new Date('2018-01-01') },

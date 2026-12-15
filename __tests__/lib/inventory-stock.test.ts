@@ -1,7 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 
-vi.mock('@/models/Inventory', () => ({ default: {} }));
-vi.mock('@/lib/inventory-movements', () => ({ recordMovement: vi.fn() }));
+vi.mock('@/lib/data/inventory', () => ({ itemColumns: vi.fn(), itemDoc: vi.fn(), writeStockChange: vi.fn() }));
 
 import { planStockChange } from '@/lib/inventory-stock';
 

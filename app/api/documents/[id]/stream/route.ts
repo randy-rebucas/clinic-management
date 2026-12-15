@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Document from '@/models/Document';
+import { documentFields, getDocumentRow } from '@/lib/data/documents';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { fileUpstreamResponse, loadDocumentFile } from '@/lib/document-file';
 import { fileResponseHeaders } from '@/lib/upload-validation';
 import { createAuditLog } from '@/lib/audit';
@@ -20,11 +19,11 @@ export async function GET(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Document');
 
-    const document = await Document.findOne(tenantFilter(ctx.tenantId, { _id: id })).lean() as any;
+    const row = await getDocumentRow(ctx.tenantId, id);
+    const document = row ? documentFields(row) : null;
     if (!document || document.status === 'deleted') return notFound('Document');
 
     const file = await loadDocumentFile(document);

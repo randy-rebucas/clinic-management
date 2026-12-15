@@ -1,7 +1,8 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import User from '@/models/User';
-import Patient from '@/models/Patient';
+import { and, eq, ilike, inArray, isNotNull, lte, gte, or, type SQL } from 'drizzle-orm';
+import { auditLogs } from '@/lib/db/schema';
+import { isHexId } from '@/lib/db/ids';
+import { auditPatients, auditPeople, type AuditLogRow } from '@/lib/data/audit';
 import { parseDateParam } from '@/app/api/reports/_lib/report-range';
 import { KIND_ACTIONS, isAuditKind, isAuditResource, isAuditShow, type AuditRow, type AuditShow } from '@/lib/audit-log';
 
@@ -10,52 +11,49 @@ import { KIND_ACTIONS, isAuditKind, isAuditResource, isAuditShow, type AuditRow,
  * export, so a download always holds exactly the entries the page was showing.
  */
 
-const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** LIKE pattern for a literal substring: %, _ and \ escaped. */
+const likeContains = (s: string) => `%${s.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 
-function showClause(show: AuditShow): Record<string, unknown> {
+function showClause(show: AuditShow): SQL {
   switch (show) {
     case 'patient':
-      return { dataSubject: { $ne: null } };
+      return isNotNull(auditLogs.dataSubject);
     case 'refused':
-      return { action: 'access_denied' };
+      return eq(auditLogs.action, 'access_denied');
     case 'failed-sign-in':
-      return { action: 'login', success: false };
+      return and(eq(auditLogs.action, 'login'), eq(auditLogs.success, false))!;
     case 'failed':
-      return { success: false };
+      return eq(auditLogs.success, false);
   }
 }
 
-export function buildAuditFilter(
-  params: URLSearchParams,
-  tenantId: Types.ObjectId,
-  tz: string
-): { filter: Record<string, unknown> } | { error: string } {
-  const and: Record<string, unknown>[] = [];
+export function buildAuditFilter(params: URLSearchParams, tenantId: string, tz: string): { where: SQL } | { error: string } {
+  const conds: SQL[] = [eq(auditLogs.tenantId, tenantId)];
 
   const kind = params.get('kind');
   if (kind) {
     if (!isAuditKind(kind)) return { error: 'Unknown kind of entry' };
-    and.push({ action: { $in: KIND_ACTIONS[kind] } });
+    conds.push(inArray(auditLogs.action, KIND_ACTIONS[kind] as AuditLogRow['action'][]));
   }
   const show = params.get('show');
   if (show) {
     if (!isAuditShow(show)) return { error: 'Unknown filter' };
-    and.push(showClause(show));
+    conds.push(showClause(show));
   }
   const resource = params.get('resource');
   if (resource) {
     if (!isAuditResource(resource)) return { error: 'Unknown record type' };
-    and.push({ resource });
+    conds.push(eq(auditLogs.resource, resource));
   }
-  for (const [param, field] of [
-    ['user', 'userId'],
-    ['patient', 'dataSubject'],
-    ['resourceId', 'resourceId'],
+  for (const [param, column] of [
+    ['user', auditLogs.userId],
+    ['patient', auditLogs.dataSubject],
+    ['resourceId', auditLogs.resourceId],
   ] as const) {
     const value = params.get(param);
     if (!value) continue;
-    if (!Types.ObjectId.isValid(value)) return { error: 'Invalid id filter' };
-    and.push({ [field]: new Types.ObjectId(value) });
+    if (!isHexId(value)) return { error: 'Invalid id filter' };
+    conds.push(eq(column, value.toLowerCase()));
   }
 
   const from = params.get('from');
@@ -65,46 +63,26 @@ export function buildAuditFilter(
     const end = parseDateParam(to, tz, 'end');
     if ((from && !start) || (to && !end)) return { error: 'Those dates aren’t valid' };
     if (start && end && start > end) return { error: 'The “from” date is after the “to” date' };
-    const range: Record<string, Date> = {};
-    if (start) range.$gte = start;
-    if (end) range.$lte = end;
-    and.push({ timestamp: range });
+    if (start) conds.push(gte(auditLogs.timestamp, start));
+    if (end) conds.push(lte(auditLogs.timestamp, end));
   }
 
   const search = params.get('search')?.trim().slice(0, 100);
   if (search) {
     // userEmail also holds the address typed in a sign-in with no account, so those are findable.
-    const re = new RegExp(escapeRegex(search), 'i');
-    and.push({ $or: [{ description: re }, { userEmail: re }, { errorMessage: re }, { requestPath: re }] });
+    const pattern = likeContains(search);
+    conds.push(
+      or(
+        ilike(auditLogs.description, pattern),
+        ilike(auditLogs.userEmail, pattern),
+        ilike(auditLogs.errorMessage, pattern),
+        ilike(auditLogs.requestPath, pattern)
+      )!
+    );
   }
 
-  return { filter: and.length ? { tenantId, $and: and } : { tenantId } };
+  return { where: and(...conds)! };
 }
-
-export const AUDIT_ROW_FIELDS =
-  'timestamp action resource resourceId success description errorMessage isSensitive userId userEmail userRole dataSubject ipAddress userAgent requestMethod requestPath changes metadata';
-
-type LeanLog = {
-  _id: Types.ObjectId;
-  timestamp: Date;
-  action: AuditRow['action'];
-  resource: AuditRow['resource'];
-  resourceId?: Types.ObjectId;
-  success?: boolean;
-  description?: string;
-  errorMessage?: string;
-  isSensitive?: boolean;
-  userId?: Types.ObjectId;
-  userEmail?: string;
-  userRole?: string;
-  dataSubject?: Types.ObjectId;
-  ipAddress?: string;
-  userAgent?: string;
-  requestMethod?: string;
-  requestPath?: string;
-  changes?: AuditRow['changes'];
-  metadata?: Record<string, unknown>;
-};
 
 export function roleWords(role: string | null | undefined): string | null {
   if (!role) return null;
@@ -113,26 +91,17 @@ export function roleWords(role: string | null | undefined): string | null {
 }
 
 /** Names the person and the patient on each entry (looked up, so a removed one is said so). */
-export async function shapeAuditRows(logs: LeanLog[], tenantId: Types.ObjectId): Promise<AuditRow[]> {
-  const userIds = [...new Set(logs.map((l) => l.userId?.toString()).filter(Boolean))] as string[];
-  const patientIds = [...new Set(logs.map((l) => l.dataSubject?.toString()).filter(Boolean))] as string[];
-  const [users, patients] = await Promise.all([
-    userIds.length
-      ? User.find({ _id: { $in: userIds }, tenantId }).select('name email').lean<{ _id: Types.ObjectId; name?: string; email?: string }[]>()
-      : Promise.resolve([]),
-    patientIds.length
-      ? Patient.find({ _id: { $in: patientIds }, tenantIds: tenantId })
-          .select('firstName lastName patientCode')
-          .lean<{ _id: Types.ObjectId; firstName?: string; lastName?: string; patientCode?: string }[]>()
-      : Promise.resolve([]),
-  ]);
-  const userById = new Map(users.map((u) => [u._id.toString(), u]));
-  const patientById = new Map(patients.map((p) => [p._id.toString(), p]));
+export async function shapeAuditRows(logs: AuditLogRow[], tenantId: string): Promise<AuditRow[]> {
+  const userIds = [...new Set(logs.map((l) => l.userId).filter((v): v is string => !!v))];
+  const patientIds = [...new Set(logs.map((l) => l.dataSubject).filter((v): v is string => !!v))];
+  const [users, patients] = await Promise.all([auditPeople(userIds, tenantId), auditPatients(patientIds, tenantId)]);
+  const userById = new Map(users.map((u) => [u.id, u]));
+  const patientById = new Map(patients.map((p) => [p.id, p]));
 
   return logs.map((l) => {
-    const uid = l.userId?.toString() ?? null;
+    const uid = l.userId ?? null;
     const u = uid ? userById.get(uid) : undefined;
-    const pid = l.dataSubject?.toString() ?? null;
+    const pid = l.dataSubject ?? null;
     const p = pid ? patientById.get(pid) : undefined;
     const patientName = p ? `${p.firstName ?? ''} ${p.lastName ?? ''}`.trim() || 'Unnamed patient' : null;
     // The patient portal has no staff account: the patient is the one acting.
@@ -140,11 +109,11 @@ export async function shapeAuditRows(logs: LeanLog[], tenantId: Types.ObjectId):
     // Nor does the MyClinicSoft team writing in support chat (SUPPORT_AUDIT_ROLE in lib/support-chat.ts).
     const bySupport = !uid && l.userRole === 'platform-support';
     return {
-      _id: l._id.toString(),
-      at: new Date(l.timestamp).toISOString(),
+      _id: l.id,
+      at: l.timestamp.toISOString(),
       action: l.action,
       resource: l.resource,
-      resourceId: l.resourceId?.toString() ?? null,
+      resourceId: l.resourceId ?? null,
       success: l.success !== false,
       description: l.description?.trim() || null,
       errorMessage: l.errorMessage?.trim() || null,
@@ -156,7 +125,7 @@ export async function shapeAuditRows(logs: LeanLog[], tenantId: Types.ObjectId):
         email: u?.email || l.userEmail || null,
         role: uid ? roleWords(l.userRole) : byPatient ? 'Patient, in the portal' : bySupport ? 'MyClinicSoft team' : 'No account',
       },
-      patient: p && patientName ? { _id: p._id.toString(), name: patientName, code: p.patientCode ?? null } : null,
+      patient: p && patientName ? { _id: p.id, name: patientName, code: p.patientCode ?? null } : null,
       patientMissing: !!pid && !p,
       ipAddress: l.ipAddress && l.ipAddress !== 'unknown' ? l.ipAddress.split(',')[0].trim() : null,
       userAgent: l.userAgent && l.userAgent !== 'unknown' ? l.userAgent : null,

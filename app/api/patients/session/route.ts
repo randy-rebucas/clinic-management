@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { recordPatientRefused } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
 import { getPatientRecord } from '@/lib/data/patients';
 import { getSignInPatient } from '@/lib/data/patient-auth';
-import MobileDevice from '@/models/MobileDevice';
-import { Types } from 'mongoose';
+import { revokePatientDevice } from '@/lib/data/devices';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
 import {
@@ -142,12 +140,8 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ success: false, error: 'Not authenticated. Please login.' }, { status: 401 });
     }
     try {
-      await connectDB();
       if (deviceId) {
-        await MobileDevice.updateOne(
-          { patientId: new Types.ObjectId(patientId), deviceId },
-          { $set: { revokedAt: new Date(), pushToken: null } }
-        );
+        await revokePatientDevice(patientId, deviceId);
       }
       if (all) {
         await revokeAllPatientAccess(patientId);

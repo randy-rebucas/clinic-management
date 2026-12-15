@@ -2,12 +2,12 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/app/api/medical-representatives/_lib/rep-session', () => ({
   requireRepSession: vi.fn(),
   isRepSessionError: () => false,
+  repOwner: (rep: any) => ({ userId: rep.session.userId, tenantId: null }),
 }));
-vi.mock('@/models/SupportRequest', () => ({ default: { exists: vi.fn() } }));
+vi.mock('@/lib/data/support', () => ({ ownsSupportRequest: vi.fn() }));
 vi.mock('@/lib/support', async () => {
   const { z } = await import('zod');
   return {
@@ -16,14 +16,13 @@ vi.mock('@/lib/support', async () => {
   };
 });
 
-import { Types } from 'mongoose';
 import { requireRepSession } from '@/app/api/medical-representatives/_lib/rep-session';
-import SupportRequestModel from '@/models/SupportRequest';
+import { ownsSupportRequest } from '@/lib/data/support';
 import { addSupportReply } from '@/lib/support';
 import { POST } from '@/app/api/medical-representatives/support/[id]/replies/route';
 
-const USER = new Types.ObjectId('507f1f77bcf86cd7994390aa');
-const REP = { userObjectId: USER, ownerFilter: { userId: USER }, session: { email: 'rep@example.com' } } as any;
+const USER = String('507f1f77bcf86cd7994390aa');
+const REP = { userObjectId: USER, ownerFilter: { userId: USER }, session: { email: 'rep@example.com', userId: String(USER) } } as any;
 const ID = '507f1f77bcf86cd7994390ee';
 
 const post = (body: unknown, id = ID) =>
@@ -35,7 +34,7 @@ describe('POST /api/medical-representatives/support/[id]/replies', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(requireRepSession).mockResolvedValue(REP);
-    vi.mocked(SupportRequestModel.exists).mockResolvedValue({ _id: ID } as any);
+    vi.mocked(ownsSupportRequest).mockResolvedValue(true);
     vi.mocked(addSupportReply).mockResolvedValue({ status: 'open' });
   });
 
@@ -50,11 +49,11 @@ describe('POST /api/medical-representatives/support/[id]/replies', () => {
 
   it('only finds the rep’s own request', async () => {
     await post({ message: 'Hi' });
-    expect(vi.mocked(SupportRequestModel.exists).mock.calls[0][0]).toEqual({ _id: ID, userId: USER });
+    expect(vi.mocked(ownsSupportRequest).mock.calls[0].slice(0, 2)).toEqual([ID, { userId: String(USER), tenantId: null }]);
   });
 
   it('answers 404 for someone else’s request and adds nothing', async () => {
-    vi.mocked(SupportRequestModel.exists).mockResolvedValue(null);
+    vi.mocked(ownsSupportRequest).mockResolvedValue(false);
     expect((await post({ message: 'Hi' })).status).toBe(404);
     expect(addSupportReply).not.toHaveBeenCalled();
   });

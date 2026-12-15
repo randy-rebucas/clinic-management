@@ -42,7 +42,7 @@ async function roleForProfile(tx: Tx, tenantId: string, name: string): Promise<s
   if (own) return own.id;
   const [system] = await tx.select({ id: roles.id }).from(roles).where(and(isNull(roles.tenantId), sql`${roles.name} = ${name}`)).limit(1);
   if (system) return system.id;
-  return (await findOrCreateStandardRole(tenantId, name))?.id ?? null;
+  return (await findOrCreateStandardRole(tenantId, name, tx))?.id ?? null;
 }
 
 /**

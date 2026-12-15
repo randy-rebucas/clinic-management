@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
+import { clinicDisplayNames } from '@/lib/data/tenants';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
@@ -17,15 +16,14 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   const parsed = await parseBody(request, ReplySchema.pick({ message: true }));
   if (isValidationError(parsed)) return parsed;
 
-  await connectDB();
-  const tenant = await Tenant.findById(ctx.tenantId).select('name displayName').lean<any>();
+  const clinicName = (await clinicDisplayNames([ctx.tenantId])).get(ctx.tenantId);
   const result = await addSupportReply({
     id,
     tenantId: ctx.tenantId,
     authorType: 'requester',
     authorEmail: ctx.session.email,
     message: parsed.data.message,
-    clinicName: tenant?.displayName || tenant?.name,
+    clinicName,
   });
   if (!result) return notFound('Support request');
   return NextResponse.json({ success: true, data: result });

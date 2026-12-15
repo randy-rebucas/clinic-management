@@ -1,19 +1,18 @@
 // Health Check Reminders Automation
 // Reminds patients of routine check-ups and preventive care
 
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
+import { getClinicPatient } from '@/lib/data/patients';
+import { healthReminderPatientIds, markPatientSent } from '@/lib/data/automations';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml, isEmailConfigured } from '@/lib/email';
 import { sendSMS, isSMSConfigured } from '@/lib/sms';
-import { Types } from 'mongoose';
 import { forEachTenant, automationEnabled, delivered, errorMessage, BATCH_LIMIT, type AutomationTenant } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface HealthReminderOptions {
-  patientId: string | Types.ObjectId;
+  patientId: string | IdLike;
   reminderType: 'annual-checkup' | 'vaccination' | 'screening' | 'dental';
-  tenantId?: string | Types.ObjectId;
+  tenantId?: string | IdLike;
   sendSMS?: boolean;
   sendEmail?: boolean;
   sendNotification?: boolean;
@@ -114,19 +113,17 @@ export async function sendHealthReminder(options: HealthReminderOptions): Promis
   error?: string;
 }> {
   try {
-    await connectDB();
-
     if (!options.tenantId) {
       return { success: false, sent: false, error: 'Tenant is required' };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
+    const tenantId = String(options.tenantId).toLowerCase();
 
-    const settings = await getSettings(tenantId.toString());
+    const settings = await getSettings(tenantId);
     if (!automationEnabled(settings, 'autoHealthReminders')) {
       return { success: true, sent: false };
     }
 
-    const patient = await Patient.findOne({ _id: options.patientId, tenantIds: tenantId });
+    const patient = (await getClinicPatient(tenantId, String(options.patientId))) as any;
     if (!patient) {
       return { success: false, sent: false, error: 'Patient not found' };
     }
@@ -172,7 +169,7 @@ export async function sendHealthReminder(options: HealthReminderOptions): Promis
 
     // Recorded on attempt (not only success) so unreachable patients don't block the queue daily.
     if (attempted) {
-      await Patient.updateOne({ _id: patient._id }, { $set: { lastHealthReminderAt: new Date() } });
+      await markPatientSent(String(patient._id), 'lastHealthReminderAt');
     }
 
     return { success: true, sent };
@@ -206,27 +203,7 @@ async function processTenant(tenant: AutomationTenant): Promise<HealthResult> {
   const remindedCutoff = new Date(now - REMINDER_INTERVAL_DAYS * DAY_MS);
 
   // Patients with a check-up in the last year don't need a reminder.
-  const recentlyChecked = await Visit.distinct('patient', {
-    tenantId: tenant.tenantObjectId,
-    status: 'closed',
-    visitType: 'checkup',
-    date: { $gte: oneYearAgo },
-  });
-
-  const patients = await Patient.find({
-    tenantIds: tenant.tenantObjectId,
-    active: { $ne: false },
-    dateOfBirth: { $exists: true, $ne: null },
-    _id: { $nin: recentlyChecked },
-    $and: [
-      { $or: [{ lastHealthReminderAt: { $exists: false } }, { lastHealthReminderAt: null }, { lastHealthReminderAt: { $lt: remindedCutoff } }] },
-      { $or: [{ phone: { $nin: [null, ''] } }, { email: { $nin: [null, ''] } }] },
-    ],
-  })
-    .select('_id')
-    .sort({ lastHealthReminderAt: 1, _id: 1 })
-    .limit(BATCH_LIMIT)
-    .lean();
+  const patients = (await healthReminderPatientIds(tenant.tenantId, oneYearAgo, remindedCutoff, BATCH_LIMIT)).map((_id) => ({ _id }));
 
   for (const patient of patients as any[]) {
     out.processed++;
@@ -234,7 +211,7 @@ async function processTenant(tenant: AutomationTenant): Promise<HealthResult> {
       const result = await sendHealthReminder({
         patientId: patient._id,
         reminderType: 'annual-checkup',
-        tenantId: tenant.tenantObjectId,
+        tenantId: tenant.tenantId,
         sendSMS: true,
         sendEmail: true,
       });
@@ -254,9 +231,8 @@ async function processTenant(tenant: AutomationTenant): Promise<HealthResult> {
  * Process patients and send health reminders (bounded per run; the rest follow on later runs).
  * Without a tenantId every active tenant is processed.
  */
-export async function processHealthReminders(tenantId?: string | Types.ObjectId): Promise<HealthResult> {
+export async function processHealthReminders(tenantId?: string | IdLike): Promise<HealthResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoHealthReminders' });
     const total: HealthResult = { success: runs.every((r) => r.success), processed: 0, remindersSent: 0, errors: 0, results: [] };
     for (const run of runs) {

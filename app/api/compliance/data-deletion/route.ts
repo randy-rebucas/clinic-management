@@ -1,15 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { createAuditLog, logDataDeletion } from '@/lib/audit';
-import {
-  requireTenantSession,
-  isTenantSessionError,
-  patientTenantFilter,
-  notFound,
-} from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, notFound } from '@/lib/api/tenant-session';
+import { clinicPatientExists } from '@/lib/data/patients';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 import { erasePatientAtClinic } from '@/lib/patient-erasure';
 
@@ -24,21 +18,19 @@ const deletionSchema = z.object({
  * Delete patient data (PH DPA - Right to be Forgotten)
  * WARNING: This is a destructive operation
  *
- * A Patient document can be shared by several clinics (tenantIds). Only the calling
+ * A patient record can be shared by several clinics (patient_tenants). Only the calling
  * clinic's records are touched; see lib/patient-erasure.ts for what each mode removes.
  */
 export async function POST(request: NextRequest) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   if (!isAdmin(session)) {
     return refuseAccess(session, 'Unauthorized - Admin access required', 'patient-data', 'delete');
   }
 
   try {
-    await connectDB();
-
     const parsed = await parseBody(request, deletionSchema);
     if (isValidationError(parsed)) return parsed;
     const { patientId, reason, confirm } = parsed.data;
@@ -50,17 +42,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const patient = await Patient.findOne(patientTenantFilter(tenantId, { _id: patientId }))
-      .select('tenantIds')
-      .lean() as any;
-    if (!patient) {
+    if (!(await clinicPatientExists(tenantId, patientId.toLowerCase()))) {
       return notFound('Patient');
     }
 
     // Option 1: Anonymize (recommended for medical records - keep for legal requirements)
     // Option 2: Delete (for complete removal - use with caution)
     const deletionMode = parsed.data.mode || 'anonymize';
-    const result = await erasePatientAtClinic(tenantObjectId, patientId, deletionMode);
+    const result = await erasePatientAtClinic(tenantId, patientId, deletionMode);
     if (result.filesNotRemoved.length) {
       console.error('Data deletion: Cloudinary files not removed', { tenantId, files: result.filesNotRemoved });
     }

@@ -1,9 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
-import Medicine from '@/models/Medicine';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
-import { sanitizeSearch } from '@/lib/utils';
+import { medicineSuggestions, visitMedicineNames } from '@/lib/data/medicines';
 import { searchRxNormNames } from '@/lib/rxnorm';
 
 export interface MedicineSuggestion {
@@ -24,27 +21,11 @@ export async function GET(request: NextRequest) {
   if (isTenantSessionError(ctx)) return ctx;
 
   try {
-    await connectDB();
     const searchParams = request.nextUrl.searchParams;
-    const search = (searchParams.get('search') || '').slice(0, 100);
-
-    const tenantFilter: any = { tenantId: ctx.tenantObjectId };
-    const safeSearch = search ? sanitizeSearch(search) : '';
-    const searchRegex = safeSearch ? { $regex: safeSearch, $options: 'i' } : undefined;
+    const search = (searchParams.get('search') || '').trim().slice(0, 100);
 
     // 1. Query Medicine catalog — primary source, returns full suggestion objects
-    const medicineFilter: any = { active: true, ...tenantFilter };
-    if (search) {
-      medicineFilter.$or = [
-        { name: searchRegex },
-        { genericName: searchRegex },
-        { brandNames: searchRegex },
-      ];
-    }
-    const medicines = await Medicine.find(medicineFilter)
-      .select('name genericName brandNames standardDosage standardFrequency duration')
-      .limit(50)
-      .lean();
+    const medicines = await medicineSuggestions(ctx.tenantId, search, 50);
 
     // Build catalog suggestions (name entry + generic name entry)
     const catalogMap = new Map<string, MedicineSuggestion>();
@@ -70,18 +51,8 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    // 2. Aggregate unique medication names from past visits (as fallback history)
-    const visitMatch: any = { ...tenantFilter };
-    if (search) visitMatch['treatmentPlan.medications.name'] = searchRegex;
-    const visitPipeline: any[] = [
-      { $match: visitMatch },
-      { $sort: { date: -1 } },
-      { $limit: 2000 },
-      { $unwind: '$treatmentPlan.medications' },
-      ...(search ? [{ $match: { 'treatmentPlan.medications.name': searchRegex } }] : []),
-      { $group: { _id: '$treatmentPlan.medications.name', dosage: { $first: '$treatmentPlan.medications.dosage' }, frequency: { $first: '$treatmentPlan.medications.frequency' }, duration: { $first: '$treatmentPlan.medications.duration' } } },
-    ];
-    const visitResult = await Visit.aggregate(visitPipeline);
+    // 2. Unique medication names from past visits (as fallback history)
+    const visitResult = (await visitMedicineNames(ctx.tenantId, search)).map((v) => ({ _id: v.name, dosage: v.dosage, frequency: v.frequency, duration: v.duration }));
     for (const v of visitResult) {
       if (!v._id) continue;
       const key = v._id.toLowerCase();

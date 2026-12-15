@@ -1,6 +1,5 @@
-import { Types } from 'mongoose';
-import Queue from '@/models/Queue';
-import { aheadOf } from '@/lib/queue-order';
+import 'server-only';
+import { countWaitingAhead } from '@/lib/data/queue';
 
 /**
  * A patient's place in line, counted the way the staff queue screen counts it
@@ -10,20 +9,12 @@ import { aheadOf } from '@/lib/queue-order';
 
 type LineEntry = { doctor?: unknown; priority?: number | null; queuedAt: Date | string };
 
-/** Mongo filter for the entry's line: same doctor, or no doctor (`null` also matches a missing field). */
-export function lineFilter(entry: { doctor?: unknown }): Record<string, unknown> {
-  const doctor = entry.doctor && typeof entry.doctor === 'object' && '_id' in entry.doctor ? (entry.doctor as { _id: unknown })._id : entry.doctor;
-  return { doctor: doctor ?? null };
-}
+const doctorIdOf = (doctor: unknown): string | null =>
+  doctor ? String(typeof doctor === 'object' && '_id' in (doctor as object) ? (doctor as { _id: unknown })._id : doctor) : null;
 
 /** 1 = next in line. Only meaningful for an entry that is still waiting. */
-export async function queuePosition(tenantId: Types.ObjectId | string, entry: LineEntry): Promise<number> {
-  const ahead = await Queue.countDocuments({
-    tenantId: new Types.ObjectId(String(tenantId)),
-    status: 'waiting',
-    ...lineFilter(entry),
-    ...aheadOf(entry),
-  });
+export async function queuePosition(tenantId: string, entry: LineEntry): Promise<number> {
+  const ahead = await countWaitingAhead(String(tenantId), { doctor: doctorIdOf(entry.doctor), priority: entry.priority, queuedAt: entry.queuedAt });
   return ahead + 1;
 }
 

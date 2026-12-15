@@ -1,11 +1,9 @@
 import 'server-only';
-import { Types } from 'mongoose';
 import { TZDate } from '@date-fns/tz';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
-import Prescription from '@/models/Prescription';
-import LabResult from '@/models/LabResult';
+import { getClinicPatient } from '@/lib/data/patients';
+import { patientVisits, populateVisits } from '@/lib/data/visits';
+import { patientPrescriptions, populatePrescriptions } from '@/lib/data/prescriptions';
+import { labFields, patientLabs } from '@/lib/data/lab-results';
 import { dayRangeInTz, resolveTimezone } from '@/lib/tz';
 
 /**
@@ -59,38 +57,33 @@ export async function loadMedicalRecords(
   tz: string,
   now = new Date()
 ): Promise<MedicalRecords | null> {
-  await connectDB();
-  const tenantId = new Types.ObjectId(String(r.tenantId));
-  const patientId = new Types.ObjectId(String((r.patient as any)?._id ?? r.patient));
   const range = coveredRange(r, tz, now);
+  const tid = String(r.tenantId).toLowerCase();
+  const pid = String((r.patient as any)?._id ?? r.patient).toLowerCase();
+  const record = await getClinicPatient(tid, pid);
+  if (!record) return null;
+  const patient: Record<string, any> = { _id: record._id };
+  for (const f of ['firstName', 'middleName', 'lastName', 'suffix', 'dateOfBirth', 'sex', 'patientCode', 'allergies', 'preExistingConditions', 'immunizations']) {
+    if (record[f] !== undefined) patient[f] = record[f];
+  }
 
-  const patient = await Patient.findOne({ _id: patientId, tenantIds: tenantId })
-    .select('firstName middleName lastName suffix dateOfBirth sex patientCode allergies preExistingConditions immunizations')
-    .lean<any>();
-  if (!patient) return null;
-
-  const scope = { tenantId, patient: patientId };
   const limit = RECORDS_SECTION_LIMIT + 1;
   const [visits, prescriptions, labResults] = await Promise.all([
-    Visit.find({ ...scope, date: range, status: { $in: ['open', 'closed'] } })
-      .select(
-        'visitCode date visitType chiefComplaint historyOfPresentIllness vitals physicalExam diagnoses assessment plan soapNotes treatmentPlan.followUp followUpDate provider status'
+    patientVisits(tid, pid, { statusNotIn: ['draft', 'cancelled'], onOrAfter: range.$gte, onOrBefore: range.$lte, oldestFirst: true, limit }).then(
+      (rows) => populateVisits(tid, rows, { providerFields: ['name'] }) as Promise<any[]>
+    ),
+    patientPrescriptions(tid, pid, {
+      statuses: ['active', 'partially-dispensed', 'dispensed', 'completed'],
+      issuedFrom: range.$gte,
+      issuedTo: range.$lte,
+      oldestFirst: true,
+      limit,
+    }).then((rows) => populatePrescriptions(tid, rows, { prescriberFields: ['name'], visitFields: false }) as Promise<any[]>),
+    patientLabs(tid, pid, { statusNot: 'cancelled', orderFrom: range.$gte, orderTo: range.$lte, oldestFirst: true, limit }).then((rows) =>
+      rows.map((l) =>
+        labFields(l, ['requestCode', 'orderDate', 'resultDate', 'results', 'referenceRanges', 'abnormalFlags', 'interpretation', 'status'], ['testType', 'description'])
       )
-      .populate({ path: 'provider', select: 'name' })
-      .sort({ date: 1 })
-      .limit(limit)
-      .lean<any[]>(),
-    Prescription.find({ ...scope, issuedAt: range, status: { $ne: 'cancelled' } })
-      .select('prescriptionCode issuedAt medications prescribedBy status')
-      .populate({ path: 'prescribedBy', select: 'name' })
-      .sort({ issuedAt: 1 })
-      .limit(limit)
-      .lean<any[]>(),
-    LabResult.find({ ...scope, orderDate: range, status: { $ne: 'cancelled' } })
-      .select('requestCode orderDate resultDate request.testType request.description results referenceRanges abnormalFlags interpretation status')
-      .sort({ orderDate: 1 })
-      .limit(limit)
-      .lean<any[]>(),
+    ) as Promise<any[]>,
   ]);
 
   const truncated = [visits, prescriptions, labResults].some((rows) => rows.length > RECORDS_SECTION_LIMIT);

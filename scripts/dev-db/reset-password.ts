@@ -4,6 +4,8 @@
  *
  *   pnpm db:local:reset-password admin1@my-clinic.dev   # one account
  *   pnpm db:local:reset-password --all                  # every *.dev staff login
+ *
+ * --to <url> (or DEV_DB_TARGET_URL) picks another local database than DATABASE_URL.
  */
 
 import dotenv from 'dotenv';
@@ -13,40 +15,51 @@ dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
 dotenv.config();
 
 import bcrypt from 'bcryptjs';
-import mongoose from 'mongoose';
-import { assertLocalDatabase, describeMongoUri } from './guard';
+import postgres from 'postgres';
+import { assertLocalPgDatabase, describePgUrl } from './guard';
 import { devPassword } from './scrub';
 
 async function main() {
-  const uri = assertLocalDatabase(process.env.MONGODB_URI);
-  const all = process.argv.includes('--all');
-  const email = process.argv.slice(2).find((a) => !a.startsWith('--'))?.trim().toLowerCase();
+  const args = process.argv.slice(2);
+  const to = args.indexOf('--to');
+  const url =
+    to >= 0
+      ? assertLocalPgDatabase(args[to + 1], '--to')
+      : process.env.DEV_DB_TARGET_URL
+        ? assertLocalPgDatabase(process.env.DEV_DB_TARGET_URL, 'DEV_DB_TARGET_URL')
+        : assertLocalPgDatabase(process.env.DATABASE_URL);
+  const all = args.includes('--all');
+  const email = args.find((a, i) => !a.startsWith('--') && (to < 0 || i !== to + 1))?.trim().toLowerCase();
   if (!all && !email) {
     console.error('Usage: pnpm db:local:reset-password <email> | --all');
     process.exit(1);
   }
   if (!process.env.DEV_PASSWORD) console.warn('⚠️  DEV_PASSWORD is not set in .env.local; using the default "devpassword".');
 
-  await mongoose.connect(uri, { autoIndex: false, autoCreate: false });
-  // Raw driver: Mongoose save hooks on users would hash twice or send emails.
-  const users = mongoose.connection.db!.collection('users');
-  const filter = all ? { email: /\.dev$/i } : { email };
   const hash = await bcrypt.hash(devPassword(), 10);
-  const result = await users.updateMany(filter, {
-    $set: { password: hash, mustSetPassword: false, status: 'active', isActive: true, totpEnabled: false, revokedSessions: [] },
-    $unset: { totpSecret: '', totpPendingSecret: '', inviteTokenHash: '', tempPassword: '' },
-  });
-  await mongoose.disconnect();
+  const sql = postgres(url, { max: 1, onnotice: () => {} });
+  let count: number;
+  try {
+    // Plain SQL: no app code, so nothing sends an email or logs the change.
+    const result = await sql`
+      update users set
+        password = ${hash}, must_set_password = false, status = 'active', totp_enabled = false, revoked_sessions = '[]'::jsonb,
+        totp_secret = null, totp_pending_secret = null, invite_token_hash = null, invite_expires_at = null,
+        temp_password = null, temp_password_expires_at = null
+      where ${all ? sql`email ilike '%.dev'` : sql`lower(email) = ${email!}`}`;
+    count = result.count;
+  } finally {
+    await sql.end();
+  }
 
-  if (!result.matchedCount) {
-    console.error(`❌  No user matched ${all ? '*.dev' : email} in ${describeMongoUri(uri)}.`);
+  if (!count) {
+    console.error(`❌  No user matched ${all ? '*.dev' : email} in ${describePgUrl(url)}.`);
     process.exit(1);
   }
-  console.log(`✅  Reset ${result.matchedCount} login(s) in ${describeMongoUri(uri)} to DEV_PASSWORD from .env.local.`);
+  console.log(`✅  Reset ${count} login(s) in ${describePgUrl(url)} to DEV_PASSWORD from .env.local.`);
 }
 
-main().catch(async (err) => {
+main().catch((err) => {
   console.error(`❌  ${err instanceof Error ? err.message : err}`);
-  await mongoose.disconnect().catch(() => {});
   process.exit(1);
 });

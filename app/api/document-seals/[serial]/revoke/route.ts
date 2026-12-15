@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { revokeSeal } from '@/lib/document-seal';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * Revoke a printed copy (e.g. lost, stolen, or suspected of being used in a
@@ -21,7 +22,7 @@ export async function POST(
 
   try {
     const { serial } = await params;
-    const body = await request.json().catch(() => ({}));
+    const body = await readJson(request).catch(() => ({}));
     const reason = typeof body?.reason === 'string' ? body.reason.trim() : undefined;
 
     const revoked = await revokeSeal({

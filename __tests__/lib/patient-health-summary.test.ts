@@ -1,11 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Patient', () => ({ default: {} }));
-vi.mock('@/models/Prescription', () => ({ default: {} }));
-vi.mock('@/models/Tenant', () => ({ default: {} }));
-vi.mock('@/models/User', () => ({ default: {} }));
 
 import { mergeAllergies, mergeConditions, mergeImmunizations, splitMedications } from '@/lib/patient-health-summary';
 import { generateHealthSummaryHTML } from '@/lib/health-summary-document';

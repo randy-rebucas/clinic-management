@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Product from '@/models/Product';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
+import { repProductNames, repVisitClinicName } from '@/lib/data/rep-field';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 import { draftRepVisitNote, repAiConfigured } from '@/lib/rep-ai';
 import { MAX_VISIT_NOTE_INPUT } from '@/lib/rep-ai-schema';
@@ -40,31 +38,26 @@ export async function POST(request: NextRequest) {
     const allowance = await loadAllowance(rep);
     if (allowance instanceof NextResponse) return allowance;
 
-    await connectDB();
     let clinicName: string | undefined;
     if (visitId) {
-      const visit = await MedicalRepresentativeVisit.findOne({ ...rep.ownerFilter, _id: visitId }).select('clinicName').lean<{ clinicName: string } | null>();
-      if (!visit) return NextResponse.json({ success: false, error: 'Visit not found' }, { status: 404 });
-      clinicName = visit.clinicName;
+      const name = await repVisitClinicName(rep.owner, visitId);
+      if (name === null) return NextResponse.json({ success: false, error: 'Visit not found' }, { status: 404 });
+      clinicName = name;
     }
 
-    if (!(await reserveAiAction(rep.userObjectId, allowance.limit, 'visitNote'))) return allowanceUsedUp(allowance);
+    if (!(await reserveAiAction(rep.owner.userId, allowance.limit, 'visitNote'))) return allowanceUsedUp(allowance);
     reserved = true;
 
-    const products = await Product.find({ ...rep.ownerFilter, status: 'active' })
-      .select('name strength')
-      .sort({ name: 1 })
-      .limit(200)
-      .lean<{ _id: unknown; name: string; strength?: string }[]>();
+    const products = await repProductNames(rep.owner, { activeOnly: true, limit: 200 });
 
     const { result, usage } = await draftRepVisitNote(text, {
       clinicName,
-      products: products.map((p) => ({ _id: String(p._id), name: p.name, strength: p.strength })),
+      products: products.map((p) => ({ _id: p._id, name: p.name, strength: p.strength ?? undefined })),
     });
-    await recordAiTokens(rep.userObjectId, usage);
+    await recordAiTokens(rep.owner.userId, usage);
     return NextResponse.json({ success: true, data: { ...result, remaining: Math.max(0, allowance.remaining - 1) } });
   } catch (error) {
-    if (reserved) await releaseAiAction(rep.userObjectId, 'visitNote');
+    if (reserved) await releaseAiAction(rep.owner.userId, 'visitNote');
     return repAiErrorResponse(error, 'Rep AI visit note');
   }
 }

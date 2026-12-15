@@ -1,11 +1,8 @@
 import { config } from 'dotenv';
 import { resolve } from 'path';
-import mongoose from 'mongoose';
 import readline from 'readline';
 import bcrypt from 'bcryptjs';
-import connectDB from '../lib/mongodb';
-// Medicines are still on Mongo until the inventory domain moves (docs/postgres-migration/PROGRESS.md).
-import Medicine from '../models/Medicine';
+import { createMedicine } from '../lib/data/medicines';
 import { closeDb } from '../lib/db';
 import { CLINIC_ROLES, createClinic, emailHasAccount } from '../lib/data/clinics';
 import { subdomainTaken } from '../lib/data/tenants';
@@ -20,8 +17,25 @@ const rl = readline.createInterface({
   output: process.stdout,
 });
 
+// Answers are queued as lines arrive, so piped input (all lines at once) works like typing.
+const lines: string[] = [];
+const waiting: ((line: string) => void)[] = [];
+let inputClosed = false;
+rl.on('line', (line) => {
+  const next = waiting.shift();
+  if (next) next(line);
+  else lines.push(line);
+});
+rl.on('close', () => {
+  inputClosed = true;
+  for (const next of waiting.splice(0)) next('');
+});
+
 function question(query: string): Promise<string> {
-  return new Promise((resolve) => rl.question(query, resolve));
+  process.stdout.write(query);
+  if (lines.length) return Promise.resolve(lines.shift()!);
+  if (inputClosed) return Promise.resolve('');
+  return new Promise((resolve) => waiting.push(resolve));
 }
 
 function log(message: string, type: 'info' | 'success' | 'error' | 'warning' = 'info') {
@@ -173,13 +187,12 @@ async function onboardTenant() {
       rl.close();
       process.exit(1);
     }
-    const tenantId = new mongoose.Types.ObjectId(created.tenantId);
+    const tenantId = created.tenantId;
     const tenant = { name: tenantName.trim(), displayName: displayName.trim(), subdomain: subdomain!, status: 'active' };
     const adminUser = { name: adminName.trim(), email: adminEmail.toLowerCase().trim() };
     log(`Clinic "${tenant.name}" created with ${CLINIC_ROLES.length} roles, its admin and settings`, 'success');
     log(`Trial subscription expires: ${trialExpiresAt.toLocaleDateString()}`, 'info');
 
-    await connectDB();
     // Step 10: Create Default Medicines
     log('\nCreating default medicines...', 'info');
     const medicinesData = [
@@ -191,9 +204,8 @@ async function onboardTenant() {
     ];
 
     for (const medData of medicinesData) {
-      await Medicine.create({
+      await createMedicine(tenantId, {
         ...medData,
-        tenantId,
         unit: 'mg',
         route: 'oral',
         indications: ['Pain relief', 'Fever'],
@@ -247,7 +259,6 @@ async function onboardTenant() {
 
     rl.close();
     await closeDb();
-    await mongoose.disconnect();
     process.exit(0);
   } catch (error: any) {
     log(`Error during onboarding: ${error.message}`, 'error');

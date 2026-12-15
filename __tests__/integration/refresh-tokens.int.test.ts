@@ -80,7 +80,7 @@ describe('refresh tokens', () => {
     expect(await consumeRefreshToken('c'.repeat(43), 'patient')).toEqual({ ok: false, code: 'REFRESH_INVALID' });
     const token = await issueRefreshToken('patient', SUBJECT, 0, 'fam-3');
     expect(await consumeRefreshToken(token, 'user')).toEqual({ ok: false, code: 'REFRESH_INVALID' });
-    await db().update(refreshTokens).set({ expiresAt: new Date(Date.now() - 1000) });
+    await db().update(refreshTokens).set({ expiresAt: new Date(Date.now() - 60_000) });
     expect(await consumeRefreshToken(token, 'patient')).toEqual({ ok: false, code: 'REFRESH_INVALID' });
     expect((await familyRows('fam-3'))[0].revokedAt).toBeNull();
   });

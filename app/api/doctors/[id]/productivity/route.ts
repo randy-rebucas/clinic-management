@@ -1,11 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
 import { getDoctor, myDoctorProfileId } from '@/lib/data/doctors';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import {
   requireTenantSession,
   isTenantSessionError,
-  tenantFilter,
   isValidId,
   notFound,
 } from '@/lib/api/tenant-session';
@@ -22,7 +20,6 @@ export async function GET(
   const { session, tenantId } = ctx;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Doctor');
 

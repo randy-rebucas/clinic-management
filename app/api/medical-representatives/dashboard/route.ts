@@ -1,18 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
-import Product from '@/models/Product';
-import SupportRequestModel from '@/models/SupportRequest';
+import { repDashboardFigures, repDashboardProfile } from '@/lib/data/rep-field';
+import { openSupportRequestCount } from '@/lib/data/support';
 import { localNow, parseVisitDay } from '@/lib/rep-visit-rules';
-import { requireRepSession, isRepSessionError, repProfileFilter } from '../_lib/rep-session';
+import { requireRepSession, isRepSessionError, repOwner } from '../_lib/rep-session';
 
 const EXPIRY_WINDOW_DAYS = 30;
 /** The rep app's calendar: visit days are clinic days, and the clinics are in the Philippines. */
 const REP_TIME_ZONE = 'Asia/Manila';
 /** Most of today's stops returned for the route (Google Maps takes 9 in between plus the end). */
 const TODAY_LIMIT = 20;
-const VISIT_FIELDS = 'clinicId clinicName clinicLocation purpose date time duration status checkedInAt';
 /** Weeks in Home's visit chart, this one included. */
 const TREND_WEEKS = 8;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -22,7 +18,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * still-open ones (requested or scheduled). Cancelled, declined and no-show visits aren't counted.
  * `days` is the per-day aggregation; visit days are UTC midnights, so day keys are ISO dates.
  */
-function weeklySeries(weekStart: Date, days: { _id: Date; completed: number; open: number }[]) {
+function weeklySeries(weekStart: Date, days: { _id: Date | string; completed: number; open: number }[]) {
   const weeks = Array.from({ length: TREND_WEEKS }, (_, i) => ({
     week: new Date(weekStart.getTime() + i * 7 * DAY_MS).toISOString().slice(0, 10),
     completed: 0,
@@ -50,74 +46,26 @@ export async function GET(request: NextRequest) {
     const rep = await requireRepSession();
     if (isRepSessionError(rep)) return rep;
 
-    await connectDB();
-
     const now = new Date();
     const todayStart = parseVisitDay(localNow(REP_TIME_ZONE, now).day)!;
     const monthStart = new Date(Date.UTC(todayStart.getUTCFullYear(), todayStart.getUTCMonth(), 1));
     const nextMonthStart = new Date(Date.UTC(todayStart.getUTCFullYear(), todayStart.getUTCMonth() + 1, 1));
-    const owner = rep.ownerFilter;
-    const thisMonth = { $gte: monthStart, $lt: nextMonthStart };
     // Monday of this week (getUTCDay: Sunday 0), then back TREND_WEEKS - 1 weeks.
     const thisMonday = new Date(todayStart.getTime() - ((todayStart.getUTCDay() + 6) % 7) * DAY_MS);
     const trendStart = new Date(thisMonday.getTime() - (TREND_WEEKS - 1) * 7 * DAY_MS);
     const trendEnd = new Date(thisMonday.getTime() + 7 * DAY_MS);
 
-    const [
-      profile,
-      totalVisits,
-      visitsThisMonth,
-      completedThisMonth,
-      upcomingVisits,
-      pendingRequests,
-      nextVisits,
-      todayVisits,
-      activeProducts,
-      expiringProducts,
-      openSupportRequests,
-      trendDays,
-    ] = await Promise.all([
-      MedicalRepresentative.findOne(repProfileFilter(rep))
-        // No profileImage: it can be a 2 MB data URI; the profile screen loads it from /session.
-        .select('firstName lastName company title territory isActivated status')
-        .lean(),
-      MedicalRepresentativeVisit.countDocuments(owner),
-      MedicalRepresentativeVisit.countDocuments({ ...owner, date: thisMonth, status: { $nin: ['cancelled', 'declined'] } }),
-      MedicalRepresentativeVisit.countDocuments({ ...owner, date: thisMonth, status: 'completed' }),
-      MedicalRepresentativeVisit.countDocuments({ ...owner, date: { $gte: todayStart }, status: 'scheduled' }),
-      MedicalRepresentativeVisit.countDocuments({ ...owner, date: { $gte: todayStart }, status: 'requested' }),
-      MedicalRepresentativeVisit.find({ ...owner, date: { $gte: todayStart }, status: 'scheduled' })
-        .select(VISIT_FIELDS)
-        .sort({ date: 1, time: 1 })
-        .limit(5)
-        .lean(),
-      MedicalRepresentativeVisit.find({ ...owner, date: todayStart, status: 'scheduled' })
-        .select(VISIT_FIELDS)
-        .sort({ time: 1 })
-        .limit(TODAY_LIMIT)
-        .lean(),
-      Product.countDocuments({ ...owner, status: 'active' }),
-      // Already expired counts too: a rep still carrying expired stock needs to know first.
-      Product.countDocuments({ ...owner, status: 'active', expiryDate: { $lt: new Date(todayStart.getTime() + (EXPIRY_WINDOW_DAYS + 1) * DAY_MS) } }),
-      SupportRequestModel.countDocuments({ ...owner, status: { $in: ['open', 'in-progress'] } }),
-      // Per day, not per week: at most 56 groups, and no $dateTrunc week maths in the database.
-      MedicalRepresentativeVisit.aggregate<{ _id: Date; completed: number; open: number }>([
-        {
-          $match: {
-            ...owner,
-            date: { $gte: trendStart, $lt: trendEnd },
-            status: { $in: ['completed', 'scheduled', 'requested'] },
-          },
-        },
-        {
-          $group: {
-            _id: '$date',
-            completed: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, 1, 0] } },
-            open: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, 0, 1] } },
-          },
-        },
-      ]),
+    const [profile, figures, openSupportRequests] = await Promise.all([
+      repDashboardProfile(rep.owner),
+      // Already expired products count too: a rep still carrying expired stock needs to know first.
+      repDashboardFigures(
+        rep.owner,
+        { todayStart, monthStart, nextMonthStart, trendStart, trendEnd, expiryBefore: new Date(todayStart.getTime() + (EXPIRY_WINDOW_DAYS + 1) * DAY_MS) },
+        TODAY_LIMIT
+      ),
+      openSupportRequestCount(repOwner(rep)),
     ]);
+    const { counts, nextVisits, todayVisits, trend: trendDays } = figures;
 
     if (!profile) {
       return NextResponse.json({ success: false, error: 'Medical representative not found' }, { status: 404 });
@@ -128,13 +76,13 @@ export async function GET(request: NextRequest) {
       data: {
         profile,
         stats: {
-          totalVisits,
-          visitsThisMonth,
-          completedThisMonth,
-          upcomingVisits,
-          pendingRequests,
-          activeProducts,
-          expiringProducts,
+          totalVisits: counts.totalVisits,
+          visitsThisMonth: counts.visitsThisMonth,
+          completedThisMonth: counts.completedThisMonth,
+          upcomingVisits: counts.upcomingVisits,
+          pendingRequests: counts.pendingRequests,
+          activeProducts: counts.activeProducts,
+          expiringProducts: counts.expiringProducts,
           openSupportRequests,
         },
         nextVisits,

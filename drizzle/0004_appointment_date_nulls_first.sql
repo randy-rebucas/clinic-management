@@ -1,0 +1,2 @@
+DROP INDEX "appointments_tenant_date_time_idx";--> statement-breakpoint
+CREATE INDEX "appointments_tenant_date_time_idx" ON "appointments" USING btree ("tenant_id","appointment_date" NULLS FIRST,"appointment_time" NULLS FIRST);

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { getSignInPatient } from '@/lib/data/patient-auth';
+import { isHexId } from '@/lib/db/ids';
 import logger from '@/lib/logger';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { otpAvailable } from '@/lib/otp';
@@ -25,8 +25,8 @@ export async function POST(request: NextRequest) {
   if (limited) return limited;
 
   try {
-    await connectDB();
-    const patient = await Patient.findById(session.patientId).select('phone active').lean<{ phone?: string; active?: boolean } | null>();
+    const id = String(session.patientId).toLowerCase();
+    const patient = isHexId(id) ? await getSignInPatient(id) : null;
     if (!patient || patient.active === false) {
       return NextResponse.json({ success: false, error: 'Account is inactive.' }, { status: 403 });
     }

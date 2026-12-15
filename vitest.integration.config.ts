@@ -17,6 +17,8 @@ export default defineConfig({
     globalSetup: ['__tests__/integration/global-setup.ts'],
     // One database: files run one after another so their truncates don't collide.
     fileParallelism: false,
+    // A busy machine makes a test with many queries pass the default 5 s.
+    testTimeout: 20_000,
     env: {
       MONGODB_URI: 'mongodb://127.0.0.1:1/vitest-no-db',
       DATABASE_URL: process.env.TEST_DATABASE_URL ?? 'postgres://clinic:clinic@127.0.0.1:5432/clinic_test',

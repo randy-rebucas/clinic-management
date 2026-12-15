@@ -1,9 +1,9 @@
 import 'server-only';
 import { randomBytes } from 'crypto';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import PaymentAccount, { isOnlineProvider, type IPaymentAccount } from '@/models/PaymentAccount';
-import Doctor from '@/models/Doctor';
+import { isOnlineProvider } from './providers';
+import { isHexId } from '@/lib/db/ids';
+import { doctorExists } from '@/lib/data/doctors';
+import { listAccountRows, payableAccounts, type PaymentAccountRecord } from '@/lib/data/payment-accounts';
 import { decryptData, encryptData } from '@/lib/encryption';
 import { isAdmin } from '@/app/lib/auth-helpers';
 import { myDoctorProfileId } from '@/lib/doctor-access';
@@ -12,7 +12,7 @@ import type { GatewayCredentials } from './types';
 import type { AccountInput, PaymentAccountView } from './account-schema';
 
 /**
- * Clinics' and doctors' own payment accounts (models/PaymentAccount.ts): who may manage them,
+ * Clinics' and doctors' own payment accounts (lib/data/payment-accounts.ts): who may manage them,
  * the view sent to browsers (never a secret), and which account an invoice is paid into.
  */
 
@@ -22,7 +22,7 @@ function appBase(): string {
   return (process.env.APP_BASE_URL || process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000').replace(/\/$/, '');
 }
 
-export function webhookUrlFor(acct: Pick<IPaymentAccount, 'provider' | 'webhookToken'>): string {
+export function webhookUrlFor(acct: Pick<PaymentAccountRecord, 'provider' | 'webhookToken'>): string {
   return `${appBase()}/api/payments/webhook/${acct.provider}/${acct.webhookToken}`;
 }
 
@@ -58,32 +58,15 @@ export function toPublic(acct: any, doctorNames?: Map<string, string>): PaymentA
   };
 }
 
-/** A loaded account document (with its secret fields selected) as browsers see it. */
-export function accountView(acct: IPaymentAccount): PaymentAccountView {
-  const o = acct.toObject();
-  return toPublic({ ...o, webhookSecretSet: !!o.webhookSecretEnc, manual: o.manual ? { ...o.manual, hasQr: !!o.manual.qrImage } : undefined });
+/** A loaded account (with its secrets and QR) as browsers see it. */
+export function accountView(acct: PaymentAccountRecord): PaymentAccountView {
+  return toPublic({ ...acct, webhookSecretSet: !!acct.webhookSecretEnc, manual: acct.manual ? { ...acct.manual, hasQr: !!acct.manual.qrImage } : undefined });
 }
 
 /** Accounts of a clinic, as browsers see them. `doctorId` narrows to one doctor's. */
 export async function listAccounts(tenantId: string, opts: { doctorId?: string | null; ownerType?: 'clinic' | 'doctor' } = {}): Promise<PaymentAccountView[]> {
-  await connectDB();
-  const filter: Record<string, unknown> = { tenantId: new Types.ObjectId(tenantId) };
-  if (opts.ownerType) filter.ownerType = opts.ownerType;
-  if (opts.doctorId) filter.doctorId = new Types.ObjectId(opts.doctorId);
-  const rows = await PaymentAccount.find(filter)
-    .select('+webhookSecretEnc +manual.qrImage')
-    .sort({ ownerType: 1, isDefault: -1, createdAt: 1 })
-    .lean<any[]>();
-  const doctorIds = [...new Set(rows.map((r) => r.doctorId).filter(Boolean).map(String))];
-  const doctors = doctorIds.length
-    ? await Doctor.find({ _id: { $in: doctorIds.map((d) => new Types.ObjectId(d)) }, tenantId: new Types.ObjectId(tenantId) })
-        .select('firstName lastName title')
-        .lean<any[]>()
-    : [];
-  const names = new Map(doctors.map((d) => [String(d._id), [d.title, d.firstName, d.lastName].filter(Boolean).join(' ')]));
-  return rows.map((r) =>
-    toPublic({ ...r, webhookSecretSet: !!r.webhookSecretEnc, manual: r.manual ? { ...r.manual, hasQr: !!r.manual.qrImage } : r.manual }, names)
-  );
+  const rows = await listAccountRows(tenantId, opts);
+  return rows.map((r) => toPublic(r.record, r.doctorNames));
 }
 
 export type ManageScope = { ok: true; doctorId: string | null } | { ok: false; status: number; error: string };
@@ -103,14 +86,14 @@ export async function canManage(
   }
   const mine = await myDoctorProfileId(tenantId, session.userId);
   const target = doctorId || mine;
-  if (!target || !Types.ObjectId.isValid(target)) return { ok: false, status: 400, error: 'Choose the doctor this account belongs to.' };
-  if (!isAdmin(session) && target !== mine) return { ok: false, status: 403, error: 'You can only manage your own payment account.' };
-  const exists = await Doctor.exists({ _id: new Types.ObjectId(target), tenantId: new Types.ObjectId(tenantId) });
-  return exists ? { ok: true, doctorId: target } : { ok: false, status: 404, error: 'Doctor not found' };
+  if (!target || !isHexId(target.toLowerCase())) return { ok: false, status: 400, error: 'Choose the doctor this account belongs to.' };
+  if (!isAdmin(session) && target.toLowerCase() !== mine?.toLowerCase()) return { ok: false, status: 403, error: 'You can only manage your own payment account.' };
+  const exists = await doctorExists(tenantId, target.toLowerCase());
+  return exists ? { ok: true, doctorId: target.toLowerCase() } : { ok: false, status: 404, error: 'Doctor not found' };
 }
 
 /** The account with its decrypted credentials, for a server-side call to its provider. */
-export async function loadCredentials(acct: Pick<IPaymentAccount, 'secretKeyEnc' | 'webhookSecretEnc' | 'publicKey' | 'mode'>): Promise<GatewayCredentials | null> {
+export async function loadCredentials(acct: Pick<PaymentAccountRecord, 'secretKeyEnc' | 'webhookSecretEnc' | 'publicKey' | 'mode'>): Promise<GatewayCredentials | null> {
   if (!acct.secretKeyEnc) return null;
   try {
     return {
@@ -129,7 +112,7 @@ export async function loadCredentials(acct: Pick<IPaymentAccount, 'secretKeyEnc'
  * Apply a form's values to an account: secrets are encrypted and checked with the provider
  * first; a blank secret keeps the stored one. Returns an error message to show, or null.
  */
-export async function applyAccountInput(acct: IPaymentAccount, input: AccountInput, isNew: boolean): Promise<string | null> {
+export async function applyAccountInput(acct: PaymentAccountRecord, input: AccountInput, isNew: boolean): Promise<string | null> {
   acct.label = input.label;
   if (input.enabled !== undefined) acct.enabled = input.enabled;
   if (isOnlineProvider(acct.provider)) {
@@ -164,18 +147,9 @@ export async function applyAccountInput(acct: IPaymentAccount, input: AccountInp
   return null;
 }
 
-/** Make `acct` its owner's default (clearing the old one first: one default per owner). */
-export async function setDefault(acct: IPaymentAccount): Promise<void> {
-  await PaymentAccount.updateMany(
-    { tenantId: acct.tenantId, ownerType: acct.ownerType, doctorId: acct.doctorId ?? { $exists: false }, _id: { $ne: acct._id } },
-    { $set: { isDefault: false } }
-  );
-  acct.isDefault = true;
-}
-
 export interface InvoicePayOptions {
   /** Accounts the patient may pay this invoice into, the default first. */
-  accounts: IPaymentAccount[];
+  accounts: PaymentAccountRecord[];
   defaultId: string | null;
 }
 
@@ -184,15 +158,12 @@ export interface InvoicePayOptions {
  * doctor's professional fee (their default first), then the clinic's. The platform's account
  * is never among them.
  */
-export async function invoicePayOptions(tenantId: string | Types.ObjectId, invoice: { professionalFeeDoctor?: unknown }): Promise<InvoicePayOptions> {
-  await connectDB();
-  const tid = new Types.ObjectId(String(tenantId));
-  const doctorId = invoice.professionalFeeDoctor ? String((invoice.professionalFeeDoctor as any)?._id ?? invoice.professionalFeeDoctor) : null;
-  const or: Record<string, unknown>[] = [{ ownerType: 'clinic' }];
-  if (doctorId && Types.ObjectId.isValid(doctorId)) or.push({ ownerType: 'doctor', doctorId: new Types.ObjectId(doctorId) });
-  const rows = await PaymentAccount.find({ tenantId: tid, enabled: true, $or: or }).select('+secretKeyEnc +webhookSecretEnc +manual.qrImage');
+export async function invoicePayOptions(tenantId: string, invoice: { professionalFeeDoctor?: unknown }): Promise<InvoicePayOptions> {
+  const fee = invoice.professionalFeeDoctor;
+  const doctorId = fee ? String((fee as any)?._id ?? fee) : null;
+  const rows = await payableAccounts(String(tenantId), doctorId);
   const usable = rows.filter((a) => !isOnlineProvider(a.provider) || (a.secretKeyEnc && adapterFor(a.provider)));
-  const rank = (a: IPaymentAccount) => (a.ownerType === 'doctor' ? 0 : 2) + (a.isDefault ? 0 : 1);
+  const rank = (a: PaymentAccountRecord) => (a.ownerType === 'doctor' ? 0 : 2) + (a.isDefault ? 0 : 1);
   usable.sort((a, b) => rank(a) - rank(b));
   return { accounts: usable, defaultId: usable[0] ? String(usable[0]._id) : null };
 }

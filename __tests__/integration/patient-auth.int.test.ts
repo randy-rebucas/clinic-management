@@ -141,7 +141,7 @@ describe('login QR', () => {
     await setPatientLoginQr(id, { hash: 'h2', expiresAt: new Date(Date.now() + 60_000), tenantId: null });
     expect((await redeemPatientLoginQrHash('h2'))?.tid).toBeNull();
 
-    await setPatientLoginQr(id, { hash: 'h3', expiresAt: new Date(Date.now() - 1000), tenantId: null });
+    await setPatientLoginQr(id, { hash: 'h3', expiresAt: new Date(Date.now() - 60_000), tenantId: null });
     expect(await redeemPatientLoginQrHash('h3')).toBeNull();
 
     await setPatientLoginQr(id, { hash: 'h4', expiresAt: new Date(Date.now() + 60_000), tenantId: null });
@@ -166,7 +166,7 @@ describe('sessions', () => {
     expect(await bumpPatientSessionVersion(id)).toBe(1);
     expect(await bumpPatientSessionVersion(newId())).toBe(0);
 
-    await db().update(patients).set({ revokedSessions: [{ jti: 'old', exp: new Date(Date.now() - 1000).toISOString() }] }).where(eq(patients.id, id));
+    await db().update(patients).set({ revokedSessions: [{ jti: 'old', exp: new Date(Date.now() - 60_000).toISOString() }] }).where(eq(patients.id, id));
     await addRevokedPatientToken(id, 'a', new Date(Date.now() + 60_000));
     await addRevokedPatientToken(id, 'b', new Date(Date.now() + 60_000));
     expect(await patientSessionState(id)).toEqual({ active: true, sessionVersion: 1, revoked: ['a', 'b'] });

@@ -3,6 +3,7 @@ import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 import { logDataExport } from '@/lib/audit';
 import { exportClinicPatients } from '@/lib/data/patients';
+import { readJson } from '@/lib/api/validate';
 
 const MAX_EXPORT = 1000;
 
@@ -43,7 +44,7 @@ export async function POST(request: NextRequest) {
   if (permissionCheck) return permissionCheck;
 
   try {
-    const body = await request.json().catch(() => null);
+    const body = await readJson(request).catch(() => null);
     const { patientIds = [], format = 'csv' } = body ?? {};
     const columns: string[] | undefined = Array.isArray(body?.columns)
       ? body.columns.filter((c: unknown): c is string => typeof c === 'string' && EXPORTABLE_COLUMNS.has(c))

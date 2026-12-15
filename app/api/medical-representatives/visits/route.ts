@@ -1,12 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withIdempotency } from '@/lib/idempotency';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
-import { Types } from 'mongoose';
+import { insertRepVisit, listRepVisits, repHasOpenBooking, repVisitOutcomeGroups, type NewRepVisit, type RepVisitFilters } from '@/lib/data/rep-field';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
 import { getClinicForReps, repMayBook, slotRemaining, notifyClinicOfVisit } from '@/lib/rep-visits';
 import { repBookingAccess } from '@/lib/rep-billing';
-import { REP_VISIT_STATUSES, PERSONAL_VISIT_STATUSES, ACTIVE_CLINIC_STATUSES, parseVisitDay, localNow } from '@/lib/rep-visit-rules';
+import { REP_VISIT_STATUSES, PERSONAL_VISIT_STATUSES, parseVisitDay, localNow } from '@/lib/rep-visit-rules';
 import { requireRepSession, isRepSessionError } from '../_lib/rep-session';
 import {
   loadRepProfileForVisits,
@@ -16,6 +14,7 @@ import {
   type RepProfileForVisits,
   resolveLinkedClinic,
 } from '../_lib/rep-visit-input';
+import { readJson } from '@/lib/api/validate';
 
 /** The rep app's calendar: visit days are clinic days, and the clinics are in the Philippines. */
 const REP_TIME_ZONE = 'Asia/Manila';
@@ -52,63 +51,44 @@ export async function GET(request: NextRequest) {
     const page = Math.max(1, parseInt(searchParams.get('page') ?? '1', 10) || 1);
     const limit = Math.min(100, Math.max(1, parseInt(searchParams.get('limit') ?? '50', 10) || 50));
 
-    const query: Record<string, unknown> = { ...rep.ownerFilter };
+    const filters: RepVisitFilters = {};
     const status = searchParams.get('status');
     if (status) {
       const statuses = [...new Set(status.split(',').map((s) => s.trim()))];
       if (statuses.some((s) => !(REP_VISIT_STATUSES as readonly string[]).includes(s))) {
         return NextResponse.json({ success: false, error: 'Invalid status value.' }, { status: 400 });
       }
-      query.status = statuses.length === 1 ? statuses[0] : { $in: statuses };
+      filters.statuses = statuses;
     }
     const sortParam = searchParams.get('sort') ?? 'desc';
     if (sortParam !== 'asc' && sortParam !== 'desc') {
       return NextResponse.json({ success: false, error: 'Invalid sort value.' }, { status: 400 });
     }
-    const sort: Record<string, 1 | -1> =
-      // "HH:mm" strings sort correctly as text; without `time` a day's visits came in creation order.
-      sortParam === 'asc' ? { date: 1, time: 1, createdAt: 1 } : { date: -1, time: -1, createdAt: -1 };
     const clinicId = searchParams.get('clinicId');
     if (clinicId) {
       if (!isValidId(clinicId)) return NextResponse.json({ success: false, error: 'Invalid clinicId.' }, { status: 400 });
-      query.clinicId = new Types.ObjectId(clinicId);
+      filters.clinicId = clinicId;
     } else if (searchParams.get('own') === '1') {
-      // Own log entries have no clinic; null matches a missing field too.
-      query.clinicId = null;
+      // Own log entries have no clinic.
+      filters.own = true;
     }
-    const dateRange: Record<string, Date> = {};
-    for (const [param, op] of [['from', '$gte'], ['to', '$lte']] as const) {
+    for (const param of ['from', 'to'] as const) {
       const value = searchParams.get(param);
       if (!value) continue;
       const parsed = new Date(value);
       if (isNaN(parsed.getTime())) {
         return NextResponse.json({ success: false, error: `Invalid ${param} date.` }, { status: 400 });
       }
-      dateRange[op] = parsed;
+      filters[param] = parsed;
     }
-    if (Object.keys(dateRange).length) query.date = dateRange;
-
-    await connectDB();
 
     const wantSummary = searchParams.get('summary') === '1';
-    // The outcome counts ignore the status filter: they are what the rep filters by.
-    const summaryQuery = { ...query };
-    delete summaryQuery.status;
     const todayStart = parseVisitDay(localNow(REP_TIME_ZONE).day)!;
 
-    const [visits, total, outcomes] = await Promise.all([
-      MedicalRepresentativeVisit.find(query)
-        .sort(sort)
-        .skip((page - 1) * limit)
-        .limit(limit)
-        .lean(),
-      MedicalRepresentativeVisit.countDocuments(query),
-      wantSummary
-        ? MedicalRepresentativeVisit.aggregate<{ _id: { status: string; past: boolean }; n: number }>([
-            { $match: summaryQuery },
-            { $group: { _id: { status: '$status', past: { $lt: ['$date', todayStart] } }, n: { $sum: 1 } } },
-          ])
-        : null,
+    // "HH:mm" strings sort correctly as text; the outcome counts ignore the status filter.
+    const [{ data: visits, total }, outcomes] = await Promise.all([
+      listRepVisits(rep.owner, filters, sortParam, (page - 1) * limit, limit),
+      wantSummary ? repVisitOutcomeGroups(rep.owner, filters, todayStart) : null,
     ]);
 
     return NextResponse.json({
@@ -139,7 +119,7 @@ async function create(request: NextRequest) {
 
     let body: Record<string, unknown>;
     try {
-      body = await request.json();
+      body = await readJson(request);
     } catch {
       return NextResponse.json(
         { success: false, error: 'Invalid request body' },
@@ -176,13 +156,11 @@ async function create(request: NextRequest) {
       return NextResponse.json({ success: false, error: 'Time must be in HH:mm format.' }, { status: 400 });
     }
 
-    await connectDB();
-
     const productIds = await resolveVisitProducts(rep, body.productIds);
     if (productIds instanceof NextResponse) return productIds;
 
     let parsedDate: Date | null;
-    const linked: Record<string, unknown> = {};
+    const linked: Pick<NewRepVisit, 'clinicId' | 'medicalRepresentativeId' | 'linkedClinicId'> = {};
     let profile: RepProfileForVisits | null = null;
 
     if (clinicId) {
@@ -202,19 +180,14 @@ async function create(request: NextRequest) {
       if (remaining === null) return visitError(400, 'The clinic does not take rep visits at that time.', 'SLOT_UNAVAILABLE');
       if (remaining <= 0) return visitError(409, 'That slot is full. Pick another time.', 'SLOT_FULL');
 
-      const duplicate = await MedicalRepresentativeVisit.exists({
-        ...rep.ownerFilter,
-        clinicId: new Types.ObjectId(clinic.id),
-        date: parsedDate,
-        status: { $in: ACTIVE_CLINIC_STATUSES },
-      });
+      const duplicate = await repHasOpenBooking(rep.owner, clinic.id, parsedDate);
       if (duplicate) return visitError(409, 'You already have a visit with this clinic that day.', 'DUPLICATE_REQUEST');
 
       clinicName = clinic.name;
       clinicLocation = clinic.location;
       duration = clinic.settings.slotMinutes;
       status = 'requested';
-      Object.assign(linked, { clinicId: new Types.ObjectId(clinic.id), medicalRepresentativeId: profile._id });
+      Object.assign(linked, { clinicId: clinic.id, medicalRepresentativeId: profile._id });
     } else {
       if (!(PERSONAL_VISIT_STATUSES as readonly string[]).includes(status)) {
         return NextResponse.json({ success: false, error: 'Invalid status value.' }, { status: 400 });
@@ -233,22 +206,24 @@ async function create(request: NextRequest) {
       }
     }
 
-    const visit = await MedicalRepresentativeVisit.create({
-      ...rep.ownerFilter,
-      ...linked,
-      clinicName,
-      clinicLocation,
-      purpose,
-      date: parsedDate,
-      time,
-      duration,
-      status,
-      notes,
-      ...(productIds ? { productIds } : {}),
-    });
+    const visit = await insertRepVisit(
+      rep.owner,
+      {
+        ...linked,
+        clinicName,
+        clinicLocation,
+        purpose,
+        date: parsedDate,
+        time,
+        duration,
+        status: status as NewRepVisit['status'],
+        notes,
+      },
+      productIds
+    );
 
     if (profile) {
-      await notifyClinicOfVisit(visit, 'requested', { name: repDisplayName(profile), company: profile.company });
+      await notifyClinicOfVisit(visit as any, 'requested', { name: repDisplayName(profile), company: profile.company });
     }
 
     return NextResponse.json({
@@ -272,5 +247,5 @@ async function create(request: NextRequest) {
 export async function POST(request: NextRequest) {
   const rep = await requireRepSession();
   if (isRepSessionError(rep)) return rep;
-  return withIdempotency(request, rep.userObjectId, 'rep-visit', () => create(request));
+  return withIdempotency(request, rep.owner.userId, 'rep-visit', () => create(request));
 }

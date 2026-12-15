@@ -1,13 +1,10 @@
 import webpush from 'web-push';
 import { Expo, ExpoPushMessage, ExpoPushTicket } from 'expo-server-sdk';
-import connectDB from '@/lib/mongodb';
-import PushSubscription from '@/models/PushSubscription';
-import MobileDevice, { PushCategory } from '@/models/MobileDevice';
-import NotificationPreference from '@/models/NotificationPreference';
-import type { NotificationPriority } from '@/models/Notification';
-import { shouldDeliverPush, type DeliveryPreferences } from '@/lib/notification-policy';
-import User from '@/models/User';
-import { Types } from 'mongoose';
+import type { PushCategory } from '@/lib/push-categories';
+import { clearPushTokens, patientPushTokens, userPushTokens } from '@/lib/data/devices';
+import type { NotificationPriority } from '@/lib/db/schema';
+import { shouldDeliverPush } from '@/lib/notification-policy';
+import { deletePushEndpoints, isActiveUser, patientFirstName, preferencesOfUsers, pushSubscriptionsFor } from '@/lib/data/notifications';
 
 const expo = new Expo();
 
@@ -44,9 +41,7 @@ export interface PushPayload {
 async function usersHoldingPush(userIds: string[], priority?: NotificationPriority): Promise<Set<string>> {
   if (priority === 'urgent' || !userIds.length) return new Set();
   try {
-    const rows = await NotificationPreference.find({ userId: { $in: userIds.map((id) => new Types.ObjectId(id)) } })
-      .select('userId pausedUntil quietHours')
-      .lean<(DeliveryPreferences & { userId: Types.ObjectId })[]>();
+    const rows = await preferencesOfUsers(userIds);
     const now = new Date();
     return new Set(rows.filter((row) => !shouldDeliverPush(row, priority, now)).map((row) => String(row.userId)));
   } catch (error) {
@@ -67,14 +62,9 @@ export async function sendPushToUser(
   ensureVapidConfigured();
   if (!vapidConfigured) return;
 
-  await connectDB();
-
   if ((await usersHoldingPush([userId], payload.priority)).has(userId)) return;
 
-  const query: any = { userId: new Types.ObjectId(userId) };
-  if (tenantId) query.tenantId = new Types.ObjectId(tenantId);
-
-  const subscriptions = await PushSubscription.find(query).lean();
+  const subscriptions = await pushSubscriptionsFor({ userId, tenantId });
   if (!subscriptions.length) return;
 
   const staleEndpoints: string[] = [];
@@ -95,7 +85,7 @@ export async function sendPushToUser(
   );
 
   if (staleEndpoints.length) {
-    await PushSubscription.deleteMany({ endpoint: { $in: staleEndpoints } });
+    await deletePushEndpoints(staleEndpoints);
   }
 }
 
@@ -114,38 +104,47 @@ export async function sendPushToUser(
  *
  * Delivered to every device of the person (devices register under whichever of their linked
  * records they signed in with) and to their family managers' devices, whose copy names the
- * family member and carries `data.profileId` so the app opens that profile.
+ * family member. `data.profileId` says whose profile the app must open: the family member's
+ * record, or on the person's own devices the record that device signed in as (so a push about
+ * yourself doesn't open under the family member you were looking at).
  */
 export async function sendPushToPatientDevices(
   patientId: string,
   payload: PushPayload,
-  options: { tenantId?: string | Types.ObjectId | null } = {}
+  options: { tenantId?: string | { toString(): string } | null } = {}
 ): Promise<{ sent: boolean }> {
-  const scopes: Record<string, unknown>[] = [{ tenantId: null }];
-  if (options.tenantId) scopes.push({ tenantId: new Types.ObjectId(String(options.tenantId)) });
+  const tenantId = options.tenantId ? String(options.tenantId) : null;
 
   const { personRecordIds, guardianRecordIds } = await import('@/lib/patient-family');
   const { accountManagerRecordIds } = await import('@/lib/emcr/account');
   const [ownIds, guardianIds, accountManagerIds] = await Promise.all([
     personRecordIds(patientId).catch(() => []),
-    guardianRecordIds(patientId, options.tenantId).catch(() => []),
-    accountManagerRecordIds(patientId, options.tenantId).catch(() => []),
+    guardianRecordIds(patientId, tenantId).catch(() => []),
+    accountManagerRecordIds(patientId, tenantId).catch(() => []),
   ]);
-  const own = ownIds.length ? ownIds : [new Types.ObjectId(patientId)];
+  const own = ownIds.length ? ownIds : [patientId];
   const ownKeys = new Set(own.map(String));
   const managerMap = new Map([...guardianIds, ...accountManagerIds].map((id) => [String(id), id]));
   const managers = [...managerMap.values()].filter((id) => !ownKeys.has(String(id)));
 
-  const self = await sendToMobileDevices({ patientId: { $in: own }, $or: scopes }, payload);
+  const category = pushCategoryForTag(payload.tag);
+  const selfTokens = new Map<string, string[]>();
+  for (const { token, patientId: signedInAs } of await patientPushTokens(own, tenantId, category)) {
+    selfTokens.set(signedInAs, [...(selfTokens.get(signedInAs) ?? []), token]);
+  }
+  const self = { sent: false };
+  for (const [signedInAs, tokens] of selfTokens) {
+    const r = await sendToMobileDevices(tokens, { ...payload, data: { ...payload.data, profileId: signedInAs } });
+    self.sent ||= r.sent;
+  }
   if (!managers.length) return self;
 
-  const Patient = (await import('@/models/Patient')).default;
-  const member = await Patient.findById(patientId).select('firstName').lean<{ firstName?: string } | null>();
+  const memberFirstName = await patientFirstName(patientId);
   const family = await sendToMobileDevices(
-    { patientId: { $in: managers }, $or: scopes },
+    (await patientPushTokens(managers, tenantId, category)).map((d) => d.token),
     {
       ...payload,
-      title: member?.firstName ? `${member.firstName}: ${payload.title}` : payload.title,
+      title: memberFirstName ? `${memberFirstName}: ${payload.title}` : payload.title,
       data: { ...payload.data, profileId: patientId },
     }
   );
@@ -168,14 +167,12 @@ export async function sendPushToUserDevices(
   payload: PushPayload,
   options: { honorQuietHours?: boolean } = {}
 ): Promise<{ sent: boolean }> {
-  await connectDB();
-  const id = new Types.ObjectId(userId);
-  if (!(await User.exists({ _id: id, status: 'active' }))) return { sent: false };
+  if (!(await isActiveUser(userId))) return { sent: false };
   if (options.honorQuietHours && (await usersHoldingPush([userId], payload.priority)).has(userId)) {
     return { sent: false };
   }
   const seenSince = new Date(Date.now() - MOBILE_SESSION_IDLE_MS);
-  return sendToMobileDevices({ userId: id, lastSeenAt: { $gte: seenSince } }, payload);
+  return sendToMobileDevices(await userPushTokens(userId, seenSince, pushCategoryForTag(payload.tag)), payload);
 }
 
 /**
@@ -194,28 +191,13 @@ export function pushCategoryForTag(tag: string | undefined): PushCategory | null
   return null;
 }
 
-async function sendToMobileDevices(
-  owner:
-    | { patientId: { $in: Types.ObjectId[] }; $or?: Record<string, unknown>[] }
-    | { userId: Types.ObjectId; lastSeenAt?: { $gte: Date } },
-  payload: PushPayload
-): Promise<{ sent: boolean }> {
-  await connectDB();
+/** Deliver to these Expo tokens (devices that muted the push's category are already left out). */
+async function sendToMobileDevices(tokens: string[], payload: PushPayload): Promise<{ sent: boolean }> {
+  const validTokens = [...new Set(tokens)].filter((token) => Expo.isExpoPushToken(token));
+  if (!validTokens.length) return { sent: false };
 
-  // Devices that muted this category on the Notification Settings screen are skipped.
-  const category = pushCategoryForTag(payload.tag);
-  const devices = await MobileDevice.find({
-    ...owner,
-    revokedAt: null,
-    pushToken: { $ne: null },
-    ...(category ? { [`pushPrefs.${category}`]: { $ne: false } } : {}),
-  }).lean();
-
-  const validDevices = devices.filter((d) => d.pushToken && Expo.isExpoPushToken(d.pushToken));
-  if (!validDevices.length) return { sent: false };
-
-  const messages: ExpoPushMessage[] = validDevices.map((d) => ({
-    to: d.pushToken as string,
+  const messages: ExpoPushMessage[] = validTokens.map((token) => ({
+    to: token,
     title: payload.title,
     body: payload.body,
     data: { ...payload.data, ...(payload.url ? { url: payload.url } : {}), tag: payload.tag },
@@ -241,10 +223,7 @@ async function sendToMobileDevices(
   });
 
   if (staleTokens.length) {
-    await MobileDevice.updateMany(
-      { pushToken: { $in: staleTokens } },
-      { $set: { pushToken: null } }
-    );
+    await clearPushTokens(staleTokens);
   }
 
   const sent = tickets.some((t) => t.status === 'ok');
@@ -262,11 +241,7 @@ export async function sendPushToTenant(
   ensureVapidConfigured();
   if (!vapidConfigured) return;
 
-  await connectDB();
-
-  const subscriptions = await PushSubscription.find({
-    tenantId: new Types.ObjectId(tenantId),
-  }).lean();
+  const subscriptions = await pushSubscriptionsFor({ tenantId });
 
   if (!subscriptions.length) return;
 
@@ -289,6 +264,6 @@ export async function sendPushToTenant(
   );
 
   if (staleEndpoints.length) {
-    await PushSubscription.deleteMany({ endpoint: { $in: staleEndpoints } });
+    await deletePushEndpoints(staleEndpoints);
   }
 }

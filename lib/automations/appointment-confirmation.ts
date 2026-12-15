@@ -1,21 +1,19 @@
 // Appointment Confirmation Automation
 // Automatically confirms appointments based on patient response
 
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
 import { sendPushToPatientDevices } from '@/lib/push-notifications';
 import { buildAppointmentActionUrl } from '@/lib/appointment-links';
-import { Types } from 'mongoose';
-import { ACTIVE_STATUSES, getAppointmentAnyClinic, getAppointmentRow, setOpenAppointmentStatus } from '@/lib/data/appointments';
+import { ACTIVE_STATUSES, getAppointmentAnyClinic, getAppointmentRow, populateAppointments, setOpenAppointmentStatus } from '@/lib/data/appointments';
 import { appointmentStatusWebhook } from '@/lib/webhook-model-hooks';
 import { getTenantTimezone, displayDate, displayTime, delivered } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface AppointmentConfirmationOptions {
-  appointmentId: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId;
+  appointmentId: string | IdLike;
+  tenantId?: string | IdLike;
   confirmationMethod?: 'sms' | 'email' | 'link';
   sendConfirmation?: boolean;
   sendPush?: boolean;
@@ -34,20 +32,15 @@ export async function sendConfirmationRequest(options: AppointmentConfirmationOp
   error?: string;
 }> {
   try {
-    await connectDB();
+    const appointmentId = String(options.appointmentId);
+    const row = options.tenantId
+      ? await getAppointmentRow(String(options.tenantId), appointmentId)
+      : await getAppointmentAnyClinic(appointmentId);
+    const [appointment] = row
+      ? await populateAppointments(row.tenantId!, [row], { doctorSpecialty: false, provider: false })
+      : [];
 
-    const appointmentId = typeof options.appointmentId === 'string'
-      ? new Types.ObjectId(options.appointmentId)
-      : options.appointmentId;
-
-    const filter: Record<string, unknown> = { _id: appointmentId };
-    if (options.tenantId) filter.tenantId = new Types.ObjectId(String(options.tenantId));
-
-    const appointment = await Appointment.findOne(filter)
-      .populate('patient', 'firstName lastName email phone')
-      .populate('doctor', 'firstName lastName');
-
-    if (!appointment) {
+    if (!row || !appointment) {
       return { success: false, sent: false, error: 'Appointment not found' };
     }
 
@@ -61,18 +54,18 @@ export async function sendConfirmationRequest(options: AppointmentConfirmationOp
       return { success: false, sent: false, error: 'Patient not found' };
     }
 
-    const tz = await getTenantTimezone(appointment.tenantId);
-    const dateText = displayDate(appointment.appointmentDate || appointment.scheduledAt, tz);
-    const timeText = displayTime(appointment.appointmentTime);
+    const tz = await getTenantTimezone(row.tenantId);
+    const dateText = displayDate(row.appointmentDate || row.scheduledAt, tz);
+    const timeText = displayTime(row.appointmentTime);
     const doctor = appointment.doctor as any;
 
     let sent = false;
 
     if ((options.confirmationMethod === 'sms' || !options.confirmationMethod) && patient.phone) {
       try {
-        const confirmUrl = buildAppointmentActionUrl(appBaseUrl(), appointment._id.toString(), 'yes');
+        const confirmUrl = buildAppointmentActionUrl(appBaseUrl(), appointment._id, 'yes');
         const message = `Please confirm your appointment on ${dateText} at ${timeText}${doctor ? ` with Dr. ${doctor.firstName} ${doctor.lastName}` : ''}. Confirm: ${confirmUrl}`;
-        const smsResult = await sendSMS({ tenantId: appointment.tenantId, category: 'transactional', template: 'appointment-confirmation', patientId: patient._id, to: patient.phone, message });
+        const smsResult = await sendSMS({ tenantId: row.tenantId!, category: 'transactional', template: 'appointment-confirmation', patientId: patient._id, to: patient.phone, message });
         if (delivered(smsResult)) sent = true;
       } catch (error) {
         console.error('Error sending confirmation SMS:', error);
@@ -100,7 +93,7 @@ export async function sendConfirmationRequest(options: AppointmentConfirmationOp
           body: `${dateText} at ${timeText}${doctor ? ` with Dr. ${doctor.firstName} ${doctor.lastName}` : ''}. Tap to confirm.`,
           tag: `appointment-confirm-${appointment._id}`,
           url: `/appointments/${appointment._id}`,
-        }, { tenantId: appointment.tenantId });
+        }, { tenantId: row.tenantId! });
         if (pushResult.sent) sent = true;
       } catch (error) {
         console.error('Error sending confirmation push notification:', error);
@@ -123,9 +116,9 @@ export async function sendConfirmationRequest(options: AppointmentConfirmationOp
  * Callers must have authenticated the request (signed link token or staff session).
  */
 export async function processConfirmationResponse(
-  appointmentId: string | Types.ObjectId,
+  appointmentId: string | IdLike,
   response: 'yes' | 'no' | 'reschedule',
-  tenantId?: string | Types.ObjectId
+  tenantId?: string | IdLike
 ): Promise<{
   success: boolean;
   status?: string;
@@ -165,7 +158,7 @@ export async function processConfirmationResponse(
 function generateConfirmationEmail(appointment: any, dateText: string, timeText: string): { subject: string; html: string } {
   const patient = appointment.patient as any;
   const doctor = appointment.doctor as any;
-  const id = appointment._id.toString();
+  const id = appointment._id;
   const confirmUrl = buildAppointmentActionUrl(appBaseUrl(), id, 'yes');
   const cancelUrl = buildAppointmentActionUrl(appBaseUrl(), id, 'no');
 

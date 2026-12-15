@@ -1,16 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getDefaultRetentionPolicies } from '@/lib/automations/data-retention';
-import Appointment from '@/models/Appointment';
-import Visit from '@/models/Visit';
-import Invoice from '@/models/Invoice';
-import LabResult from '@/models/LabResult';
-import Prescription from '@/models/Prescription';
-import Document from '@/models/Document';
-import AuditLog from '@/models/AuditLog';
-import AuditLogArchive from '@/models/AuditLogArchive';
+import { auditRetentionCounts, documentRetentionCounts, flaggedRetentionCounts } from '@/lib/data/retention';
 
 /**
  * Get data retention status
@@ -19,20 +11,17 @@ import AuditLogArchive from '@/models/AuditLogArchive';
 export async function GET(request: NextRequest) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantObjectId: tenantIdObj } = ctx;
+  const { session, tenantId } = ctx;
 
   if (!isAdmin(session)) {
     return refuseAccess(session, 'Unauthorized - Admin access required', 'data-retention');
   }
 
   try {
-    await connectDB();
-
     const policies = getDefaultRetentionPolicies();
     const status: any = {};
 
     for (const policy of policies) {
-      const now = new Date();
       const archiveDate = new Date();
       archiveDate.setDate(archiveDate.getDate() - policy.archiveAfterDays);
 
@@ -42,75 +31,31 @@ export async function GET(request: NextRequest) {
 
       switch (policy.resource) {
         case 'appointments':
-          totalCount = await Appointment.countDocuments({ tenantId: tenantIdObj });
-          archivedCount = await Appointment.countDocuments({ tenantId: tenantIdObj, archived: true });
-          toArchiveCount = await Appointment.countDocuments({
-            tenantId: tenantIdObj,
-            createdAt: { $lt: archiveDate },
-            archived: { $ne: true },
-          });
-          break;
         case 'visits':
-          totalCount = await Visit.countDocuments({ tenantId: tenantIdObj });
-          archivedCount = await Visit.countDocuments({ tenantId: tenantIdObj, archived: true });
-          toArchiveCount = await Visit.countDocuments({
-            tenantId: tenantIdObj,
-            createdAt: { $lt: archiveDate },
-            $or: [{ archived: { $exists: false } }, { archived: { $ne: true } }],
-          });
-          break;
         case 'invoices':
-          totalCount = await Invoice.countDocuments({ tenantId: tenantIdObj });
-          archivedCount = await Invoice.countDocuments({ tenantId: tenantIdObj, archived: true });
-          toArchiveCount = await Invoice.countDocuments({
-            tenantId: tenantIdObj,
-            createdAt: { $lt: archiveDate },
-            $or: [{ archived: { $exists: false } }, { archived: { $ne: true } }],
-          });
-          break;
         case 'lab-results':
-          totalCount = await LabResult.countDocuments({ tenantId: tenantIdObj });
-          archivedCount = await LabResult.countDocuments({ tenantId: tenantIdObj, archived: true });
-          toArchiveCount = await LabResult.countDocuments({
-            tenantId: tenantIdObj,
-            createdAt: { $lt: archiveDate },
-            $or: [{ archived: { $exists: false } }, { archived: { $ne: true } }],
-          });
+        case 'prescriptions': {
+          // toArchive applies the job's own rule (invoices: settled ones only).
+          const c = await flaggedRetentionCounts(policy.resource, tenantId, archiveDate);
+          totalCount = c.total;
+          archivedCount = c.archived;
+          toArchiveCount = c.toArchive;
           break;
-        case 'prescriptions':
-          totalCount = await Prescription.countDocuments({ tenantId: tenantIdObj });
-          archivedCount = await Prescription.countDocuments({ tenantId: tenantIdObj, archived: true });
-          toArchiveCount = await Prescription.countDocuments({
-            tenantId: tenantIdObj,
-            createdAt: { $lt: archiveDate },
-            $or: [{ archived: { $exists: false } }, { archived: { $ne: true } }],
-          });
+        }
+        case 'documents': {
+          const c = await documentRetentionCounts(tenantId, archiveDate);
+          totalCount = c.total;
+          archivedCount = c.archived;
+          toArchiveCount = c.toArchive;
           break;
-        case 'documents':
-          totalCount = await Document.countDocuments({ tenantId: tenantIdObj });
-          archivedCount = await Document.countDocuments({ tenantId: tenantIdObj, status: 'archived' });
-          toArchiveCount = await Document.countDocuments({
-            tenantId: tenantIdObj,
-            uploadDate: { $lt: archiveDate },
-            status: { $ne: 'archived' },
-          });
-          break;
+        }
         case 'audit-logs': {
           // Archived entries live in files (lib/audit-archive.ts), not in the database. Whole
           // months move, so "to archive" counts up to the start of the month of archiveDate.
-          const [inDatabase, files] = await Promise.all([
-            AuditLog.countDocuments({ tenantId: tenantIdObj }),
-            AuditLogArchive.aggregate<{ entries: number }>([
-              { $match: { tenantId: tenantIdObj } },
-              { $group: { _id: null, entries: { $sum: '$entries' } } },
-            ]),
-          ]);
-          archivedCount = files[0]?.entries ?? 0;
-          totalCount = inDatabase + archivedCount;
-          toArchiveCount = await AuditLog.countDocuments({
-            tenantId: tenantIdObj,
-            timestamp: { $lt: new Date(Date.UTC(archiveDate.getUTCFullYear(), archiveDate.getUTCMonth(), 1)) },
-          });
+          const c = await auditRetentionCounts(tenantId, new Date(Date.UTC(archiveDate.getUTCFullYear(), archiveDate.getUTCMonth(), 1)));
+          archivedCount = c.inFiles;
+          totalCount = c.inDatabase + c.inFiles;
+          toArchiveCount = c.toArchive;
           break;
         }
       }

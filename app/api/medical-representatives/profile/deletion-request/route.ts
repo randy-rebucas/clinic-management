@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import { Types } from 'mongoose';
-import { requireRepSession, isRepSessionError, repProfileFilter } from '../../_lib/rep-session';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import SupportRequestModel from '@/models/SupportRequest';
+import { requireRepSession, isRepSessionError, repOwner } from '../../_lib/rep-session';
+import { getOwnRepRow } from '@/lib/data/reps';
+import { createSupportRequest, openDeletionRequestOf } from '@/lib/data/support';
 import { notifyPlatformTeam } from '@/lib/support';
 import { supportReference } from '@/lib/platform-console';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
+import { readJson } from '@/lib/api/validate';
 
 type Status = 'open' | 'in-progress' | 'resolved' | 'closed';
 type View = { reference: string; status: Status; requestedAt: string };
@@ -15,12 +14,9 @@ function toView(r: { _id: unknown; status: Status; createdAt: Date }): View {
   return { reference: supportReference(String(r._id)), status: r.status, requestedAt: new Date(r.createdAt).toISOString() };
 }
 
-async function openRequest(userId: Types.ObjectId): Promise<View | null> {
-  const r = await SupportRequestModel.findOne({ userId, kind: 'account-deletion', status: { $in: ['open', 'in-progress'] } })
-    .select('status createdAt')
-    .sort({ createdAt: -1 })
-    .lean<{ _id: unknown; status: Status; createdAt: Date } | null>();
-  return r ? toView(r) : null;
+async function openRequest(userId: string): Promise<View | null> {
+  const r = await openDeletionRequestOf({ userId });
+  return r ? toView({ _id: r.id, status: r.status, createdAt: r.createdAt }) : null;
 }
 
 /**
@@ -31,8 +27,7 @@ export async function GET() {
   const rep = await requireRepSession();
   if (isRepSessionError(rep)) return rep;
   try {
-    await connectDB();
-    return NextResponse.json({ success: true, data: await openRequest(rep.userObjectId) });
+    return NextResponse.json({ success: true, data: await openRequest(rep.session.userId) });
   } catch (error) {
     console.error('Rep deletion request lookup failed:', error);
     return NextResponse.json({ success: false, error: 'Couldn’t check your request. Please try again.' }, { status: 500 });
@@ -51,7 +46,7 @@ export async function POST(request: NextRequest) {
 
   let reason: string | undefined;
   try {
-    const body = (await request.json().catch(() => ({}))) as { reason?: unknown };
+    const body = (await readJson(request).catch(() => ({}))) as { reason?: unknown };
     if (typeof body.reason === 'string' && body.reason.trim()) reason = body.reason.trim().slice(0, 1000);
   } catch {
     reason = undefined;
@@ -61,13 +56,11 @@ export async function POST(request: NextRequest) {
   if (limited) return limited;
 
   try {
-    await connectDB();
-    const existing = await openRequest(rep.userObjectId);
+    const existing = await openRequest(rep.session.userId);
     if (existing) return NextResponse.json({ success: true, data: existing });
 
-    const profile = await MedicalRepresentative.findOne(repProfileFilter(rep))
-      .select('firstName lastName email phone company')
-      .lean<{ _id: unknown; firstName?: string; lastName?: string; email?: string; phone?: string; company?: string } | null>();
+    const row = await getOwnRepRow(rep.owner);
+    const profile = row ? { _id: row.id, firstName: row.firstName, lastName: row.lastName, email: row.email, phone: row.phone, company: row.company } : null;
     const email = profile?.email || rep.session.email;
     if (!email) return NextResponse.json({ success: false, error: 'Account not found' }, { status: 404 });
 
@@ -85,19 +78,16 @@ export async function POST(request: NextRequest) {
       .filter((l) => l !== null)
       .join('\n');
 
-    const created = await SupportRequestModel.create({
-      ...rep.ownerFilter,
+    const created = await createSupportRequest({
+      ...repOwner(rep),
       email,
       kind: 'account-deletion',
       subject,
       category: 'account',
       message,
-      status: 'open',
       source: 'medical-rep',
-      lastActivityAt: new Date(),
-      lastReplyBy: 'requester',
     });
-    const id = String(created._id);
+    const id = created.id;
     after(() => notifyPlatformTeam(id, subject, 'the eMedRoute app', email, message, true));
 
     const { createAuditLog } = await import('@/lib/audit');
@@ -113,7 +103,7 @@ export async function POST(request: NextRequest) {
     );
 
     return NextResponse.json(
-      { success: true, data: toView({ _id: id, status: 'open', createdAt: created.createdAt ?? new Date() }) },
+      { success: true, data: toView({ _id: id, status: 'open', createdAt: created.createdAt }) },
       { status: 201 }
     );
   } catch (error) {

@@ -1,25 +1,27 @@
 // Notification helper functions for creating in-app notifications
 
-import connectDB from '@/lib/mongodb';
-import Notification, { type NotificationType, type NotificationSenderKind } from '@/models/Notification';
-import { Types } from 'mongoose';
+import type { NotificationType, NotificationSenderKind } from '@/lib/db/schema';
+import { insertNotifications } from '@/lib/data/notifications';
+
+/** An id as Mongo or Postgres code holds it. */
+type Id = string | { toString(): string };
 
 export interface CreateNotificationOptions {
-  userId: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId; // Tenant ID for multi-tenant support
+  userId: Id;
+  tenantId?: Id; // Tenant ID for multi-tenant support
   type: NotificationType;
   priority?: 'low' | 'normal' | 'high' | 'urgent';
   title: string;
   message: string;
   relatedEntity?: {
     type: 'appointment' | 'visit' | 'prescription' | 'lab_result' | 'invoice' | 'patient';
-    id: string | Types.ObjectId;
+    id: Id;
   };
   actionUrl?: string;
   metadata?: { [key: string]: any };
   expiresAt?: Date;
   /** Who sent it. Leave out for automatic notifications ('system'). */
-  sender?: { kind: NotificationSenderKind; userId?: string | Types.ObjectId; name?: string };
+  sender?: { kind: NotificationSenderKind; userId?: Id; name?: string };
   /**
    * Also push it to the person's browsers and mobile devices. Defaults to on for high and
    * urgent notifications, off otherwise (routine notices would be noise on a phone).
@@ -35,10 +37,8 @@ export function pushByDefault(priority: CreateNotificationOptions['priority']): 
 /**
  * Create an in-app notification
  */
-export async function createNotification(options: CreateNotificationOptions): Promise<any> {
+export async function createNotification(options: CreateNotificationOptions): Promise<{ _id: string; id: string }> {
   try {
-    await connectDB();
-    
     // Get tenantId from options or try to get from context
     let tenantId = options.tenantId;
     if (!tenantId) {
@@ -51,32 +51,29 @@ export async function createNotification(options: CreateNotificationOptions): Pr
         console.warn('Could not get tenant context for notification');
       }
     }
-    
-    const notificationData: any = {
-      user: options.userId,
-      type: options.type,
-      priority: options.priority || 'normal',
-      title: options.title,
-      message: options.message,
-      relatedEntity: options.relatedEntity,
-      actionUrl: options.actionUrl,
-      metadata: options.metadata,
-      expiresAt: options.expiresAt,
-      read: false,
-      sender: options.sender
-        ? {
-            kind: options.sender.kind,
-            userId: options.sender.userId ? new Types.ObjectId(String(options.sender.userId)) : undefined,
-            name: options.sender.name,
-          }
-        : { kind: 'system' },
-    };
-    
-    if (tenantId) {
-      notificationData.tenantId = typeof tenantId === 'string' ? new Types.ObjectId(tenantId) : tenantId;
-    }
-    
-    const notification = await Notification.create(notificationData);
+
+    const priority = options.priority || 'normal';
+    const tid = tenantId ? String(tenantId) : null;
+    const [id] = await insertNotifications([
+      {
+        userId: String(options.userId),
+        tenantId: tid,
+        type: options.type,
+        priority,
+        title: options.title,
+        message: options.message,
+        relatedEntity: options.relatedEntity
+          ? { type: options.relatedEntity.type, id: String(options.relatedEntity.id) }
+          : null,
+        actionUrl: options.actionUrl ?? null,
+        metadata: options.metadata ?? null,
+        expiresAt: options.expiresAt ?? null,
+        read: false,
+        sender: options.sender
+          ? { kind: options.sender.kind, userId: options.sender.userId ? String(options.sender.userId) : undefined, name: options.sender.name }
+          : { kind: 'system' },
+      },
+    ]);
 
     if (options.push ?? pushByDefault(options.priority)) {
       const { pushNotificationToStaff } = await import('./notify');
@@ -84,12 +81,12 @@ export async function createNotification(options: CreateNotificationOptions): Pr
         title: options.title,
         message: options.message,
         actionUrl: options.actionUrl,
-        tenantId: notificationData.tenantId ? String(notificationData.tenantId) : null,
-        tag: `notification-${notification._id}`,
-        priority: notificationData.priority,
+        tenantId: tid,
+        tag: `notification-${id}`,
+        priority,
       });
     }
-    return notification;
+    return { _id: id, id };
   } catch (error: any) {
     console.error('Error creating notification:', error);
     throw error;
@@ -100,9 +97,9 @@ export async function createNotification(options: CreateNotificationOptions): Pr
  * Create notification for appointment reminder
  */
 export async function createAppointmentReminderNotification(
-  userId: string | Types.ObjectId,
+  userId: Id,
   appointment: any,
-  tenantId?: string | Types.ObjectId
+  tenantId?: Id
 ): Promise<any> {
   const doctor = appointment.doctor as any;
   const appointmentDate = new Date(appointment.appointmentDate);
@@ -126,9 +123,9 @@ export async function createAppointmentReminderNotification(
  * Create notification for lab result
  */
 export async function createLabResultNotification(
-  userId: string | Types.ObjectId,
+  userId: Id,
   labResult: any,
-  tenantId?: string | Types.ObjectId
+  tenantId?: Id
 ): Promise<any> {
   const testType = labResult.request?.testType || 'Lab Test';
   
@@ -151,9 +148,9 @@ export async function createLabResultNotification(
  * Create notification for new prescription
  */
 export async function createPrescriptionNotification(
-  userId: string | Types.ObjectId,
+  userId: Id,
   prescription: any,
-  tenantId?: string | Types.ObjectId
+  tenantId?: Id
 ): Promise<any> {
   return createNotification({
     userId,
@@ -174,9 +171,9 @@ export async function createPrescriptionNotification(
  * Create notification for invoice/payment
  */
 export async function createInvoiceNotification(
-  userId: string | Types.ObjectId,
+  userId: Id,
   invoice: any,
-  tenantId?: string | Types.ObjectId
+  tenantId?: Id
 ): Promise<any> {
   return createNotification({
     userId,

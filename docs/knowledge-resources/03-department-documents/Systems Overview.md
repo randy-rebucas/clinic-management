@@ -230,7 +230,7 @@ MyClinicSoft has three environments described in the engineering documentation.
 
 | Environment | What it is | Data |
 |---|---|---|
-| Development | Each engineer's machine: `pnpm dev` against MongoDB 8.0 in Docker (`pnpm db:local:up`) | An anonymised copy of a production backup (`pnpm db:local:refresh`). Email, payments and push are unset, so nothing reaches a real person |
+| Development | Each engineer's machine: `pnpm dev` against PostgreSQL 17 in Docker (`pnpm db:pg:up`) | An anonymised copy of production (`pnpm db:local:refresh`). Email, payments and push are unset, so nothing reaches a real person |
 | Test | GitHub Actions CI: type-check, lint, Vitest tests (database mocked), dependency audit, production build with placeholder settings | No real data |
 | Production | Vercel with MongoDB Atlas; production settings live in Vercel and, for scripts, in `.env.prod.local` | Real clinic and patient data |
 

@@ -1,11 +1,9 @@
 // Inventory Alert Automation
 // Sends alerts when inventory is low or expired
 
-import connectDB from '@/lib/mongodb';
-import Inventory from '@/models/Inventory';
+import { getInventoryRow, itemDoc, itemsAwaitingAlert, setStockAlertStatus } from '@/lib/data/inventory';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
-import { Types } from 'mongoose';
 import {
   forEachTenant,
   automationEnabled,
@@ -18,10 +16,11 @@ import {
   BATCH_LIMIT,
   type AutomationTenant,
 } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface InventoryAlertOptions {
-  inventoryId?: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId;
+  inventoryId?: string | IdLike;
+  tenantId?: string | IdLike;
   alertType: 'low-stock' | 'out-of-stock' | 'expiring-soon' | 'expired';
   sendEmail?: boolean;
   sendNotification?: boolean;
@@ -37,20 +36,19 @@ export async function sendLowStockAlert(options: InventoryAlertOptions): Promise
   error?: string;
 }> {
   try {
-    await connectDB();
-
     // Items without a tenant would otherwise alert every clinic's admins.
     if (!options.tenantId || !options.inventoryId) {
       return { success: true, sent: false };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
+    const tenantId = String(options.tenantId).toLowerCase();
 
     const settings = await getSettings(tenantId.toString());
     if (!automationEnabled(settings, 'autoLowStockAlerts')) {
       return { success: true, sent: false };
     }
 
-    const inventory = await Inventory.findOne({ _id: options.inventoryId, tenantId });
+    const row = await getInventoryRow(tenantId.toString(), String(options.inventoryId));
+    const inventory = row ? itemDoc(row) : null;
     if (!inventory) {
       return { success: false, sent: false, error: 'Inventory item not found' };
     }
@@ -106,7 +104,7 @@ export async function sendLowStockAlert(options: InventoryAlertOptions): Promise
     }
 
     if (sent) {
-      await Inventory.updateOne({ _id: inventory._id, tenantId }, { $set: { stockAlertStatus: inventory.status } });
+      await setStockAlertStatus(tenantId.toString(), inventory._id, inventory.status);
     }
 
     return { success: true, sent };
@@ -135,22 +133,15 @@ async function processTenant(tenant: AutomationTenant): Promise<AlertsResult> {
   if (!automationEnabled(settings, 'autoLowStockAlerts')) return out;
 
   // Only items whose current alert state hasn't been reported yet.
-  const items = await Inventory.find({
-    tenantId: tenant.tenantObjectId,
-    status: { $in: ['low-stock', 'out-of-stock', 'expired'] },
-    $expr: { $ne: [{ $ifNull: ['$stockAlertStatus', ''] }, '$status'] },
-  })
-    .select('_id status')
-    .limit(BATCH_LIMIT)
-    .lean();
+  const items = (await itemsAwaitingAlert(tenant.tenantId, BATCH_LIMIT)).map(itemDoc);
 
-  for (const item of items as any[]) {
+  for (const item of items) {
     out.processed++;
     const alertType = item.status as 'low-stock' | 'out-of-stock' | 'expired';
     try {
       const result = await sendLowStockAlert({
         inventoryId: item._id,
-        tenantId: tenant.tenantObjectId,
+        tenantId: tenant.tenantId,
         alertType,
         sendEmail: true,
         sendNotification: true,
@@ -171,9 +162,8 @@ async function processTenant(tenant: AutomationTenant): Promise<AlertsResult> {
  * Process inventory items and send alerts for low stock/expired items.
  * Without a tenantId every active tenant is processed.
  */
-export async function processInventoryAlerts(tenantId?: string | Types.ObjectId): Promise<AlertsResult> {
+export async function processInventoryAlerts(tenantId?: string | IdLike): Promise<AlertsResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoLowStockAlerts' });
     const total: AlertsResult = { success: runs.every((r) => r.success), processed: 0, alertsSent: 0, errors: 0, results: [] };
     for (const run of runs) {

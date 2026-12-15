@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/data/patient-auth', () => ({
   patientSessionState: vi.fn(),
   bumpPatientSessionVersion: vi.fn().mockResolvedValue(3),
@@ -12,8 +11,8 @@ vi.mock('@/lib/data/patient-auth', () => ({
   passwordCandidates: vi.fn(),
   getSignInPatient: vi.fn(),
 }));
-vi.mock('@/models/MobileDevice', () => ({ default: { updateMany: vi.fn() } }));
-vi.mock('@/models/HealthSummaryShareLink', () => ({ default: { updateMany: vi.fn() } }));
+vi.mock('@/lib/data/devices', () => ({ revokePatientDevices: vi.fn() }));
+vi.mock('@/lib/data/share-links', () => ({ revokeShareLinksOfPatient: vi.fn() }));
 vi.mock('@/lib/data/emcr-accounts', () => ({ emcrAccountSessionRow: vi.fn(), bumpEmcrAccountSessionVersion: vi.fn() }));
 vi.mock('@/app/lib/refresh-tokens', () => ({ issueRefreshToken: vi.fn().mockResolvedValue('rt'), REFRESH_TOKEN_TTL_SECONDS: 60 }));
 
@@ -25,7 +24,8 @@ import {
   redeemPatientLoginQrHash,
   setPatientLoginQr,
 } from '@/lib/data/patient-auth';
-import HealthSummaryShareLink from '@/models/HealthSummaryShareLink';
+import { revokeShareLinksOfPatient } from '@/lib/data/share-links';
+import { revokePatientDevices } from '@/lib/data/devices';
 import { bumpEmcrAccountSessionVersion, emcrAccountSessionRow } from '@/lib/data/emcr-accounts';
 import { isFreshOtpSession, issuePatientToken, revokeEmcrAccountSessions, revokePatientToken, verifyPatientSession } from '@/app/lib/dal';
 import {
@@ -239,12 +239,8 @@ describe('revokeAllPatientAccess', () => {
 
   it("also revokes the patient's live health-summary share links (theirs and those made for family)", async () => {
     await revokeAllPatientAccess(PATIENT_ID);
-    const [filter, update] = vi.mocked(HealthSummaryShareLink.updateMany).mock.calls[0] as any[];
-    expect(filter.$or.map((c: Record<string, unknown>) => String(Object.values(c)[0]))).toEqual([PATIENT_ID, PATIENT_ID]);
-    expect(Object.keys(filter.$or[0])).toEqual(['patient']);
-    expect(Object.keys(filter.$or[1])).toEqual(['sharedBy']);
-    expect(filter.revokedAt).toBeNull();
-    expect(filter.expiresAt).toEqual({ $gt: expect.any(Date) });
-    expect(update).toEqual({ $set: { revokedAt: expect.any(Date) } });
+    // lib/data/share-links revokes those made for the record and those it made for family.
+    expect(revokeShareLinksOfPatient).toHaveBeenCalledWith(PATIENT_ID, expect.any(Date));
+    expect(revokePatientDevices).toHaveBeenCalledWith(PATIENT_ID, undefined);
   });
 });

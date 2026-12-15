@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
 import logger from '@/lib/logger';
-import User from '@/models/User';
+import { getRepUser } from '@/lib/data/reps';
 import { issuePending2faToken } from '@/app/lib/dal';
 import { applyAuthRateLimits, rateLimiters } from '@/lib/middleware/rate-limit';
 import { normalizePhone } from '@/lib/phone';
@@ -9,6 +8,7 @@ import { consumeOtp } from '@/lib/otp';
 import { auditRepSignIn, repTokenResponse, isRepDeactivated, MEDREP_DEACTIVATED, DEACTIVATED_MESSAGE } from '../../../_lib/rep-login';
 import { findRepsByVerifiedPhone } from '../../../_lib/rep-otp';
 import { issueActivationToken } from '@/lib/medrep-app-signup';
+import { readJson } from '@/lib/api/validate';
 
 const fail = (error: string, status: number, code?: string) =>
   NextResponse.json({ success: false, error, ...(code ? { code } : {}) }, { status });
@@ -25,7 +25,7 @@ const fail = (error: string, status: number, code?: string) =>
 export async function POST(request: NextRequest) {
   let body: { phone?: unknown; code?: unknown };
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return fail('Invalid request body.', 400);
   }
@@ -38,7 +38,6 @@ export async function POST(request: NextRequest) {
   if (limited) return limited;
 
   try {
-    await connectDB();
     const result = await consumeOtp({ scope: 'medrep-login', phone }, code);
     if (!result.ok) {
       if (result.reason === 'locked') return fail('Too many wrong codes. Send a new one.', 429, 'CODE_LOCKED');
@@ -54,8 +53,8 @@ export async function POST(request: NextRequest) {
       return fail('More than one account uses this number. Sign in with your email and password.', 409, 'MULTIPLE_ACCOUNTS');
     }
     const medicalRep = reps[0];
-    const user = medicalRep?.userId ? await User.findById(medicalRep.userId).populate('role') : null;
-    if (!medicalRep || !user || (user.role as any)?.name !== 'medical-representative') {
+    const user = medicalRep?.userId ? await getRepUser(medicalRep.userId) : null;
+    if (!medicalRep || !user || user.roleName !== 'medical-representative') {
       return fail('That code isn’t right. Check it and try again.', 400, 'CODE_INVALID');
     }
     const email = String(user.email);
@@ -87,7 +86,7 @@ export async function POST(request: NextRequest) {
     }
 
     if (user.totpEnabled) {
-      const pendingToken = await issuePending2faToken(user._id.toString(), undefined);
+      const pendingToken = await issuePending2faToken(user._id, undefined);
       return NextResponse.json(
         { success: false, requires2fa: true, pendingToken, error: 'Two-factor authentication required.' },
         { status: 401 }
@@ -97,7 +96,7 @@ export async function POST(request: NextRequest) {
     return await repTokenResponse(request, {
       user,
       medicalRep,
-      roleId: (user.role as any)?._id?.toString(),
+      roleId: user.roleId,
       tenantId: null,
       email,
     });

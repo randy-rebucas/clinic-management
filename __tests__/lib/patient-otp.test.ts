@@ -1,9 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/data/patient-auth', () => ({ findActivePatientOnPhone: vi.fn(), getSignInPatient: vi.fn() }));
-vi.mock('@/models/MobileDevice', () => ({ default: {} }));
 vi.mock('@/lib/otp', () => ({ consumeOtp: vi.fn(), startOtp: vi.fn() }));
 
 import { findActivePatientOnPhone, getSignInPatient } from '@/lib/data/patient-auth';

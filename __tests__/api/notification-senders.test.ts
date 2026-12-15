@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { newId } from '@/lib/db/ids';
 import { NextRequest, NextResponse } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
 vi.mock('@/lib/api/tenant-session', async (orig) => ({
   ...(await orig<typeof import('@/lib/api/tenant-session')>()),
@@ -18,25 +18,23 @@ vi.mock('@/lib/notify', () => ({
   notifyStaff: vi.fn().mockResolvedValue({ recipients: 3, batchId: 'b1' }),
   notifyPatients: vi.fn().mockResolvedValue({ recipients: 1, batchId: 'b2', messageIds: ['m1'] }),
 }));
-vi.mock('@/models/User', () => ({ default: { findById: vi.fn() } }));
-vi.mock('@/models/Patient', () => ({ default: { findOne: vi.fn() } }));
-vi.mock('@/models/PatientMessage', () => ({ default: { find: vi.fn() } }));
-vi.mock('@/models/Notification', () => ({ default: {} }));
+vi.mock('@/lib/data/users', () => ({ userNames: vi.fn() }));
+vi.mock('@/lib/data/notifications', () => ({ clinicPatientActive: vi.fn(), listPatientMessages: vi.fn() }));
 vi.mock('@/app/api/notifications/_lib/scope', () => ({ requireNotificationScope: vi.fn(), isNotificationScopeError: vi.fn() }));
 vi.mock('@/lib/platform-auth', () => ({ requirePlatformApi: vi.fn(), isPlatformError: (v: unknown) => v instanceof NextResponse }));
-vi.mock('@/models/Tenant', () => ({ default: { find: vi.fn() } }));
-vi.mock('@/models/PlatformAnnouncement', () => ({
-  default: { create: vi.fn().mockResolvedValue({ _id: 'a1' }), updateOne: vi.fn().mockResolvedValue({}) },
+vi.mock('@/lib/data/chat', () => ({ activeClinicIds: vi.fn() }));
+vi.mock('@/lib/data/support', () => ({
+  createAnnouncement: vi.fn().mockResolvedValue('a1'),
+  setAnnouncementReach: vi.fn().mockResolvedValue(undefined),
 }));
 
-import { Types } from 'mongoose';
 import { requireTenantSession } from '@/lib/api/tenant-session';
 import { requirePlatformApi } from '@/lib/platform-auth';
 import { notifyStaff, notifyPatients } from '@/lib/notify';
-import User from '@/models/User';
-import Patient from '@/models/Patient';
-import Tenant from '@/models/Tenant';
-import PlatformAnnouncement from '@/models/PlatformAnnouncement';
+import { userNames } from '@/lib/data/users';
+import { clinicPatientActive } from '@/lib/data/notifications';
+import { activeClinicIds } from '@/lib/data/chat';
+import { createAnnouncement, setAnnouncementReach } from '@/lib/data/support';
 import { POST as sendStaff } from '@/app/api/notifications/route';
 import { POST as messagePatient } from '@/app/api/patients/[id]/messages/route';
 import { POST as platformSend } from '@/app/api/platform/notifications/route';
@@ -52,14 +50,13 @@ function signedInAs(role: string) {
   vi.mocked(requireTenantSession).mockResolvedValue({
     session: { userId: USER, email: 'me@clinic.test', role } as any,
     tenantId: TENANT,
-    tenantObjectId: new Types.ObjectId(TENANT),
   });
 }
 
 describe('staff → staff notifications', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(User.findById).mockReturnValue(lean({ name: 'Ana Reyes' }) as any);
+    vi.mocked(userNames).mockResolvedValue(new Map([[USER, 'Ana Reyes']]));
   });
 
   it('lets a doctor notify colleagues, naming them as the sender and leaving them out', async () => {
@@ -96,8 +93,8 @@ describe('staff → staff notifications', () => {
 describe('doctor → patient messages', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(User.findById).mockReturnValue(lean({ name: 'Ana Reyes' }) as any);
-    vi.mocked(Patient.findOne).mockReturnValue(lean({ _id: PATIENT, active: true }) as any);
+    vi.mocked(userNames).mockResolvedValue(new Map([[USER, 'Ana Reyes']]));
+    vi.mocked(clinicPatientActive).mockResolvedValue(true);
   });
   const params = { params: Promise.resolve({ id: PATIENT }) };
 
@@ -108,8 +105,7 @@ describe('doctor → patient messages', () => {
     expect(notifyPatients).toHaveBeenCalledWith(
       expect.objectContaining({ tenantId: TENANT, patientIds: [PATIENT], sender: expect.objectContaining({ kind: 'staff', name: 'Dr. Ana Reyes' }) })
     );
-    const filter = (vi.mocked(Patient.findOne).mock.calls[0] as unknown[])[0] as any;
-    expect(String(filter.tenantIds)).toBe(TENANT);
+    expect(clinicPatientActive).toHaveBeenCalledWith(TENANT, PATIENT);
   });
 
   it('refuses receptionists, unknown patients and inactive records', async () => {
@@ -117,10 +113,10 @@ describe('doctor → patient messages', () => {
     expect((await messagePatient(json('http://x', { title: 't', message: 'm' }), params)).status).toBe(403);
 
     signedInAs('doctor');
-    vi.mocked(Patient.findOne).mockReturnValue(lean(null) as any);
+    vi.mocked(clinicPatientActive).mockResolvedValue(null);
     expect((await messagePatient(json('http://x', { title: 't', message: 'm' }), params)).status).toBe(404);
 
-    vi.mocked(Patient.findOne).mockReturnValue(lean({ _id: PATIENT, active: false }) as any);
+    vi.mocked(clinicPatientActive).mockResolvedValue(false);
     expect((await messagePatient(json('http://x', { title: 't', message: 'm' }), params)).status).toBe(409);
     expect(notifyPatients).not.toHaveBeenCalled();
   });
@@ -137,7 +133,7 @@ describe('platform → clinic announcements', () => {
 
   it('notifies the admins of every active clinic as MyClinicSoft', async () => {
     vi.mocked(requirePlatformApi).mockResolvedValue({ email: 'ops@myclinicsoft.test' });
-    vi.mocked(Tenant.find).mockReturnValue({ select: vi.fn().mockReturnValue({ limit: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue([{ _id: new Types.ObjectId(TENANT) }, { _id: new Types.ObjectId() }]) }) }) } as any);
+    vi.mocked(activeClinicIds).mockResolvedValue([TENANT, String(newId())]);
     const res = await platformSend(json('http://x', { title: 'Maintenance', message: 'Sunday 2am', audience: 'admins' }));
     expect(res.status).toBe(201);
     expect((await res.json()).data).toMatchObject({ clinics: 2, recipients: 6 });
@@ -145,9 +141,10 @@ describe('platform → clinic announcements', () => {
     expect(notifyStaff).toHaveBeenCalledWith(
       expect.objectContaining({ type: 'announcement', audience: { roles: ['admin', 'owner'] }, sender: { kind: 'platform', name: 'MyClinicSoft' } })
     );
-    expect(((vi.mocked(Tenant.find).mock.calls[0] as unknown[])[0] as any).status).toBe('active');
+    expect(vi.mocked(activeClinicIds).mock.calls[0][0]).toEqual([]);
+    expect(createAnnouncement).toHaveBeenCalledWith(expect.objectContaining({ audience: 'admins', tenantIds: [], sentByEmail: 'ops@myclinicsoft.test' }));
     // Each notification carries the announcement's id (read counts), and the record gets the totals.
     expect(notifyStaff).toHaveBeenCalledWith(expect.objectContaining({ metadata: { platformAnnouncement: true, announcementId: 'a1' } }));
-    expect(PlatformAnnouncement.updateOne).toHaveBeenCalledWith({ _id: 'a1' }, { $set: { clinics: 2, recipients: 6 } });
+    expect(setAnnouncementReach).toHaveBeenCalledWith('a1', 2, 6);
   });
 });

@@ -1,13 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Referral from '@/models/Referral';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { getSettings } from '@/lib/settings';
 import { logPrinted } from '@/lib/audit';
-import { issueSeal, tenantScopedQuery } from '@/lib/document-seal';
-import { populateReferralForLetter, referralLetterHtml, referralLetterUnavailable } from '@/lib/referral-letter';
+import { issueSeal } from '@/lib/document-seal';
+import { getReferralForLetter } from '@/lib/data/referrals';
+import { referralLetterHtml, referralLetterUnavailable } from '@/lib/referral-letter';
 import { loadSigner } from '@/lib/doctor-signature';
 import { documentResponse, pdfFilename } from '@/lib/pdf';
 
@@ -32,12 +31,8 @@ export async function GET(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id } = await params;
-    const query = tenantScopedQuery(id, tenantId);
-    const referral = query
-      ? await populateReferralForLetter(Referral.findOne(query), query.tenantId)
-      : null;
+    const referral = await getReferralForLetter(tenantId, id);
 
     if (!referral) return NextResponse.json({ success: false, error: 'Referral not found' }, { status: 404 });
     const unavailable = referralLetterUnavailable(referral);

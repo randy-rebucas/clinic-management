@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Document from '@/models/Document';
+import { markDocumentScanned } from '@/lib/data/documents';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { extractTextFromDocument } from '@/lib/document-utils';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { validateUpload, DOCUMENT_UPLOAD_TYPES } from '@/lib/upload-validation';
 
 export async function POST(request: NextRequest) {
@@ -15,7 +14,6 @@ export async function POST(request: NextRequest) {
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const formData = await request.formData();
     const file = formData.get('file');
     const documentId = formData.get('documentId');
@@ -30,18 +28,7 @@ export async function POST(request: NextRequest) {
 
     if (documentId) {
       if (!isValidId(documentId)) return notFound('Document');
-      const document = await Document.findOneAndUpdate(
-        tenantFilter(tenantId, { _id: documentId, status: { $ne: 'deleted' } }),
-        {
-          $set: {
-            scanned: true,
-            ocrText: ocrText || undefined,
-            lastModifiedBy: session.userId,
-            lastModifiedDate: new Date(),
-          },
-        },
-        { new: true }
-      ).select('_id documentCode title scanned');
+      const document = await markDocumentScanned(tenantId, documentId, ocrText || null, session.userId);
 
       if (!document) return notFound('Document');
 

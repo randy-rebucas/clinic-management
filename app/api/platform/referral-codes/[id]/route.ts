@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
+import { isHexId } from '@/lib/db/ids';
 import { z } from 'zod';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { requirePlatformApi, isPlatformError } from '@/lib/platform-auth';
@@ -13,7 +13,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   const admin = await requirePlatformApi();
   if (isPlatformError(admin)) return admin;
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) return NextResponse.json({ success: false, error: 'Not found' }, { status: 404 });
+  if (!isHexId(id)) return NextResponse.json({ success: false, error: 'Not found' }, { status: 404 });
   const parsed = await parseBody(request, PatchSchema);
   if (isValidationError(parsed)) return parsed;
 

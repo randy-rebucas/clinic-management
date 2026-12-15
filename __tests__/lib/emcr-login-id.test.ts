@@ -1,13 +1,13 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/data/emcr-accounts', () => ({ findEmcrAccount: vi.fn(), emcrLoginIdsLike: vi.fn(), setEmcrLoginIdIfNone: vi.fn() }));
 vi.mock('@/lib/data/patient-family', () => ({ getFamilyRecord: vi.fn() }));
 vi.mock('@/lib/data/tenants', () => ({ tenantLocationCodes: vi.fn() }));
 vi.mock('@/lib/patient-family', () => ({ personRecordIds: vi.fn(async (id: unknown) => [id]) }));
 
-import { Types } from 'mongoose';
+import { randomBytes } from 'crypto';
+const newHexId = () => randomBytes(12).toString('hex');
 import { emcrLoginIdsLike, findEmcrAccount, setEmcrLoginIdIfNone } from '@/lib/data/emcr-accounts';
 import { getFamilyRecord } from '@/lib/data/patient-family';
 import { tenantLocationCodes } from '@/lib/data/tenants';
@@ -20,9 +20,9 @@ import {
   patientInitials,
 } from '@/lib/emcr/login-id';
 
-const ACCOUNT = new Types.ObjectId();
-const SELF = new Types.ObjectId();
-const CLINIC = new Types.ObjectId();
+const ACCOUNT = newHexId();
+const SELF = newHexId();
+const CLINIC = newHexId();
 
 describe('login ID format', () => {
   it('takes the first letter of every name word, without accents', () => {
@@ -91,7 +91,7 @@ describe('ensureLoginId', () => {
 
   it('prefers the given clinic and takes the next free tie-breaker', async () => {
     account({ selfPatientId: String(SELF) });
-    const OTHER = String(new Types.ObjectId());
+    const OTHER = String(newHexId());
     vi.mocked(tenantLocationCodes).mockResolvedValue(new Map([[String(CLINIC), 'qc01'], [OTHER, 'mk02']]));
     vi.mocked(emcrLoginIdsLike).mockResolvedValue(['mk02.jdc.19900425']);
     expect(await ensureLoginId(ACCOUNT, OTHER)).toBe('mk02.jdc.19900425.2');

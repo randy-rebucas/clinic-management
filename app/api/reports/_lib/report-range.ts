@@ -1,6 +1,5 @@
 import { startOfWeek, endOfWeek } from 'date-fns';
 import { NextResponse, type NextRequest } from 'next/server';
-import { Types } from 'mongoose';
 import { combineDateAndTimeInTz, dayRangeInTz, dayRangeOffsetInTz, formatInTz, inTz, monthRangeInTz, previousMonthRangeInTz } from '@/lib/tz';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getPermissionChecker, refuseAccess } from '@/app/lib/auth-helpers';
@@ -68,7 +67,7 @@ export function dayKeys(start: Date, end: Date, tz: string): string[] {
 export async function openReport(
   request: NextRequest,
   key: ReportKey
-): Promise<NextResponse | { tenantId: string; tenantObjectId: Types.ObjectId; tz: string; start: Date; end: Date }> {
+): Promise<NextResponse | { tenantId: string; tz: string; start: Date; end: Date }> {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
   const can = await getPermissionChecker(ctx.session);
@@ -79,7 +78,7 @@ export async function openReport(
   const range = resolveReportRange(request.nextUrl.searchParams, tz);
   if (isRangeError(range)) return NextResponse.json({ success: false, error: range.error }, { status: 400 });
   await logReportOpened(ctx, request, key, range, tz);
-  return { tenantId: ctx.tenantId, tenantObjectId: ctx.tenantObjectId, tz, ...range };
+  return { tenantId: ctx.tenantId, tz, ...range };
 }
 
 /**

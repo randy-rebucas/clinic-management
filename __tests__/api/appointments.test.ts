@@ -18,9 +18,6 @@ vi.mock('@/app/lib/auth-helpers', () => ({
   requirePermission: vi.fn().mockResolvedValue(null),
 }));
 
-vi.mock('@/lib/mongodb', () => ({
-  default: vi.fn(),
-}));
 
 vi.mock('@/lib/data/appointments', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/data/appointments')>()),

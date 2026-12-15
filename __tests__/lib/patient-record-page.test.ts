@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
 vi.mock('next/navigation', () => ({ redirect: vi.fn() }));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/notify', () => ({ STAFF_SENDER_ROLES: ['admin', 'owner', 'doctor'] }));
 vi.mock('@/app/lib/dal', () => ({ verifySession: vi.fn() }));
 vi.mock('@/app/lib/auth-helpers', () => ({

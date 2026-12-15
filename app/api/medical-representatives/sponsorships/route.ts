@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { getOwnRepRow } from '@/lib/data/reps';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 import { getSponsorshipPrices, listRepSponsorships, requestSponsorship, sponsorableClinics } from '@/lib/clinic-sponsorship';
 import { sponsorshipResponse } from '@/lib/api/sponsorship-response';
-import { requireRepSession, isRepSessionError, repProfileFilter } from '../_lib/rep-session';
+import { requireRepSession, isRepSessionError } from '../_lib/rep-session';
 
 /**
  * GET /api/medical-representatives/sponsorships
@@ -45,8 +44,8 @@ export async function POST(request: NextRequest) {
     const parsed = await parseBody(request, offerSchema);
     if (isValidationError(parsed)) return parsed;
 
-    await connectDB();
-    const profile = await MedicalRepresentative.findOne(repProfileFilter(rep)).select('_id').lean<{ _id: unknown } | null>();
+    const row = await getOwnRepRow(rep.owner);
+    const profile = row ? { _id: row.id } : null;
     if (!profile) return NextResponse.json({ success: false, error: 'Medical representative not found' }, { status: 404 });
 
     const r = await requestSponsorship({

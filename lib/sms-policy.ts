@@ -1,13 +1,10 @@
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
 import logger from '@/lib/logger';
 import { getSettings } from '@/lib/settings';
 import { checkSubscriptionStatus } from '@/lib/subscription';
 import { hasFeature, SUBSCRIPTION_PACKAGES, type SubscriptionPlan } from '@/lib/subscription-packages';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { clinicMonth } from '@/lib/tz';
-import SmsPreference from '@/models/SmsPreference';
-import SmsUsage from '@/models/SmsUsage';
+import { addSmsSegments, clinicSmsPreferences, refundSmsSegments, reserveSmsSegments } from '@/lib/data/sms';
 import { smsOptOutUrl } from '@/lib/sms-opt-out-link';
 
 /**
@@ -47,7 +44,7 @@ interface ClinicSmsState {
 const stateCache = new Map<string, ClinicSmsState>();
 
 /** Forget a clinic's cached state, after its preferences change here. */
-export function forgetSmsState(tenantId?: string | Types.ObjectId | null) {
+export function forgetSmsState(tenantId?: string | { toString(): string } | null) {
   if (tenantId) stateCache.delete(String(tenantId));
   else stateCache.clear();
 }
@@ -57,14 +54,11 @@ async function clinicState(tenantId: string): Promise<ClinicSmsState> {
   const cached = stateCache.get(tenantId);
   if (cached && Date.now() - cached.at < STATE_TTL_MS) return cached;
 
-  await connectDB();
   const [subscription, settings, timezone, preferences] = await Promise.all([
     checkSubscriptionStatus(tenantId),
     getSettings(tenantId),
     getTenantTimezone(tenantId),
-    SmsPreference.find({ $or: [{ tenantId: new Types.ObjectId(tenantId) }, { tenantId: null, optedOut: true }] })
-      .select('phoneE164 optedOut promoOptIn')
-      .lean<{ phoneE164: string; optedOut?: boolean; promoOptIn?: boolean }[]>(),
+    clinicSmsPreferences(tenantId),
   ]);
 
   const plan = (subscription.plan || 'trial') as SubscriptionPlan;
@@ -96,30 +90,12 @@ export function smsSegments(message: string): number {
   return length <= 70 ? 1 : Math.ceil(length / 67);
 }
 
-/**
- * Spend `segments` of the month in one write. The filter fails once the clinic is over `limit`, the
- * upsert then collides with the unique index, and that collision is the "full" answer.
- */
-async function reserveSmsQuota(tenantId: Types.ObjectId, month: string, segments: number, limit: number): Promise<boolean> {
-  try {
-    await SmsUsage.updateOne(
-      { tenantId, month, segments: { $lte: limit - segments } },
-      { $inc: { segments } },
-      { upsert: true }
-    );
-    return true;
-  } catch (error) {
-    if ((error as { code?: number }).code === 11000) return false;
-    throw error;
-  }
-}
-
-export async function refundSmsQuota(tenantId: Types.ObjectId, month: string, segments: number): Promise<void> {
-  await SmsUsage.updateOne({ tenantId, month }, { $inc: { segments: -segments } });
+export async function refundSmsQuota(tenantId: string, month: string, segments: number): Promise<void> {
+  await refundSmsSegments(tenantId, month, segments);
 }
 
 export type SmsDecision =
-  | { allowed: true; message: string; reservation?: { tenantId: Types.ObjectId; month: string; segments: number } }
+  | { allowed: true; message: string; reservation?: { tenantId: string; month: string; segments: number } }
   | { allowed: false; reason: SmsBlockReason };
 
 function firstBlock(state: ClinicSmsState, category: SmsCategory, phone: string): SmsBlockReason | null {
@@ -138,7 +114,7 @@ function withClinicName(message: string, clinicName: string): string {
 }
 
 export async function decideSms(options: {
-  tenantId: Types.ObjectId | string;
+  tenantId: string | { toString(): string };
   category: SmsCategory;
   /** E.164. */
   phone: string;
@@ -158,14 +134,13 @@ export async function decideSms(options: {
     logger.info('SMS policy would block', { tenantId, template: options.template, reason: blocked });
   }
 
-  const tenantObjectId = new Types.ObjectId(tenantId);
   const segments = smsSegments(message);
   const limit = options.category === 'promotional' ? Math.floor(state.limit * PROMOTIONAL_SHARE) : state.limit;
-  const reserved = await reserveSmsQuota(tenantObjectId, state.month, segments, limit);
+  const reserved = await reserveSmsSegments(tenantId, state.month, segments, limit);
   if (!reserved) {
     if (enforce) return { allowed: false, reason: 'quota' };
     logger.info('SMS policy would block', { tenantId, template: options.template, reason: 'quota' });
-    await SmsUsage.updateOne({ tenantId: tenantObjectId, month: state.month }, { $inc: { segments } });
+    await addSmsSegments(tenantId, state.month, segments);
   }
-  return { allowed: true, message, reservation: { tenantId: tenantObjectId, month: state.month, segments } };
+  return { allowed: true, message, reservation: { tenantId, month: state.month, segments } };
 }

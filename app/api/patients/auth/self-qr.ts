@@ -1,11 +1,8 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
-import Prescription from '@/models/Prescription';
-import Tenant from '@/models/Tenant';
 import { activePatientsOnPhone } from '@/lib/data/patient-auth';
+import { recentVisitEvents as recentEvents, recentVisitProviders } from '@/lib/data/patient-app-account';
+import { clinicDisplayNames } from '@/lib/data/tenants';
 import { userNames } from '@/lib/data/users';
 import { isHexId } from '@/lib/db/ids';
 import { normalizePhone } from '@/lib/phone';
@@ -188,10 +185,7 @@ export function recordTenantId(record: { tenantIds?: string[] }, ticketTenantId?
 export async function selfServePeople(phone: string, tenantId?: string): Promise<SelfServePerson[]> {
   const records = await selfServeRecords(phone, tenantId);
   const tenantIds = [...new Set(records.map((r) => recordTenantId(r, tenantId)).filter(Boolean))] as string[];
-  const tenants = await Tenant.find({ _id: { $in: tenantIds } })
-    .select('name displayName')
-    .lean<{ _id: Types.ObjectId; name?: string; displayName?: string }[]>();
-  const names = new Map(tenants.map((t) => [String(t._id), t.displayName || t.name || 'Your clinic']));
+  const names = await clinicDisplayNames(tenantIds);
 
   return records.map((r) => {
     const tid = recordTenantId(r, tenantId);
@@ -217,25 +211,7 @@ export async function eligibleRecord(ticket: SelfQrTicket, patientId: unknown): 
 
 /** The person's last few visits and prescriptions: date and doctor. */
 export async function recentVisitEvents(patientId: string, tenantId?: string): Promise<VisitEvent[]> {
-  await connectDB();
-  const filter: Record<string, unknown> = { patient: new Types.ObjectId(patientId) };
-  if (tenantId) filter.tenantId = new Types.ObjectId(tenantId);
-  const [visits, prescriptions] = await Promise.all([
-    Visit.find({ ...filter, status: { $ne: 'cancelled' } })
-      .select('date provider')
-      .sort({ date: -1 })
-      .limit(RECENT_EVENTS)
-      .lean<{ date: Date; provider?: Types.ObjectId }[]>(),
-    Prescription.find({ ...filter, status: { $ne: 'cancelled' } })
-      .select('issuedAt prescribedBy')
-      .sort({ issuedAt: -1 })
-      .limit(RECENT_EVENTS)
-      .lean<{ issuedAt: Date; prescribedBy?: Types.ObjectId }[]>(),
-  ]);
-  return [
-    ...visits.map((v) => ({ date: v.date, providerId: v.provider ? String(v.provider) : undefined })),
-    ...prescriptions.map((p) => ({ date: p.issuedAt, providerId: p.prescribedBy ? String(p.prescribedBy) : undefined })),
-  ].filter((e) => e.date);
+  return recentEvents(patientId, tenantId, RECENT_EVENTS);
 }
 
 function shuffle<T>(items: T[]): T[] {
@@ -255,16 +231,13 @@ export async function doctorChoices(
   record: { _id: string; tenantIds?: string[] },
   ticketTenantId?: string
 ): Promise<{ id: string; name: string }[]> {
-  await connectDB();
   const events = await recentVisitEvents(record._id, ticketTenantId);
   const actual = [...new Set(events.map((e) => e.providerId).filter(Boolean))] as string[];
   if (!actual.length) return [];
 
-  const tenantIds = (ticketTenantId ? [ticketTenantId] : record.tenantIds ?? []).map((id) => new Types.ObjectId(id));
+  const tenantIds = ticketTenantId ? [ticketTenantId] : record.tenantIds ?? [];
   const since = new Date(Date.now() - 365 * 86_400_000);
-  const others = (await Visit.distinct('provider', { tenantId: { $in: tenantIds }, date: { $gte: since } }))
-    .map(String)
-    .filter((id) => !actual.includes(id));
+  const others = (await recentVisitProviders(tenantIds, since)).filter((id) => !actual.includes(id));
   const ids = [...actual, ...shuffle(others).slice(0, Math.max(0, MAX_DOCTORS - actual.length))];
 
   const names = await userNames(ids);

@@ -1,6 +1,5 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import { createHash } from 'node:crypto';
-import connectDB from '@/lib/mongodb';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { loadPatientsAtLab, openLabRequestsVersion } from '@/lib/lab-at-lab';
@@ -24,17 +23,10 @@ const LIFETIME_MS = 270_000;
 export async function GET(request: NextRequest) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'lab-results', 'read');
   if (permissionCheck) return permissionCheck;
-
-  try {
-    await connectDB();
-  } catch (error) {
-    console.error('At-lab stream: database unavailable', error);
-    return NextResponse.json({ success: false, error: 'Failed to connect' }, { status: 503 });
-  }
 
   const encoder = new TextEncoder();
   const signal = request.signal;
@@ -71,7 +63,7 @@ export async function GET(request: NextRequest) {
       const tick = async () => {
         if (closed) return;
         try {
-          const [patients, requests] = await Promise.all([loadPatientsAtLab(tenantObjectId), openLabRequestsVersion(tenantObjectId)]);
+          const [patients, requests] = await Promise.all([loadPatientsAtLab(tenantId), openLabRequestsVersion(tenantId)]);
           const patientsJson = JSON.stringify(patients);
           if (patientsJson !== lastPatients) {
             lastPatients = patientsJson;

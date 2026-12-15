@@ -1,8 +1,8 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Notification, { type NotificationPriority, type NotificationType } from '@/models/Notification';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { isHexId } from '@/lib/db/ids';
+import type { NotificationPriority, NotificationType } from '@/lib/db/schema';
+import { insertNotifications } from '@/lib/data/notifications';
+import { repMutedForUser } from '@/lib/data/reps';
 import { sendPushToUserDevices } from '@/lib/push-notifications';
 
 /**
@@ -14,7 +14,7 @@ import { sendPushToUserDevices } from '@/lib/push-notifications';
 export const REP_NOTIFICATION_KINDS = ['visit', 'delivery', 'reminder', 'expiry', 'clinic', 'team', 'sponsorship', 'support'] as const;
 export type RepNotificationKind = (typeof REP_NOTIFICATION_KINDS)[number];
 
-/** How long a rep's inbox keeps a notification (the TTL index on expiresAt removes it). */
+/** How long a rep's inbox keeps a notification (the notification-cleanup cron removes it). */
 export const REP_NOTIFICATION_TTL_DAYS = 90;
 
 export function repNotificationExpiry(now: Date = new Date()): Date {
@@ -100,8 +100,7 @@ export async function pushRepNotice(
 /** Whether the rep left push on (true when the profile isn't found: the push helper decides). */
 async function pushEnabled(target: RepTarget, userId: string): Promise<boolean> {
   if (typeof target.notificationsEnabled === 'boolean') return target.notificationsEnabled;
-  const muted = await MedicalRepresentative.exists({ userId: new Types.ObjectId(userId), notificationsEnabled: false });
-  return !muted;
+  return !(await repMutedForUser(userId));
 }
 
 /**
@@ -113,24 +112,24 @@ export async function notifyRep(
   n: RepNotice,
   options: RepPushOptions = {}
 ): Promise<{ notificationId: string | null; sent: boolean }> {
-  const userId = target.userId ? String(target.userId) : '';
-  if (!Types.ObjectId.isValid(userId)) return { notificationId: null, sent: false };
+  const userId = target.userId ? String(target.userId).toLowerCase() : '';
+  if (!isHexId(userId)) return { notificationId: null, sent: false };
 
   let notificationId: string | null = null;
   try {
-    await connectDB();
-    const doc = await Notification.create({
-      user: new Types.ObjectId(userId),
-      type: notificationTypeForKind(n.kind),
-      priority: n.priority ?? 'normal',
-      title: n.title,
-      message: n.body,
-      read: false,
-      sender: { kind: 'system' },
-      metadata: repNotificationMetadata(n),
-      expiresAt: repNotificationExpiry(),
-    });
-    notificationId = String(doc._id);
+    [notificationId] = await insertNotifications([
+      {
+        userId,
+        type: notificationTypeForKind(n.kind),
+        priority: n.priority ?? 'normal',
+        title: n.title,
+        message: n.body,
+        read: false,
+        sender: { kind: 'system' },
+        metadata: repNotificationMetadata(n),
+        expiresAt: repNotificationExpiry(),
+      },
+    ]);
   } catch (error) {
     console.error('[rep-notify] storing the notification failed:', error);
   }

@@ -1,15 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
+import { addRepClinic, answerClinicRepVisit, clinicRepVisitState, getClinicRepVisit } from '@/lib/data/rep-field';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import {
-  CLINIC_HIDDEN_VISIT_FIELDS,
-  VISIT_REP_FIELDS,
-  VISIT_PRODUCT_FIELDS,
   getClinicForReps,
   slotRemaining,
   notifyRepOfVisit,
@@ -35,13 +30,7 @@ const EVENT: Record<ClinicAction, RepEvent> = {
   cancel: 'cancelled',
 };
 
-async function loadVisit(clinicId: unknown, id: string) {
-  return MedicalRepresentativeVisit.findOne({ _id: id, clinicId })
-    .select(CLINIC_HIDDEN_VISIT_FIELDS)
-    .populate('medicalRepresentativeId', VISIT_REP_FIELDS)
-    .populate('productIds', VISIT_PRODUCT_FIELDS)
-    .lean();
-}
+const loadVisit = (clinicId: string, id: string) => getClinicRepVisit(clinicId, id);
 
 /** GET /api/rep-visits/[id] — one rep visit with the rep and their product sheets (admins). */
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -51,8 +40,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     if (!isAdmin(ctx.session)) return refuseAccess(ctx.session, 'Admin access required', 'medical-representatives');
     const { id } = await params;
     if (!isValidId(id)) return notFound('Visit');
-    await connectDB();
-    const visit = await loadVisit(ctx.tenantObjectId, id);
+    const visit = await loadVisit(ctx.tenantId, id);
     if (!visit) return notFound('Visit');
     return NextResponse.json({ success: true, data: visit });
   } catch (error) {
@@ -70,7 +58,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   try {
     const ctx = await requireTenantSession();
     if (isTenantSessionError(ctx)) return ctx;
-    const { session, tenantObjectId, tenantId } = ctx;
+    const { session, tenantId } = ctx;
     if (!isAdmin(session)) return refuseAccess(session, 'Admin access required', 'medical-representatives', 'write');
 
     const { id } = await params;
@@ -79,10 +67,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     if (isValidationError(parsed)) return parsed;
     const { action, note, override } = parsed.data;
 
-    await connectDB();
-    const current = await MedicalRepresentativeVisit.findOne({ _id: id, clinicId: tenantObjectId })
-      .select('status date time medicalRepresentativeId checkedInAt')
-      .lean<any>();
+    const current = await clinicRepVisitState(tenantId, id);
     if (!current) return notFound('Visit');
     const allowed = CLINIC_ACTIONS[action] as readonly string[];
     if (!allowed.includes(current.status)) {
@@ -105,8 +90,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     }
 
     const now = new Date();
-    const userId = session.userId;
-    const set: Record<string, unknown> = {};
+    const userId = session.userId.toLowerCase();
+    const set: Parameters<typeof answerClinicRepVisit>[3] = {};
     switch (action) {
       case 'approve':
         Object.assign(set, { status: 'scheduled', respondedAt: now, respondedBy: userId });
@@ -130,11 +115,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     if (note) set.clinicNote = note;
 
     // The status guard stops a race with the rep cancelling or moving it at the same moment.
-    const updated = await MedicalRepresentativeVisit.findOneAndUpdate(
-      { _id: id, clinicId: tenantObjectId, status: current.status, ...(action === 'check-in' ? { checkedInAt: null } : {}) },
-      { $set: set },
-      { new: true, runValidators: true }
-    ).lean<any>();
+    const updated = await answerClinicRepVisit(tenantId, id, current.status, set, action === 'check-in');
     if (!updated) {
       return NextResponse.json(
         { success: false, error: 'This visit just changed. Reload and try again.', code: 'VISIT_CHANGED' },
@@ -144,14 +125,14 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
 
     // Approving a rep the clinic hadn't added yet adds them to its representatives.
     if (action === 'approve' && current.medicalRepresentativeId) {
-      await MedicalRepresentative.updateOne({ _id: current.medicalRepresentativeId }, { $addToSet: { tenantIds: tenantObjectId } });
+      await addRepClinic(current.medicalRepresentativeId, tenantId);
     }
     if (action === 'complete' || action === 'cancel') {
       await bumpRepMetrics(current.medicalRepresentativeId, action === 'complete' ? 'completed' : 'cancelled');
     }
-    await notifyRepOfVisit(updated, EVENT[action], action === 'decline' || action === 'cancel' || action === 'approve' ? note : undefined);
+    await notifyRepOfVisit(updated as any, EVENT[action], action === 'decline' || action === 'cancel' || action === 'approve' ? note : undefined);
 
-    return NextResponse.json({ success: true, data: await loadVisit(tenantObjectId, id) });
+    return NextResponse.json({ success: true, data: await loadVisit(tenantId, id) });
   } catch (error) {
     console.error('Update clinic rep visit error:', error);
     return NextResponse.json({ success: false, error: 'Failed to update the visit' }, { status: 500 });

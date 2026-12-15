@@ -1,6 +1,5 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { createSignedLinkToken, readSignedLinkToken } from '@/lib/signed-link';
 
 /**
@@ -20,14 +19,14 @@ export function publicPhoneProofRequired(): boolean {
   return process.env.REQUIRE_PUBLIC_PHONE_VERIFICATION === 'true';
 }
 
-export function createPhoneProof(phone: string, tenantId: Types.ObjectId, purpose: PublicCodePurpose) {
+export function createPhoneProof(phone: string, tenantId: string | { toString(): string }, purpose: PublicCodePurpose) {
   return createSignedLinkToken(PROOF_LINK, [phone, String(tenantId), purpose], PROOF_TTL_MS);
 }
 
 export function phoneProofMatches(
   token: unknown,
   phone: string,
-  tenantId: Types.ObjectId,
+  tenantId: string | { toString(): string },
   purpose: PublicCodePurpose
 ): boolean {
   if (typeof token !== 'string' || !token) return false;

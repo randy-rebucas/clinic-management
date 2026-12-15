@@ -3,9 +3,13 @@ import type { NextRequest } from 'next/server';
 import { decodeJwt } from 'jose';
 import { isAuthorizedCronRequest, safeEqual } from '@/lib/cron-auth';
 import { CLINIC_SIGNUP_API, extractSubdomain, isMarketingOnlyPath, mainSiteHost } from '@/lib/subdomain';
+import { bypassRedirect, maintenanceBypass, maintenanceResponse, maintenanceState } from '@/lib/maintenance';
 
 /**
  * Next.js Proxy (proxy.ts — required name in Next.js 16.x)
+ *
+ * 0. Maintenance mode — while MAINTENANCE_MODE is on, every request (pages, APIs, crons,
+ *    webhooks) answers 503 unless it carries the bypass token (lib/maintenance.ts).
  *
  * 1. CRON protection  — enforces Authorization: Bearer <CRON_SECRET> on all
  *    /api/cron/* routes. The x-vercel-cron header is NOT trusted (any client can send it);
@@ -150,6 +154,14 @@ export function proxy(request: NextRequest): NextResponse {
     }
     return response;
   };
+
+  // ─── 0. Maintenance mode: nothing reaches the database ────────────────────
+  const maintenance = maintenanceState();
+  if (maintenance.on) {
+    const bypass = maintenanceBypass(request, maintenance);
+    if (bypass === 'param') return addSecurityHeaders(bypassRedirect(request, maintenance, rootDomain()), csp);
+    if (!bypass) return addSecurityHeaders(maintenanceResponse(request, maintenance), csp);
+  }
 
   // ─── 1. Cron route protection ─────────────────────────────────────────────
   if (pathname.startsWith('/api/cron/')) {

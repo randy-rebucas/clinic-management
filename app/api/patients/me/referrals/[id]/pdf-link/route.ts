@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import Referral from '@/models/Referral';
+import { patientReferralLetterFields } from '@/lib/data/patient-app-records';
 import logger from '@/lib/logger';
 import { ownedRecordContext, isOwnedRecordError, recordNotFound } from '../../../_lib/owned-record';
 import { referralLetterUnavailable } from '@/lib/referral-letter';
 import { createReferralLetterLinkToken } from '@/lib/referral-letter-link';
 import { requestOrigin } from '@/lib/signed-link';
-import { PATIENT_REFERRAL_FILTER } from '../../_lib/referral-view';
 
 /**
  * POST /api/patients/me/referrals/[id]/pdf-link
@@ -19,9 +18,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const ctx = await ownedRecordContext(request, id, 'Referral', 'records');
     if (isOwnedRecordError(ctx)) return ctx;
 
-    const referral = await Referral.findOne({ ...ctx.filter, ...PATIENT_REFERRAL_FILTER })
-      .select('_id type status referringDoctor referringClinic referringContact.name receivingClinic')
-      .lean<Record<string, any> | null>();
+    const referral = await patientReferralLetterFields(ctx.scope, ctx.id);
     if (!referral) return recordNotFound('Referral');
     const unavailable = referralLetterUnavailable(referral);
     if (unavailable) {

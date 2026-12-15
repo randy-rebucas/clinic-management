@@ -124,9 +124,15 @@ export const medicalRepresentativeTransform: Transform = {
   },
 };
 
+/** Products that still exist. Null until prepare() runs: then nothing is left out. */
+let productIds: Set<string> | null = null;
+
 export const medicalRepresentativeVisitTransform: Transform = {
   collection: 'medicalrepresentativevisits',
   tables: [medicalRepresentativeVisits, medicalRepresentativeVisitProducts],
+  async prepare(mongo) {
+    productIds = new Set((await mongo.collection('products').find({}, { projection: { _id: 1 } }).toArray()).map((p) => String(p._id)));
+  },
   map(d) {
     const id = docId(d);
     const out: Out = [[medicalRepresentativeVisits, {
@@ -155,6 +161,8 @@ export const medicalRepresentativeVisitTransform: Transform = {
       ...stamps(d),
     }]];
     oids(d.productIds).forEach((productId, position) => {
+      // A product deleted since the visit: Mongo's populate already left it out on every screen.
+      if (productIds && !productIds.has(productId)) return;
       out.push([medicalRepresentativeVisitProducts, { visitId: id, productId, position }]);
     });
     return out;

@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import RepAccessRequest from '@/models/RepAccessRequest';
+import { answerAccessRequest } from '@/lib/data/reps';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
@@ -24,7 +22,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   try {
     const ctx = await requireTenantSession();
     if (isTenantSessionError(ctx)) return ctx;
-    const { session, tenantObjectId } = ctx;
+    const { session, tenantId } = ctx;
     if (!isAdmin(session)) return refuseAccess(session, 'Admin access required', 'medical-representatives', 'write');
 
     const { id } = await params;
@@ -33,23 +31,13 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     if (isValidationError(parsed)) return parsed;
     const { action, note } = parsed.data;
 
-    await connectDB();
-    // Claimed while still pending, so two admins can't answer it differently.
-    const answered = await RepAccessRequest.findOneAndUpdate(
-      { _id: id, tenantId: tenantObjectId, status: 'pending' },
-      { $set: { status: action === 'approve' ? 'approved' : 'declined', respondedAt: new Date(), respondedBy: session.userId, ...(note ? { clinicNote: note } : {}) } },
-      { new: true }
-    ).lean<{ medicalRepresentativeId: unknown } | null>();
-    if (!answered) {
-      const exists = await RepAccessRequest.exists({ _id: id, tenantId: tenantObjectId });
-      if (!exists) return notFound('Request');
+    // Claimed while still pending, so two admins can't answer it differently. Approving adds the rep.
+    const answered = await answerAccessRequest(tenantId, id, action, session.userId, note);
+    if (!answered.ok) {
+      if (answered.reason === 'missing') return notFound('Request');
       return NextResponse.json({ success: false, error: 'This request was already answered or withdrawn.', code: 'REQUEST_CLOSED' }, { status: 409 });
     }
-
-    if (action === 'approve') {
-      await MedicalRepresentative.updateOne({ _id: answered.medicalRepresentativeId }, { $addToSet: { tenantIds: tenantObjectId } });
-    }
-    await notifyRepOfAccessAnswer(answered.medicalRepresentativeId, tenantObjectId, action === 'approve', note);
+    await notifyRepOfAccessAnswer(answered.repId, tenantId, action === 'approve', note);
 
     return NextResponse.json({
       success: true,

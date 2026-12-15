@@ -1,15 +1,15 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
 import { headers } from 'next/headers';
-import { Types } from 'mongoose';
+import { isHexId } from '@/lib/db/ids';
+import type { RepOwner } from '@/lib/data/rep-common';
 import { verifySession, verifySessionToken, type SessionPayload } from '@/app/lib/dal';
 import { refuseAccess } from '@/app/lib/auth-helpers';
 
 export type RepSession = {
   session: SessionPayload;
-  userObjectId: Types.ObjectId;
-  /** Ownership filter for rep-owned records (products, visits, support requests). */
-  ownerFilter: Record<string, unknown>;
+  /** Whose rep-owned records (products, visits, deliveries, support requests) this session reads. */
+  owner: RepOwner;
   /** True when the caller authenticated with `Authorization: Bearer` (the mobile app). */
   viaBearer: boolean;
 };
@@ -40,36 +40,33 @@ export async function requireRepSession(): Promise<RepSession | NextResponse> {
   if (session.role !== 'medical-representative') {
     return refuseAccess(session, 'Forbidden', 'medical-representative-api');
   }
-  if (!Types.ObjectId.isValid(session.userId)) {
+  if (!isHexId(session.userId)) {
     return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
   }
 
-  const userObjectId = new Types.ObjectId(session.userId);
-  const ownerFilter: Record<string, unknown> = { userId: userObjectId };
-  if (session.tenantId && Types.ObjectId.isValid(session.tenantId)) {
-    ownerFilter.tenantId = new Types.ObjectId(session.tenantId);
-  }
-  return { session, userObjectId, ownerFilter, viaBearer: token !== null };
+  const owner: RepOwner = {
+    userId: session.userId.toLowerCase(),
+    tenantId: isHexId(session.tenantId) ? session.tenantId.toLowerCase() : null,
+  };
+  return { session, owner, viaBearer: token !== null };
 }
 
 export function isRepSessionError(value: RepSession | NextResponse): value is NextResponse {
   return value instanceof NextResponse;
 }
 
-/** Filter for the rep's own MedicalRepresentative profile. */
-export function repProfileFilter(rep: RepSession): Record<string, unknown> {
-  const filter: Record<string, unknown> = { userId: rep.userObjectId };
-  if (rep.ownerFilter.tenantId) filter.tenantIds = rep.ownerFilter.tenantId;
-  return filter;
+/** The rep's ownership as plain ids. */
+export function repOwner(rep: RepSession): RepOwner {
+  return rep.owner;
 }
 
 /** Fields never returned to the rep from their own MedicalRepresentative profile. */
 export const REP_PRIVATE_FIELDS =
   '-internalNotes -paymentStatus -paymentDate -paymentAmount -paymentMethod -paymentReference -password -subscription.paymentHistory -activationCheckoutId -activationTokenHash -activationTokenExpiresAt';
 
-/** A saved profile as the rep may see it: REP_PRIVATE_FIELDS removed from `doc.toObject()`. */
-export function repOwnProfile(doc: { toObject(): any }): Record<string, unknown> {
-  const result = doc.toObject();
+/** A profile (lean document, lib/data/reps repDoc) as the rep may see it: REP_PRIVATE_FIELDS removed. */
+export function repOwnProfile(doc: Record<string, any>): Record<string, unknown> {
+  const result: Record<string, any> = { ...doc, ...(doc.subscription ? { subscription: { ...doc.subscription } } : {}) };
   for (const field of REP_PRIVATE_FIELDS.split(' ')) {
     const path = field.slice(1).split('.');
     let target: any = result;

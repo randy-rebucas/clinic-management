@@ -13,6 +13,7 @@ import {
   personRecordIds,
   removeDependent,
 } from '@/lib/patient-family';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * Family access, staff side: who may manage this patient's records from their own eMCR login.
@@ -98,7 +99,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!isValidId(rawId)) return notFound('Patient');
     const id = rawId.toLowerCase();
 
-    const parsed = AddSchema.safeParse(await request.json().catch(() => null));
+    const parsed = AddSchema.safeParse(await readJson(request).catch(() => null));
     if (!parsed.success) {
       return NextResponse.json({ success: false, error: 'Choose the patient who will manage this record.' }, { status: 400 });
     }

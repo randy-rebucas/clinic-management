@@ -2,6 +2,7 @@ import 'server-only';
 import type { IssuedSeal } from '@/lib/document-seal';
 import { pickSignature, signerWroteContent, type Signer } from '@/lib/doctor-signature';
 import { escapeHtml as e, protectionHead, sealedDocumentParts, watermarkOverlay } from '@/lib/document-protection';
+import { getVisitRow, populateVisits, visitDocs } from '@/lib/data/visits';
 
 /**
  * The medical certificate for a visit (staff print: GET /api/visits/:id/print/medical-certificate;
@@ -14,11 +15,19 @@ const CLIP_AT = 400;
 const titleCase = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const clip = (text: string) => (text.length > CLIP_AT ? `${text.slice(0, CLIP_AT).trimEnd()}…` : text);
 
-/** Load the visit with what the certificate prints, each populate matched to the visit's clinic. */
-export function populateVisitForCertificate<T>(query: T, tenantId: unknown): T {
-  return (query as any)
-    .populate({ path: 'patient', select: 'firstName lastName patientCode email phone dateOfBirth gender', match: { tenantIds: tenantId } })
-    .populate('provider', 'name email');
+/**
+ * The visit with what the certificate prints: the patient (null when not this clinic's) and the
+ * provider. With `patientId`, only that patient's visit.
+ */
+export async function loadVisitForCertificate(tenantId: string, visitId: string, patientId?: string): Promise<any | null> {
+  const row = await getVisitRow(tenantId, visitId);
+  if (!row || (patientId && row.patientId !== patientId.toLowerCase())) return null;
+  const [visit] = await visitDocs([row], { links: true });
+  await populateVisits(tenantId, [visit], {
+    patientFields: ['firstName', 'lastName', 'patientCode', 'email', 'phone', 'dateOfBirth'],
+    providerFields: ['name', 'email'],
+  });
+  return visit;
 }
 
 /**

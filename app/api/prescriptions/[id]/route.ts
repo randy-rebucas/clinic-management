@@ -1,15 +1,20 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import mongoose from 'mongoose';
 import { logRecordOpened } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Prescription from '@/models/Prescription';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
-import User from '@/models/User';
 import { isAdmin, requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { updatePrescriptionSchema } from '@/lib/prescription-schema';
+import { patientAtClinic } from '@/lib/data/appointments';
+import { visitExists } from '@/lib/data/visits';
+import { findTenantAccount } from '@/lib/data/users';
+import {
+  deletePrescription,
+  getPrescription,
+  getPrescriptionRow,
+  medicineDetails,
+  updatePrescription,
+  type PrescriptionValues,
+} from '@/lib/data/prescriptions';
 
 export async function GET(
   request: NextRequest,
@@ -17,7 +22,7 @@ export async function GET(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'prescriptions', 'read');
   if (permissionCheck) {
@@ -25,7 +30,6 @@ export async function GET(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
 
     if (!isValidId(id)) {
@@ -35,35 +39,26 @@ export async function GET(
       );
     }
 
-    const prescription = await Prescription.findOne(tenantFilter(tenantId, { _id: id }))
-      // Allergies travel with the prescription: whoever dispenses it should see them first.
-      .populate({ path: 'patient', select: 'firstName lastName patientCode phone dateOfBirth allergies', match: { tenantIds: tenantObjectId } })
-      .populate('prescribedBy', 'name email')
-      .populate({ path: 'visit', select: 'visitCode date followUpDate', match: { tenantId: tenantObjectId } });
+    // Allergies travel with the prescription: whoever dispenses it should see them first.
+    const prescriptionData = await getPrescription(tenantId, id, {
+      patientFields: ['firstName', 'lastName', 'patientCode', 'phone', 'dateOfBirth', 'allergies'],
+      visitFields: ['visitCode', 'date', 'followUpDate'],
+    });
+    if (!prescriptionData) return notFound('Prescription');
 
-    if (!prescription) return notFound('Prescription');
-
-    const prescriptionData: any = prescription.toObject();
-
-    // Optionally attach medicine details (non-blocking)
-    if (Array.isArray(prescriptionData.medications)) {
-      const Medicine = mongoose.models.Medicine;
-      if (Medicine) {
-        await Promise.allSettled(
-          prescriptionData.medications
-            .filter((med: any) => med.medicineId && mongoose.Types.ObjectId.isValid(med.medicineId))
-            .map(async (medication: any) => {
-              const medicine = await Medicine.findOne({ _id: medication.medicineId, tenantId: tenantObjectId })
-                .select('name genericName form strength')
-                .lean();
-              if (medicine) medication.medicine = medicine;
-            })
-        );
-      }
+    // The medicine details of medications picked from the clinic's list.
+    const medicines = await medicineDetails(
+      tenantId,
+      prescriptionData.medications.map((m) => m.medicineId).filter(Boolean)
+    );
+    for (const medication of prescriptionData.medications) {
+      const medicine = medication.medicineId ? medicines.get(medication.medicineId) : undefined;
+      if (medicine) medication.medicine = medicine;
     }
 
+    const patientId = (prescriptionData.patient as { _id?: string } | null)?._id;
     after(() =>
-      logRecordOpened({ session, tenantId, resource: 'prescription', resourceId: id, patientId: prescriptionData.patient?._id, request })
+      logRecordOpened({ session, tenantId, resource: 'prescription', resourceId: id, patientId, request })
     );
     return NextResponse.json({ success: true, data: prescriptionData });
   } catch (error: any) {
@@ -81,7 +76,7 @@ export async function PUT(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'prescriptions', 'update');
   if (permissionCheck) {
@@ -89,7 +84,6 @@ export async function PUT(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Prescription');
 
@@ -97,55 +91,45 @@ export async function PUT(
     if (isValidationError(parsed)) return parsed;
     const body = parsed.data;
 
-    if (body.patient && !(await Patient.exists({ _id: body.patient, tenantIds: tenantObjectId }))) {
+    if (body.patient && !(await patientAtClinic(tenantId, body.patient))) {
       return NextResponse.json({ success: false, error: 'Invalid patient' }, { status: 400 });
     }
-    if (body.visit && !(await Visit.exists({ _id: body.visit, tenantId: tenantObjectId }))) {
+    if (body.visit && !(await visitExists(tenantId, body.visit))) {
       return NextResponse.json({ success: false, error: 'Invalid visit' }, { status: 400 });
     }
     if (body.prescribedBy && body.prescribedBy !== session.userId) {
-      const current = await Prescription.findOne(tenantFilter(tenantId, { _id: id })).select('prescribedBy').lean<{ prescribedBy?: unknown } | null>();
+      const current = await getPrescriptionRow(tenantId, id);
       if (!current) return notFound('Prescription');
       // Moving a prescription to another doctor's name (and signature) is for an admin only.
-      if (String(current.prescribedBy ?? '') !== body.prescribedBy && !isAdmin(session)) {
+      if ((current.prescribedById ?? '') !== body.prescribedBy.toLowerCase() && !isAdmin(session)) {
         return NextResponse.json({ success: false, error: 'You can only prescribe under your own name.' }, { status: 403 });
       }
-      if (!(await User.exists({ _id: body.prescribedBy, tenantId: tenantObjectId }))) {
+      if (!(await findTenantAccount(tenantId, { id: body.prescribedBy.toLowerCase() }))) {
         return NextResponse.json({ success: false, error: 'Invalid prescriber' }, { status: 400 });
       }
     }
 
-    const update: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(body)) {
-      if (value !== undefined) update[key] = value;
-    }
-    if (body.digitalSignature) update.digitalSignature = { ...body.digitalSignature, signedAt: new Date() };
-    if (body.drugInteractions) update.drugInteractions = body.drugInteractions.map((i) => ({ ...i, checkedAt: new Date() }));
+    const values: PrescriptionValues = {
+      patientId: body.patient,
+      visitId: body.visit,
+      prescribedById: body.prescribedBy,
+      medications: body.medications,
+      notes: body.notes,
+      status: body.status,
+      digitalSignature: body.digitalSignature ? { ...body.digitalSignature, signedAt: new Date().toISOString() } : undefined,
+      drugInteractions: body.drugInteractions,
+    };
     if (['patient', 'visit', 'prescribedBy', 'medications', 'notes', 'digitalSignature'].some((k) => (body as Record<string, unknown>)[k] !== undefined)) {
-      update.contentAuthor = session.userId;
+      values.contentAuthorId = session.userId;
     }
 
-    const prescription = await Prescription.findOneAndUpdate(
-      tenantFilter(tenantId, { _id: id }),
-      { $set: update },
-      { new: true, runValidators: true }
-    );
+    const row = await updatePrescription(tenantId, id, values);
+    if (!row) return notFound('Prescription');
 
-    if (!prescription) return notFound('Prescription');
-
-    await prescription.populate({ path: 'patient', select: 'firstName lastName patientCode', match: { tenantIds: tenantObjectId } });
-    await prescription.populate('prescribedBy', 'name email');
-    await prescription.populate({ path: 'visit', select: 'visitCode date', match: { tenantId: tenantObjectId } });
-
+    const prescription = await getPrescription(tenantId, row.id, {});
     return NextResponse.json({ success: true, data: prescription });
   } catch (error: any) {
     console.error('Error updating prescription:', error);
-    if (error.name === 'ValidationError' || error.name === 'CastError') {
-      return NextResponse.json(
-        { success: false, error: 'Invalid prescription data' },
-        { status: 400 }
-      );
-    }
     return NextResponse.json(
       { success: false, error: 'Failed to update prescription' },
       { status: 500 }
@@ -166,12 +150,21 @@ export async function DELETE(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Prescription');
 
-    const prescription = await Prescription.findOneAndDelete(tenantFilter(ctx.tenantId, { _id: id }));
-    if (!prescription) return notFound('Prescription');
+    const outcome = await deletePrescription(ctx.tenantId, id);
+    if (outcome === 'missing') return notFound('Prescription');
+    if (outcome === 'has-records') {
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'PRESCRIPTION_HAS_RECORDS',
+          error: 'This prescription has stock records against it and cannot be deleted. Cancel it instead.',
+        },
+        { status: 409 }
+      );
+    }
 
     return NextResponse.json({ success: true, data: {} });
   } catch (error: any) {

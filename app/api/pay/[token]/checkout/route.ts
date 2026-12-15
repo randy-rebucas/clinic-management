@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { startInvoiceCheckout } from '@/lib/payments/invoice-pay';
+import { readJson } from '@/lib/api/validate';
 
 const Body = z.object({ accountId: z.string().min(1).max(40) });
 
@@ -33,7 +34,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   const limited = await applyRateLimit(request, rateLimiters.public);
   if (limited) return limited;
   const { token } = await params;
-  const body = Body.safeParse(await request.json().catch(() => null));
+  const body = Body.safeParse(await readJson(request).catch(() => null));
   if (!body.success) return NextResponse.json({ success: false, error: 'Choose how to pay.' }, { status: 400 });
   try {
     const r = await startInvoiceCheckout(token, body.data.accountId, appOrigin(request));

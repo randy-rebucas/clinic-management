@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
+import { visitByFeedbackToken } from '@/lib/data/surveys';
 import { applyRateLimit, getClientIp, rateLimiters } from '@/lib/middleware/rate-limit';
 import {
   feedbackExpired as expired,
@@ -9,6 +8,7 @@ import {
   parseFeedbackInput,
   submitVisitFeedback,
 } from '@/lib/visit-feedback';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * GET /api/feedback/[token]
@@ -27,12 +27,7 @@ export async function GET(
   }
 
   try {
-    await connectDB();
-
-    const visit = await Visit.findOne({ feedbackToken: token })
-      .select('_id date visitType provider tenantId status')
-      .populate('provider', 'name')
-      .lean() as any;
+    const visit = await visitByFeedbackToken(token);
 
     if (!visit || expired(visit.date)) {
       return NextResponse.json({ success: false, error: 'Survey link not found or expired' }, { status: 404 });
@@ -72,17 +67,13 @@ export async function POST(
   }
 
   try {
-    await connectDB();
-
-    const visit = await Visit.findOne({ feedbackToken: token })
-      .select('_id tenantId patient date')
-      .lean() as any;
+    const visit = await visitByFeedbackToken(token);
 
     if (!visit || expired(visit.date)) {
       return NextResponse.json({ success: false, error: 'Survey link not found or expired' }, { status: 404 });
     }
 
-    const parsed = parseFeedbackInput(await request.json().catch(() => ({})));
+    const parsed = parseFeedbackInput(await readJson(request).catch(() => ({})));
     if (!parsed.ok) {
       return NextResponse.json({ success: false, error: parsed.error }, { status: 400 });
     }

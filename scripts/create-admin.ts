@@ -1,8 +1,9 @@
 import { config } from 'dotenv';
 import { resolve } from 'path';
-import mongoose from 'mongoose';
-import User from '../models/User';
-import Role from '../models/Role';
+import { and, eq, isNull } from 'drizzle-orm';
+import { closeDb, getDb } from '../lib/db';
+import { newId } from '../lib/db/ids';
+import { roles, users } from '../lib/db/schema';
 import bcrypt from 'bcryptjs';
 import readline from 'readline';
 
@@ -16,8 +17,25 @@ const rl = readline.createInterface({
   output: process.stdout,
 });
 
+// Answers are queued as lines arrive, so piped input (all lines at once) works like typing.
+const lines: string[] = [];
+const waiting: ((line: string) => void)[] = [];
+let inputClosed = false;
+rl.on('line', (line) => {
+  const next = waiting.shift();
+  if (next) next(line);
+  else lines.push(line);
+});
+rl.on('close', () => {
+  inputClosed = true;
+  for (const next of waiting.splice(0)) next('');
+});
+
 function question(query: string): Promise<string> {
-  return new Promise((resolve) => rl.question(query, resolve));
+  process.stdout.write(query);
+  if (lines.length) return Promise.resolve(lines.shift()!);
+  if (inputClosed) return Promise.resolve('');
+  return new Promise((resolve) => waiting.push(resolve));
 }
 
 async function createAdmin() {
@@ -25,40 +43,38 @@ async function createAdmin() {
     console.log('🔧 Setting up admin user...\n');
 
     // Check environment variables
-    const MONGODB_URI = process.env.MONGODB_URI;
-    if (!MONGODB_URI) {
-      console.error('❌ Error: MONGODB_URI environment variable is not set.');
+    if (!process.env.DATABASE_URL) {
+      console.error('❌ Error: DATABASE_URL environment variable is not set.');
       console.error('   Please set it in your .env.local file.');
       rl.close();
       process.exit(1);
     }
 
-    // Connect to database
     console.log('📡 Connecting to database...');
-    await mongoose.connect(MONGODB_URI, {
-      bufferCommands: false,
-    });
+    const db = getDb();
     console.log('✅ Connected to database\n');
 
-    // Find or create admin role
-    let adminRole = await Role.findOne({ name: 'admin' });
+    // Find or create the system (tenant-less) admin role
+    let [adminRole] = await db.select().from(roles).where(and(eq(roles.name, 'admin'), isNull(roles.tenantId))).limit(1);
     if (!adminRole) {
       console.log('📋 Creating admin role...');
-      adminRole = await Role.create({
-        name: 'admin',
-        displayName: 'Administrator',
-        description: 'Full system access with all permissions',
-        level: 100,
-        isActive: true,
-        defaultPermissions: [
-          { resource: '*', actions: ['*'] },
-        ],
-      });
+      [adminRole] = await db
+        .insert(roles)
+        .values({
+          id: newId(),
+          name: 'admin',
+          displayName: 'Administrator',
+          description: 'Full system access with all permissions',
+          level: 100,
+          isActive: true,
+          defaultPermissions: [{ resource: '*', actions: ['*'] }],
+        })
+        .returning();
       console.log('✅ Admin role created\n');
     }
 
     // Check if admin already exists
-    const existingAdmin = await User.findOne({ role: adminRole._id });
+    const [existingAdmin] = await db.select({ email: users.email }).from(users).where(eq(users.roleId, adminRole.id)).limit(1);
     if (existingAdmin) {
       console.log('⚠️  An admin user already exists.');
       console.log(`   Email: ${existingAdmin.email}`);
@@ -66,7 +82,7 @@ async function createAdmin() {
       if (overwrite.toLowerCase() !== 'y' && overwrite.toLowerCase() !== 'yes') {
         console.log('❌ Aborted.');
         rl.close();
-        await mongoose.connection.close();
+        await closeDb();
         process.exit(0);
       }
     }
@@ -76,7 +92,7 @@ async function createAdmin() {
     if (!name || name.trim().length < 2) {
       console.log('❌ Name must be at least 2 characters long.');
       rl.close();
-      await mongoose.connection.close();
+      await closeDb();
       process.exit(1);
     }
 
@@ -84,16 +100,16 @@ async function createAdmin() {
     if (!email || !email.includes('@')) {
       console.log('❌ Please enter a valid email address.');
       rl.close();
-      await mongoose.connection.close();
+      await closeDb();
       process.exit(1);
     }
 
     // Check if email already exists
-    const existingUser = await User.findOne({ email: email.toLowerCase() });
+    const [existingUser] = await db.select({ id: users.id }).from(users).where(eq(users.email, email.toLowerCase().trim())).limit(1);
     if (existingUser) {
       console.log('❌ A user with this email already exists.');
       rl.close();
-      await mongoose.connection.close();
+      await closeDb();
       process.exit(1);
     }
 
@@ -103,25 +119,25 @@ async function createAdmin() {
     if (password.length < 8) {
       console.log('❌ Password must be at least 8 characters long.');
       rl.close();
-      await mongoose.connection.close();
+      await closeDb();
       process.exit(1);
     }
     if (!/[a-zA-Z]/.test(password)) {
       console.log('❌ Password must contain at least one letter.');
       rl.close();
-      await mongoose.connection.close();
+      await closeDb();
       process.exit(1);
     }
     if (!/[0-9]/.test(password)) {
       console.log('❌ Password must contain at least one number.');
       rl.close();
-      await mongoose.connection.close();
+      await closeDb();
       process.exit(1);
     }
     if (!/[^a-zA-Z0-9]/.test(password)) {
       console.log('❌ Password must contain at least one special character.');
       rl.close();
-      await mongoose.connection.close();
+      await closeDb();
       process.exit(1);
     }
 
@@ -131,12 +147,16 @@ async function createAdmin() {
 
     // Create admin user
     console.log('👤 Creating admin user...');
-    const admin = await User.create({
-      name: name.trim(),
-      email: email.toLowerCase().trim(),
-      password: hashedPassword,
-      role: adminRole._id,
-    });
+    const [admin] = await db
+      .insert(users)
+      .values({
+        id: newId(),
+        name: name.trim(),
+        email: email.toLowerCase().trim(),
+        password: hashedPassword,
+        roleId: adminRole.id,
+      })
+      .returning({ name: users.name, email: users.email });
 
     console.log('\n✅ Admin user created successfully!');
     console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
@@ -148,17 +168,15 @@ async function createAdmin() {
     console.log('   Navigate to http://localhost:3000/login\n');
 
     rl.close();
-    await mongoose.connection.close();
+    await closeDb();
     process.exit(0);
   } catch (error: any) {
     console.error('\n❌ Error creating admin user:', error.message);
-    if (error.code === 11000) {
+    if (error.code === '23505' || error.cause?.code === '23505') {
       console.error('   A user with this email already exists.');
     }
     rl.close();
-    if (mongoose.connection.readyState === 1) {
-      await mongoose.connection.close();
-    }
+    await closeDb().catch(() => {});
     process.exit(1);
   }
 }

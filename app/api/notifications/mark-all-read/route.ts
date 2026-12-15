@@ -1,29 +1,25 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Notification from '@/models/Notification';
+import { countOwnNotifications, markOwnNotificationsRead } from '@/lib/data/notifications';
 import { requireNotificationScope, isNotificationScopeError } from '../_lib/scope';
 import { GROUP_KEYS, NOTIFICATION_GROUPS, type NotificationGroup } from '@/lib/notification-kinds';
+import { readJson } from '@/lib/api/validate';
 
 /** POST /api/notifications/mark-all-read — every unread one, or only one group's (`{ group }`). */
 export async function POST(request: NextRequest) {
   const scope = await requireNotificationScope();
   if (isNotificationScopeError(scope)) return scope;
 
-  const body = await request.json().catch(() => null);
+  const body = await readJson(request).catch(() => null);
   const group = body?.group as NotificationGroup | undefined;
 
   try {
-    await connectDB();
-
-    const filter: Record<string, unknown> = { ...scope.ownFilter, read: false };
-    if (group && GROUP_KEYS.includes(group)) filter.type = { $in: NOTIFICATION_GROUPS[group].types };
-
-    const result = await Notification.updateMany(filter, { $set: { read: true, readAt: new Date() } });
-    const unreadCount = await Notification.countDocuments({ ...scope.ownFilter, read: false });
+    const types = group && GROUP_KEYS.includes(group) ? NOTIFICATION_GROUPS[group].types : undefined;
+    const updatedCount = await markOwnNotificationsRead(scope.owner, { types });
+    const unreadCount = await countOwnNotifications(scope.owner, { read: false });
 
     return NextResponse.json({
       success: true,
-      data: { updatedCount: result.modifiedCount, unreadCount },
+      data: { updatedCount, unreadCount },
     });
   } catch (error) {
     console.error('Error marking notifications as read:', error);

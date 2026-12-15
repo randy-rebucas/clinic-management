@@ -1,4 +1,5 @@
-import type { Types } from 'mongoose';
+import { type IdLike } from '@/lib/db/ids';
+
 
 /**
  * A patient record is shared by every clinic in its `tenantIds`, but a file attached to it belongs
@@ -6,7 +7,7 @@ import type { Types } from 'mongoose';
  * files without a `tenantId` (uploaded before it was stamped) are shown to no one until
  * scripts/migrate-patient-attachment-tenants.ts assigns them.
  */
-export function ownAttachments<T extends { tenantId?: unknown }>(attachments: T[] | undefined | null, tenantId: string | Types.ObjectId): T[] {
+export function ownAttachments<T extends { tenantId?: unknown }>(attachments: T[] | undefined | null, tenantId: IdLike): T[] {
   const own = String(tenantId);
   return (attachments ?? []).filter((a) => a.tenantId != null && String(a.tenantId) === own);
 }
@@ -22,7 +23,7 @@ type SharedPatientFields = {
  * the patient made themselves or this clinic made, and no list of the other clinics they attend.
  * Use on every path that hands out the full record (exports, backups).
  */
-export function patientRecordForClinic<T extends SharedPatientFields>(patient: T, tenantId: string | Types.ObjectId): Omit<T, 'tenantIds'> {
+export function patientRecordForClinic<T extends SharedPatientFields>(patient: T, tenantId: IdLike): Omit<T, 'tenantIds'> {
   const own = String(tenantId);
   const { tenantIds: _tenantIds, ...rest } = patient;
   void _tenantIds;

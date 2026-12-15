@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import type { Transform } from '../lib';
 import {
   activationCodes,
+  voucherPurchases,
   emcrAccessRequests,
   emcrAccountDependents,
   emcrAccounts,
@@ -26,8 +27,7 @@ import {
 
 /**
  * Transforms for docs/postgres-migration/patients.md. Not copied: the standalone `attachments`
- * collection (AttachmentSchema is only used embedded; see patient_attachments) and
- * `voucherpurchases` (no model on this branch).
+ * collection (AttachmentSchema is only used embedded; see patient_attachments).
  */
 
 /** Id for a child row whose subdocument has no _id (`_id: false`): stable across runs, so
@@ -412,16 +412,50 @@ export const activationCodeTransform: Transform = {
     return [[activationCodes, {
       id: docId(d),
       codeHash: str(d.codeHash),
-      // Required, no default. The dev-db scrub ($unset) strips it locally; online-voucher codes
-      // (purchaseId, no batch/tenant) come from a branch whose schema isn't in here yet.
+      // Required, no default. The dev-db scrub ($unset) strips it locally.
       codeEncrypted: need(str(d.codeEncrypted), 'codeEncrypted'),
       last4: str(d.last4),
-      batchId: need(oid(d.batchId), 'batchId'),
-      tenantId: need(oid(d.tenantId), 'tenantId'),
+      // A clinic voucher has a batch and a clinic; one bought online has a purchase instead.
+      batchId: oid(d.purchaseId) ? oid(d.batchId) : need(oid(d.batchId), 'batchId'),
+      tenantId: oid(d.purchaseId) ? oid(d.tenantId) : need(oid(d.tenantId), 'tenantId'),
+      purchaseId: oid(d.purchaseId),
       status: str(d.status) ?? 'unsold',
       redeemedById: oid(d.redeemedBy),
       redeemedAt: date(d.redeemedAt),
       voidedAt: date(d.voidedAt),
+      ...stamps(d),
+    }]];
+  },
+};
+
+/**
+ * Online voucher purchases (/voucher). Mongo dropped unpaid ones after 30 days with a TTL index;
+ * those already past it are not copied, the rest are deleted by the cleanup cron later.
+ */
+const PENDING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const VOUCHER_COPY_STARTED = Date.now();
+export const voucherPurchaseTransform: Transform = {
+  collection: 'voucherpurchases',
+  tables: [voucherPurchases],
+  skip(d) {
+    const created = stamps(d).createdAt.getTime();
+    return (str(d.status) ?? 'pending') === 'pending' && created < VOUCHER_COPY_STARTED - PENDING_TTL_MS;
+  },
+  map(d) {
+    return [[voucherPurchases, {
+      id: docId(d),
+      token: need(str(d.token), 'token'),
+      email: need(str(d.email)?.trim().toLowerCase() || null, 'email'),
+      amount: need(num(d.amount), 'amount'),
+      days: need(int(d.days), 'days'),
+      status: str(d.status) ?? 'pending',
+      codeEncrypted: need(str(d.codeEncrypted), 'codeEncrypted'),
+      checkoutSessionId: str(d.checkoutSessionId),
+      paymentId: str(d.paymentId),
+      paidAmount: num(d.paidAmount),
+      paidAt: date(d.paidAt),
+      activationCodeId: oid(d.activationCodeId),
+      emailedAt: date(d.emailedAt),
       ...stamps(d),
     }]];
   },
@@ -481,6 +515,7 @@ export const patientsTransforms: Transform[] = [
   mobileDeviceTransform,
   voucherBatchTransform,
   activationCodeTransform,
+  voucherPurchaseTransform,
   waitlistEntryTransform,
   surveyTransform,
 ];

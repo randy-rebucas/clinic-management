@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { consumeRefreshToken, revokeRefreshFamily } from '@/app/lib/refresh-tokens';
 import { issueRepAppTokens, loadActiveRep, MEDREP_DEACTIVATED, DEACTIVATED_MESSAGE } from '../../_lib/rep-login';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * POST /api/medical-representatives/auth/refresh
@@ -21,7 +22,7 @@ export async function POST(request: NextRequest) {
 
   let body: { refreshToken?: unknown };
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request body. Expected JSON.' }, { status: 400 });
   }

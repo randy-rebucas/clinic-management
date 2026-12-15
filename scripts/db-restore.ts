@@ -1,28 +1,39 @@
+/**
+ * Restore a db:backup / db:backup:zip file into DATABASE_URL, replacing what the backup contains.
+ *
+ *   pnpm db:restore backups/backup-<time>.dump --confirm
+ *   pnpm db:restore backups/backup-<time>.zip --confirm
+ *
+ * Runs pg_restore --clean in ONE transaction: any error (for example a table the target has
+ * gained since the backup still referencing one being replaced) rolls everything back and leaves
+ * the database as it was. Objects the backup doesn't contain are left alone; run `pnpm db:migrate`
+ * afterwards when the backup is older than the current schema.
+ *
+ * For the local dev database, `pnpm db:local:refresh <file>` (recreate + anonymize) is usually
+ * what you want instead.
+ */
+
 import { config } from 'dotenv';
 import { resolve } from 'path';
-import { readFileSync, existsSync } from 'fs';
-import mongoose from 'mongoose';
+import { existsSync, statSync } from 'fs';
 import readline from 'readline';
+import { databaseName, dumpFileOf, restoreFromFile } from './pg-tools';
+import { describePgUrl } from './dev-db/guard';
 
 config({ path: resolve(process.cwd(), '.env.local') });
 config({ path: resolve(process.cwd(), '.env') });
 
-// Must match db-backup.ts: canonical EJSON restores ObjectId/Date/etc. as real BSON types.
-const { EJSON } = mongoose.mongo.BSON;
-
-const MONGODB_URI = process.env.MONGODB_URI;
-if (!MONGODB_URI) {
-  console.error('❌  MONGODB_URI is not set in .env.local / .env');
+const DATABASE_URL = process.env.DATABASE_URL;
+if (!DATABASE_URL) {
+  console.error('❌  DATABASE_URL is not set in .env.local / .env');
   process.exit(1);
 }
 
-// Usage: pnpm db:restore backups/backup-<timestamp>.ejson --confirm
 const args = process.argv.slice(2);
 const filePath = args.find((a) => !a.startsWith('--'));
 const confirmed = args.includes('--confirm');
 if (!filePath) {
-  console.error('❌  Usage: pnpm db:restore <path-to-backup-file> --confirm');
-  console.error('   For production restores prefer Atlas snapshots or scripts/backup/restore.sh (mongorestore).');
+  console.error('❌  Usage: pnpm db:restore <backup .dump or .zip> --confirm');
   process.exit(1);
 }
 
@@ -32,130 +43,51 @@ if (!existsSync(absolutePath)) {
   process.exit(1);
 }
 
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 function question(q: string): Promise<string> {
-  return new Promise((res) => rl.question(q, res));
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  return new Promise((res) =>
+    rl.question(q, (answer) => {
+      rl.close();
+      res(answer);
+    })
+  );
 }
 
 async function main() {
-  const raw = readFileSync(absolutePath, 'utf8');
+  const target = DATABASE_URL!;
+  const name = databaseName(target);
+  const stat = statSync(absolutePath);
 
-  // Parse and validate the whole file before touching the database.
-  let backup: any;
-  try {
-    backup = EJSON.parse(raw, { relaxed: false });
-  } catch {
-    console.error('❌  Could not parse Extended JSON from backup file.');
-    process.exit(1);
-  }
-
-  const meta = backup?.meta;
-  if (!meta || meta.format !== 'ejson-canonical' || !backup.data || typeof backup.data !== 'object') {
-    console.error('❌  Unsupported backup format. Only backups written by the current db-backup.ts');
-    console.error('   (version 2.0, canonical EJSON) can be restored: older plain-JSON backups lost');
-    console.error('   ObjectId/Date types and would corrupt the database.');
-    process.exit(1);
-  }
-
-  const entries = Object.entries(backup.data as Record<string, unknown>).filter(
-    ([name]) => name !== 'backuprecords' && !name.startsWith('system.')
-  );
-  for (const [name, docs] of entries) {
-    if (!Array.isArray(docs)) {
-      console.error(`❌  Collection "${name}" is not an array in the backup file.`);
-      process.exit(1);
-    }
-  }
-
-  console.log('\n📦  Backup file info:');
-  console.log(`   File        : ${absolutePath}`);
-  console.log(`   Timestamp   : ${meta.timestamp ?? 'unknown'}`);
-  console.log(`   Label       : ${meta.label ?? '(none)'}`);
-  console.log(`   Collections : ${entries.map(([n]) => n).join(', ')}`);
-  console.log(`   Documents   : ${backup.totalDocuments ?? '?'}`);
+  console.log('\n📦  Restore');
+  console.log(`   File     : ${absolutePath}`);
+  console.log(`   Size     : ${(stat.size / 1024 / 1024).toFixed(2)} MB, written ${stat.mtime.toISOString()}`);
+  console.log(`   Target   : ${describePgUrl(target)}`);
 
   if (!confirmed) {
-    rl.close();
     console.error('\n❌  Refusing to restore without --confirm.');
     process.exit(1);
   }
 
-  const answer = await question(
-    '\n⚠️   This will REPLACE the listed collections. Type "yes" to continue: '
-  );
-  rl.close();
-
-  if (answer.trim().toLowerCase() !== 'yes') {
+  const answer = await question(`\n⚠️   This REPLACES the tables in the backup. Type the database name (${name}) to continue: `);
+  if (answer.trim() !== name) {
     console.log('Aborted.');
     process.exit(0);
   }
 
-  console.log('\n🔌  Connecting to MongoDB…');
-  await mongoose.connect(MONGODB_URI!);
-
-  const db = mongoose.connection.db!;
-  const suffix = `__restore_${Date.now()}`;
-  const existing = new Set(
-    (await db.listCollections({}, { nameOnly: true }).toArray()).map((c) => c.name)
-  );
-  const staged: Array<{ name: string; tmp: string; count: number }> = [];
-
-  // Phase 1: load every collection into a temporary collection. Nothing live is touched yet.
+  const { dump, cleanup } = dumpFileOf(absolutePath);
   try {
-    for (const [name, docs] of entries as Array<[string, any[]]>) {
-      const tmp = `${name}${suffix}`;
-      const tmpCol = db.collection(tmp);
-      if (docs.length > 0) {
-        for (let i = 0; i < docs.length; i += 1000) {
-          await tmpCol.insertMany(docs.slice(i, i + 1000), { ordered: true });
-        }
-      } else {
-        await db.createCollection(tmp);
-      }
-
-      // Recreate the live collection's indexes so unique constraints are verified before the swap.
-      if (existing.has(name)) {
-        const indexes = await db.collection(name).indexes();
-        const specs = indexes
-          .filter((ix) => ix.name !== '_id_')
-          .map(({ v: _v, ns: _ns, ...spec }: any) => spec);
-        if (specs.length) await tmpCol.createIndexes(specs);
-      }
-
-      staged.push({ name, tmp, count: docs.length });
-      console.log(`  ✓ staged ${name} (${docs.length} docs)`);
+    const code = await restoreFromFile(target, dump, ['--clean', '--if-exists', '--single-transaction', '--exit-on-error']);
+    if (code !== 0) {
+      console.error(`\n❌  pg_restore failed (exit ${code}); the transaction was rolled back, nothing changed.`);
+      process.exit(1);
     }
-  } catch (err) {
-    console.error('\n❌  Staging failed — live data was NOT modified. Cleaning up temporary collections…', err);
-    for (const name of entries.map(([n]) => `${n}${suffix}`)) {
-      await db.collection(name).drop().catch(() => undefined);
-    }
-    await mongoose.disconnect();
-    process.exit(1);
+  } finally {
+    cleanup();
   }
-
-  // Phase 2: swap each staged collection into place (rename is atomic per collection).
-  let failures = 0;
-  for (const { name, tmp, count } of staged) {
-    try {
-      await db.renameCollection(tmp, name, { dropTarget: true });
-      console.log(`  ✓ ${name} — ${count} docs restored`);
-    } catch (err: any) {
-      failures++;
-      console.error(`  ✗ ${name} — swap failed (staged copy kept as ${tmp}):`, err?.message);
-    }
-  }
-
-  if (failures > 0) {
-    console.log(`\n⚠️   Restore completed with ${failures} failed swap(s); see staged collections above.`);
-  } else {
-    console.log('\n✅  Restore completed successfully.');
-  }
-
-  await mongoose.disconnect();
+  console.log('\n✅  Restore completed. If the backup predates the current schema, run: pnpm db:migrate');
 }
 
 main().catch((err) => {
-  console.error('❌  Restore failed:', err);
+  console.error('❌  Restore failed:', err instanceof Error ? err.message : err);
   process.exit(1);
 });

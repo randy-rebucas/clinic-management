@@ -1,13 +1,11 @@
 // Auto-Cancellation Policies Automation
 // Implements progressive actions for chronic no-shows
 
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
-import Patient from '@/models/Patient';
+import { noShowCountsByPatient } from '@/lib/data/appointments';
+import { patientRestrictionState, setPatientRestriction, type AppointmentRestriction } from '@/lib/data/patients';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
-import { Types } from 'mongoose';
 import {
   forEachTenant,
   automationEnabled,
@@ -18,11 +16,12 @@ import {
   BATCH_LIMIT,
   type AutomationTenant,
 } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 type Restriction = 'none' | 'deposit_required' | 'walk_in_only' | 'banned';
 
 export interface NoShowRecord {
-  patientId: Types.ObjectId;
+  patientId: string;
   patient: any;
   noShowCount: number;
   lastNoShowDate: Date;
@@ -58,7 +57,7 @@ async function sendRestrictionNotification(
   patient: any,
   noShowCount: number,
   restriction: Restriction,
-  tenantId: Types.ObjectId,
+  tenantId: IdLike,
   clinicName: string
 ): Promise<{ sent: boolean; error?: string }> {
   let subject = '';
@@ -152,26 +151,21 @@ async function processTenant(tenant: AutomationTenant): Promise<CancellationPoli
 
   const lookback = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
 
-  const counts = await Appointment.aggregate([
-    { $match: { tenantId: tenant.tenantObjectId, status: 'no-show', updatedAt: { $gte: lookback } } },
-    { $group: { _id: '$patient', count: { $sum: 1 }, last: { $max: '$updatedAt' } } },
-    { $limit: BATCH_LIMIT },
-  ]);
+  const counts = await noShowCountsByPatient(tenant.tenantId, lookback, BATCH_LIMIT);
 
   for (const row of counts) {
-    if (!row._id) continue;
+    if (!row.patientId) continue;
     result.processed++;
     try {
-      const patient = await Patient.findOne({ _id: row._id, tenantIds: tenant.tenantObjectId })
-        .select('firstName lastName email phone appointmentRestriction noShowNotifiedCount');
+      const patient = await patientRestrictionState(tenant.tenantId, row.patientId);
       if (!patient) continue;
 
       const noShowCount: number = row.count;
-      const currentRestriction: Restriction = (patient as any).appointmentRestriction || 'none';
+      const currentRestriction: Restriction = patient.appointmentRestriction || 'none';
       const restriction = determineRestriction(noShowCount);
-      const notifiedCount: number = (patient as any).noShowNotifiedCount || 0;
+      const notifiedCount: number = patient.noShowNotifiedCount || 0;
 
-      const update: Record<string, unknown> = {};
+      const update: { appointmentRestriction?: AppointmentRestriction; restrictionAppliedAt?: Date; noShowNotifiedCount?: number } = {};
       if (restriction !== currentRestriction) {
         update.appointmentRestriction = restriction;
         update.restrictionAppliedAt = new Date();
@@ -188,7 +182,7 @@ async function processTenant(tenant: AutomationTenant): Promise<CancellationPoli
           patient,
           noShowCount,
           restriction,
-          tenant.tenantObjectId,
+          tenant.tenantId,
           clinicName
         );
         if (notification.sent) result.notificationsSent++;
@@ -198,12 +192,10 @@ async function processTenant(tenant: AutomationTenant): Promise<CancellationPoli
         update.noShowNotifiedCount = noShowCount;
       }
 
-      if (Object.keys(update).length) {
-        await Patient.updateOne({ _id: patient._id }, { $set: update });
-      }
+      await setPatientRestriction(patient._id, update);
 
       result.records.push({
-        patientId: patient._id as Types.ObjectId,
+        patientId: patient._id,
         patient: { _id: patient._id, firstName: patient.firstName, lastName: patient.lastName },
         noShowCount,
         lastNoShowDate: row.last || new Date(),
@@ -223,10 +215,9 @@ async function processTenant(tenant: AutomationTenant): Promise<CancellationPoli
  * Without a tenantId every active tenant is processed.
  */
 export async function processAutoCancellationPolicies(
-  tenantId?: string | Types.ObjectId
+  tenantId?: string | IdLike
 ): Promise<CancellationPolicyResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoCancellationPolicies' });
 
     const total: CancellationPolicyResult = {

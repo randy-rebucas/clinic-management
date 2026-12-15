@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), info: vi.fn(), warn: vi.fn() } }));
 vi.mock('@/lib/audit', () => ({ recordPatientRefused: vi.fn(), createAuditLog: vi.fn() }));
 vi.mock('@/lib/middleware/rate-limit', () => ({
@@ -24,7 +23,8 @@ vi.mock('@/lib/data/patient-auth', () => ({
 }));
 vi.mock('@/lib/data/patients', () => ({ getPatientRecord: vi.fn() }));
 vi.mock('@/lib/emcr/password', () => ({ applyPatientPasswordChange: vi.fn() }));
-vi.mock('@/models/MobileDevice', () => ({ default: { updateOne: vi.fn(), updateMany: vi.fn() } }));
+vi.mock('@/lib/data/devices', () => ({ revokePatientDevice: vi.fn(), revokePatientDevices: vi.fn() }));
+vi.mock('@/lib/data/share-links', () => ({ revokeShareLinksOfPatient: vi.fn() }));
 vi.mock('@/app/lib/refresh-tokens', () => ({
   consumeRefreshToken: vi.fn(),
   issueRefreshToken: vi.fn().mockResolvedValue('new-refresh'),

@@ -1,9 +1,8 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Medicine from '@/models/Medicine';
-import Prescription from '@/models/Prescription';
-import InventoryItem from '@/models/Inventory';
+import { isHexId } from '@/lib/db/ids';
+import { medicineUsage } from '@/lib/data/prescriptions';
+import { allMedicines } from '@/lib/data/medicines';
+import { medicineStock } from '@/lib/data/inventory';
 import { getPermissionChecker } from '@/app/lib/auth-helpers';
 import {
   USAGE_DAYS,
@@ -25,36 +24,12 @@ const WORST_FIRST: StockStatus[] = ['out-of-stock', 'expired', 'low-stock', 'in-
 
 type Session = { userId: string; tenantId?: string; role: string; roleId?: string };
 
-interface LeanMedicine {
-  _id: Types.ObjectId;
-  name: string;
-  genericName?: string;
-  brandNames?: string[];
-  form: string;
-  strength: string;
-  route: string;
-  category?: string;
-  indications?: string[];
-  contraindications?: string[];
-  sideEffects?: string[];
-  dosageRanges?: Partial<DoseRange>[];
-  standardDosage?: string;
-  standardFrequency?: string;
-  duration?: string;
-  requiresPrescription?: boolean;
-  controlledSubstance?: boolean;
-  schedule?: string;
-  active?: boolean;
-  createdAt: Date;
-  updatedAt: Date;
-}
-
 interface LeanStock {
-  _id: Types.ObjectId;
+  _id: string;
   name: string;
-  medicineId?: Types.ObjectId | null;
+  medicineId?: string | null;
   quantity?: number;
-  unit?: string;
+  unit?: string | null;
   status?: StockStatus;
 }
 
@@ -69,9 +44,8 @@ const strings = (v: unknown) => (Array.isArray(v) ? v.filter((s): s is string =>
  * matches them).
  */
 export async function loadMedicinesPage(session: Session): Promise<MedicinesPageData> {
-  if (!session.tenantId || !Types.ObjectId.isValid(session.tenantId)) throw new Error('No clinic on this session');
-  const tenantId = new Types.ObjectId(session.tenantId);
-  await connectDB();
+  if (!session.tenantId || !isHexId(session.tenantId.toLowerCase())) throw new Error('No clinic on this session');
+  const tenantId = session.tenantId.toLowerCase();
 
   const check = await getPermissionChecker(session);
   const seePrescriptions = check('prescriptions', 'read');
@@ -79,56 +53,26 @@ export async function loadMedicinesPage(session: Session): Promise<MedicinesPage
   const now = new Date();
   const since = new Date(now.getTime() - USAGE_DAYS * 24 * 60 * 60 * 1000);
 
-  const [medicines, usage, stock] = await Promise.all([
-    Medicine.find({ tenantId })
-      .select('-tenantId -__v')
-      .sort({ name: 1 })
-      .limit(MAX_MEDICINES + 1)
-      .lean<LeanMedicine[]>(),
-    seePrescriptions
-      ? Prescription.aggregate<{
-          linked: { _id: Types.ObjectId; lines: number; last: Date }[];
-          named: { _id: string; name: string; lines: number; last: Date; dose: string | null; frequency: string | null }[];
-          lines: { n: number }[];
-          prescriptions: { n: number }[];
-        }>([
-          { $match: { tenantId, issuedAt: { $gte: since }, status: { $ne: 'cancelled' } } },
-          { $unwind: '$medications' },
-          { $match: { 'medications.name': { $type: 'string', $ne: '' } } },
-          {
-            $facet: {
-              linked: [
-                { $match: { 'medications.medicineId': { $ne: null } } },
-                { $group: { _id: '$medications.medicineId', lines: { $sum: 1 }, last: { $max: '$issuedAt' } } },
-              ],
-              named: [
-                { $match: { 'medications.medicineId': null } },
-                {
-                  $group: {
-                    _id: { $toLower: { $trim: { input: '$medications.name' } } },
-                    name: { $first: { $trim: { input: '$medications.name' } } },
-                    lines: { $sum: 1 },
-                    last: { $max: '$issuedAt' },
-                    dose: { $first: '$medications.dose' },
-                    frequency: { $first: '$medications.frequency' },
-                  },
-                },
-                { $sort: { lines: -1, _id: 1 } },
-              ],
-              lines: [{ $count: 'n' }],
-              prescriptions: [{ $group: { _id: '$_id' } }, { $count: 'n' }],
-            },
-          },
-        ])
-      : Promise.resolve(null),
+  const [rawMedicines, usage, stock] = await Promise.all([
+    allMedicines(tenantId, MAX_MEDICINES + 1),
+    seePrescriptions ? medicineUsage(tenantId, since) : Promise.resolve(null),
     seeStock
-      ? InventoryItem.find({ tenantId, category: 'medicine' }).select('name medicineId quantity unit status').limit(5000).lean<LeanStock[]>()
+      ? medicineStock(tenantId).then((rows) => rows.map((r): LeanStock => ({ ...r, _id: r.id })))
       : Promise.resolve(null),
   ]);
+  const medicines = rawMedicines.map((m) => ({ ...m, _id: m.id, dosageRanges: (m.dosageRanges ?? []) as Partial<DoseRange>[] }));
 
   const truncated = medicines.length > MAX_MEDICINES;
   const list = medicines.slice(0, MAX_MEDICINES);
-  const facet = usage?.[0];
+  // The usage in the shape the code below reads (it was a Mongo $facet).
+  const facet = usage
+    ? {
+        linked: usage.linked.map((u) => ({ _id: u.medicineId, lines: u.lines, last: u.last })),
+        named: usage.named.map((u) => ({ _id: u.key, name: u.name, lines: u.lines, last: u.last, dose: u.dose, frequency: u.frequency })),
+        lines: usage.lines ? [{ n: usage.lines }] : [],
+        prescriptions: usage.prescriptions ? [{ n: usage.prescriptions }] : [],
+      }
+    : undefined;
 
   // Prescriptions: linked lines by id; lines written by name count for the medicine of that name.
   const byId = new Map((facet?.linked ?? []).map((u) => [String(u._id), u]));

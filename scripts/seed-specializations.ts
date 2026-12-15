@@ -1,7 +1,9 @@
 import { config } from 'dotenv';
 import { resolve } from 'path';
-import mongoose from 'mongoose';
-import { Specialization, Tenant } from '../models';
+import { sql } from 'drizzle-orm';
+import { closeDb, getDb } from '../lib/db';
+import { newId } from '../lib/db/ids';
+import { specializations } from '../lib/db/schema';
 import {
   MEDICAL_SPECIALIZATIONS,
   categorizeSpecialization,
@@ -46,24 +48,26 @@ async function seedSpecializations() {
     const tenantIdArg = args.find(arg => arg.startsWith('--tenant='))?.split('=')[1];
     const shouldReset = args.includes('--reset');
     
-    // Connect to MongoDB
-    const mongoUri = process.env.MONGODB_URI || process.env.MONGO_URI;
-    if (!mongoUri) {
-      throw new Error('MONGODB_URI or MONGO_URI not found in environment variables');
+    if (tenantIdArg) console.log(`ℹ️  --tenant=${tenantIdArg} is ignored: specializations are global.\n`);
+
+    if (!process.env.DATABASE_URL) {
+      throw new Error('DATABASE_URL not found in environment variables');
     }
-    
-    console.log('📡 Connecting to MongoDB...');
-    await mongoose.connect(mongoUri);
-    console.log('✅ Connected to MongoDB\n');
+    const db = getDb();
+    console.log('✅ Connected to PostgreSQL\n');
     
     // Note: Specializations are now global and not tenant-scoped
     console.log('🌍 Specializations are globally available across all tenants\n');
     
-    // Reset if requested
+    // Reset if requested. Specializations doctors point at cannot go (foreign key): those stay
+    // and are updated below.
     if (shouldReset) {
       console.log('🗑️  Deleting existing specializations...');
-      const deleteResult = await Specialization.deleteMany({});
-      console.log(`   Deleted ${deleteResult.deletedCount} specializations\n`);
+      const deleted = await db.execute(sql`
+        delete from ${specializations} s
+        where not exists (select 1 from doctors d where d.specialization_id = s.id)
+        returning s.id`);
+      console.log(`   Deleted ${[...deleted].length} specializations (ones in use by doctors are kept)\n`);
     }
     
     // Seed specializations
@@ -75,37 +79,31 @@ async function seedSpecializations() {
     
     for (const specName of MEDICAL_SPECIALIZATIONS) {
       try {
-        // Check if specialization already exists (global lookup)
-        const existing = await Specialization.findOne({
-          name: specName,
-        });
-        
         const specData = {
           name: specName,
           category: categorizeSpecialization(specName),
           description: getDescription(specName),
           active: true,
         };
-        
-        if (existing) {
-          // Update existing specialization
-          await Specialization.findByIdAndUpdate(existing._id, specData);
-          console.log(`   ✓ Updated: ${specName}`);
-          updated++;
-        } else {
-          // Create new specialization
-          await Specialization.create(specData);
+        // Insert, or update the one with this name (global lookup by name).
+        const [row] = await db
+          .insert(specializations)
+          .values({ id: newId(), ...specData })
+          .onConflictDoUpdate({
+            target: specializations.name,
+            set: { category: specData.category, description: specData.description, active: true, updatedAt: new Date() },
+          })
+          .returning({ inserted: sql<boolean>`(xmax = 0)` });
+        if (row?.inserted) {
           console.log(`   + Created: ${specName}`);
           created++;
+        } else {
+          console.log(`   ✓ Updated: ${specName}`);
+          updated++;
         }
       } catch (error: any) {
-        if (error.code === 11000) {
-          // Duplicate key error - already exists
-          console.log(`   ~ Skipped: ${specName} (already exists)`);
-          skipped++;
-        } else {
-          console.error(`   ✗ Error with ${specName}:`, error.message);
-        }
+        console.error(`   ✗ Error with ${specName}:`, error.message);
+        skipped++;
       }
     }
     
@@ -141,8 +139,8 @@ async function seedSpecializations() {
     console.error('\n❌ Error seeding specializations:', error);
     process.exit(1);
   } finally {
-    await mongoose.disconnect();
-    console.log('📡 Disconnected from MongoDB');
+    await closeDb();
+    console.log('📡 Disconnected from PostgreSQL');
   }
 }
 

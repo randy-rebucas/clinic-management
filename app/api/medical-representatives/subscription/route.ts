@@ -1,8 +1,7 @@
 import { NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { getOwnRepRow } from '@/lib/data/reps';
 import { getRepPrices, repBookingAccess, teamCoverage } from '@/lib/rep-billing';
-import { requireRepSession, isRepSessionError, repProfileFilter } from '../_lib/rep-session';
+import { requireRepSession, isRepSessionError } from '../_lib/rep-session';
 
 /**
  * GET /api/medical-representatives/subscription
@@ -14,10 +13,13 @@ export async function GET() {
     const rep = await requireRepSession();
     if (isRepSessionError(rep)) return rep;
 
-    await connectDB();
-    const profile = await MedicalRepresentative.findOne(repProfileFilter(rep))
-      .select('subscription.billingCycle subscription.plan subscription.expiresAt teamId')
-      .lean<any>();
+    const row = await getOwnRepRow(rep.owner);
+    const profile = row
+      ? {
+          subscription: { billingCycle: row.subscriptionBillingCycle, plan: row.subscriptionPlan, expiresAt: row.subscriptionExpiresAt },
+          teamId: row.teamId,
+        }
+      : null;
     if (!profile) return NextResponse.json({ success: false, error: 'Medical representative not found' }, { status: 404 });
 
     const [prices, access, team] = await Promise.all([

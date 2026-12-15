@@ -54,7 +54,7 @@ beforeEach(resetDb);
 afterAll(closeDb);
 
 describe('person records', () => {
-  it('a record alone, or with its active login-group records; ObjectIds for Mongo callers', async () => {
+  it('a record alone, or with its active login-group records, as hex strings', async () => {
     const a = await tenant('a');
     const b = await tenant('b');
     const alone = await patient([a]);
@@ -66,7 +66,7 @@ describe('person records', () => {
     await patient([b], { accountId: group, active: false });
     const ids = await personRecordIds(self);
     expect(ids.map(String)).toEqual([self, other]);
-    expect(ids[0].constructor.name).toBe('ObjectId');
+    expect(typeof ids[0]).toBe('string');
 
     const linked = await linkedRecords({ _id: self, accountId: group, tenantIds: [a] });
     expect(linked.tenantIds.map(String)).toEqual([a, b]);
@@ -132,6 +132,8 @@ describe('the family list and suggestions', () => {
     expect(all).toHaveLength(1);
     expect(all[0]).toMatchObject({ firstName: 'Ben', source: 'clinic', relationship: 'child', dateOfBirth: '2016-03-02', accessEndsAt: null });
     expect(all[0].clinics.sort()).toEqual(['a clinic', 'b clinic']);
+    expect(all[0].recordIds).toHaveLength(2);
+    expect(all[0].recordIds).toContain(all[0].id);
 
     const atA = await listDependents([guardian], undefined, { tenantId: a });
     expect(atA).toMatchObject([{ id: kidAtA, source: 'phone', accessEndsAt: '2034-03-02', clinics: ['a clinic'] }]);

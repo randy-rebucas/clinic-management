@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import Appointment from '@/models/Appointment';
 import logger from '@/lib/logger';
 import { ownedRecordContext, isOwnedRecordError, recordNotFound } from '../../_lib/owned-record';
-import { PATIENT_DOCTOR_POPULATE, withDoctorSummary } from '../../../_lib/doctor-summary';
+import { withDoctorSummary } from '../../../_lib/doctor-summary';
+import { patientAppointment } from '@/lib/data/patient-app-schedule';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { withPatientTeleconsult } from '@/lib/teleconsult';
 
@@ -20,11 +20,8 @@ export async function GET(
     const ctx = await ownedRecordContext(request, id, 'Appointment');
     if (isOwnedRecordError(ctx)) return ctx;
 
-    const appointment = await Appointment.findOne(ctx.filter)
-      // Staff notes are internal; the patient sees `reason`.
-      .select('-notes -createdBy')
-      .populate(PATIENT_DOCTOR_POPULATE)
-      .lean<Record<string, any>>();
+    // Staff notes are internal; the patient sees `reason`.
+    const appointment = await patientAppointment(ctx.scope, ctx.id);
     if (!appointment) return recordNotFound('Appointment');
 
     const tz = appointment.modality === 'teleconsult' && appointment.tenantId ? await getTenantTimezone(String(appointment.tenantId)) : undefined;

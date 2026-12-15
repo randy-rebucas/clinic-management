@@ -41,6 +41,18 @@ export function daysUntil(iso: string | Date, now = new Date()) {
   return Math.floor((new Date(iso).getTime() - now.getTime()) / DAY);
 }
 
+/**
+ * An item's stock status, in order: expired once its expiry date has passed, out of stock at 0,
+ * low at or under its reorder level (10 when unset), otherwise in stock. Every write sets it.
+ */
+export function computeInventoryStatus(item: { quantity?: number | null; reorderLevel?: number | null; expiryDate?: Date | string | null }, now = new Date()): StockStatus {
+  const quantity = item.quantity ?? 0;
+  if (item.expiryDate && new Date(item.expiryDate) < now) return 'expired';
+  if (quantity <= 0) return 'out-of-stock';
+  if (quantity <= (item.reorderLevel ?? 10)) return 'low-stock';
+  return 'in-stock';
+}
+
 export type InventorySort = 'urgent' | 'name' | 'expiry' | 'value';
 
 export type MovementType = 'opening' | 'restock' | 'adjustment' | 'count' | 'dispense' | 'dispense-reversal';

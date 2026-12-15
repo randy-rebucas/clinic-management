@@ -1,9 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Patient', () => ({ default: {} }));
-vi.mock('@/models/Tenant', () => ({ default: {} }));
 
 import { otpSignInScope } from '@/app/api/patients/auth/otp-scope';
 

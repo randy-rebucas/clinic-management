@@ -3,16 +3,15 @@
 // still need something done: an invoice to make, a payment to record, medicines to hand over.
 // Invoices that auto-billing failed to make are made again first, so only real gaps are listed.
 
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
-import Invoice from '@/models/Invoice';
-import Prescription from '@/models/Prescription';
+import { visitsInStatusBetween } from '@/lib/data/visits';
+import { invoiceDoc, invoicesForReminders, invoicesForVisits } from '@/lib/data/invoices';
+import { prescriptionsOfVisits } from '@/lib/data/prescriptions';
 import { getSettings } from '@/lib/settings';
 import { dayRangeOffsetInTz } from '@/lib/tz';
-import { Types } from 'mongoose';
 import { forEachTenant, automationEnabled, displayDate, errorMessage, BATCH_LIMIT, type AutomationTenant } from './shared';
 import { FIRST_REMINDER_DAYS } from './payment-reminders';
 import { notifyFrontDesk } from './front-desk';
+import { type IdLike } from '@/lib/db/ids';
 
 export const CATCH_UP_SETTING = 'autoFrontDeskCatchUp';
 /** Lines shown per section; the rest are counted. */
@@ -91,21 +90,10 @@ export function catchUpMessage(items: CatchUpItem[], remindersTomorrow: Reminder
  */
 async function firstRemindersTomorrow(tenant: AutomationTenant, now: Date): Promise<ReminderTomorrow[]> {
   const { start, end } = dayRangeOffsetInTz(-(FIRST_REMINDER_DAYS - 1), now, tenant.timezone);
-  const invoices = await Invoice.find({
-    tenantId: tenant.tenantObjectId,
-    status: { $in: ['unpaid', 'partial'] },
-    outstandingBalance: { $gt: 0 },
-    createdAt: { $gte: start, $lte: end },
-    'paymentRemindersSent.0': { $exists: false },
-  })
-    .select('invoiceNumber outstandingBalance createdAt patient')
-    .populate('patient', 'firstName lastName')
-    .sort({ createdAt: 1 })
-    .limit(BATCH_LIMIT)
-    .lean<{ invoiceNumber: string; outstandingBalance?: number; createdAt: Date; patient?: { firstName?: string; lastName?: string } }[]>();
+  const invoices = await invoicesForReminders(tenant.tenantId, { from: start, to: end, noneSentYet: true }, BATCH_LIMIT);
   return invoices.map((i) => ({
-    patientName: [i.patient?.firstName, i.patient?.lastName].filter(Boolean).join(' ') || 'A patient',
-    invoiceNumber: i.invoiceNumber,
+    patientName: [i.firstName, i.lastName].filter(Boolean).join(' ') || 'A patient',
+    invoiceNumber: i.invoiceNumber ?? '',
     due: i.outstandingBalance ?? 0,
     billedOn: displayDate(i.createdAt, tenant.timezone),
   }));
@@ -113,33 +101,30 @@ async function firstRemindersTomorrow(tenant: AutomationTenant, now: Date): Prom
 
 async function catchUpTenant(tenant: AutomationTenant): Promise<Omit<CatchUpResult, 'tenants'>> {
   const result = { visits: 0, invoicesMade: 0, needsInvoice: 0, unpaid: 0, undispensed: 0, remindersTomorrow: 0, notified: 0, errors: [] as string[] };
-  const tenantId = tenant.tenantObjectId;
+  const tenantId = tenant.tenantId;
   const now = new Date();
   // Yesterday as well: visits closed after yesterday's run, and a second reminder for what's left.
   const since = dayRangeOffsetInTz(-1, now, tenant.timezone).start;
 
-  const visits = await Visit.find({ tenantId, status: 'closed', date: { $gte: since, $lte: now } })
-    .select('visitCode patient date')
-    .populate('patient', 'firstName lastName')
-    .sort({ date: 1 })
-    .limit(BATCH_LIMIT)
-    .lean<{ _id: Types.ObjectId; visitCode?: string; patient?: { firstName?: string; lastName?: string } }[]>();
+  const visits = (await visitsInStatusBetween(tenant.tenantId, 'closed', since, now, BATCH_LIMIT)) as unknown as {
+    _id: string;
+    visitCode?: string;
+    patient?: { firstName?: string; lastName?: string } | null;
+  }[];
   result.visits = visits.length;
 
-  const visitIds = visits.map((v) => v._id);
-  const [invoices, prescriptions, settings, remindersTomorrow] = await Promise.all([
-    Invoice.find({ tenantId, visit: { $in: visitIds } })
-      .select('visit invoiceNumber status outstandingBalance insurance.provider philhealth.status')
-      .lean<{ visit: Types.ObjectId; invoiceNumber: string; status: string; outstandingBalance?: number; insurance?: { provider?: string }; philhealth?: unknown }[]>(),
-    Prescription.find({ tenantId, visit: { $in: visitIds }, status: { $in: ['active', 'partially-dispensed'] } })
-      .select('visit prescriptionCode')
-      .lean<{ visit: Types.ObjectId; prescriptionCode: string }[]>(),
+  type VisitInvoice = { invoiceNumber: string; status: string; outstandingBalance?: number; insurance?: { provider?: string }; philhealth?: unknown };
+  const [invoiceRows, prescriptions, settings, remindersTomorrow] = await Promise.all([
+    invoicesForVisits(tenant.tenantId, visits.map((v) => v._id)),
+    prescriptionsOfVisits(tenant.tenantId, visits.map((v) => v._id), ['active', 'partially-dispensed']).then((rows) =>
+      rows.map((rx) => ({ visit: String(rx.visit), prescriptionCode: String(rx.prescriptionCode ?? '') }))
+    ),
     getSettings(tenant.tenantId),
     firstRemindersTomorrow(tenant, now),
   ]);
   if (!automationEnabled(settings, 'autoPaymentReminders')) remindersTomorrow.length = 0;
   result.remindersTomorrow = remindersTomorrow.length;
-  const invoiceByVisit = new Map(invoices.map((i) => [String(i.visit), i]));
+  const invoiceByVisit = new Map<string, VisitInvoice>([...invoiceRows].map(([visit, row]) => [visit, invoiceDoc(row) as unknown as VisitInvoice]));
   const rxByVisit = new Map<string, string[]>();
   for (const rx of prescriptions) rxByVisit.set(String(rx.visit), [...(rxByVisit.get(String(rx.visit)) ?? []), rx.prescriptionCode]);
   const autoBilling = automationEnabled(settings, 'autoInvoiceGeneration');
@@ -157,10 +142,10 @@ async function catchUpTenant(tenant: AutomationTenant): Promise<Omit<CatchUpResu
       // The bill made when the visit closed runs after the response and can fail; make it now.
       try {
         const { generateInvoiceForVisit } = await import('./invoice-generation');
-        const made = await generateInvoiceForVisit({ visitId: visit._id, tenantId, sendNotification: false, sendEmail: false });
+        const made = await generateInvoiceForVisit({ visitId: String(visit._id).toLowerCase(), tenantId, sendNotification: false, sendEmail: false });
         if (made.success && made.invoice) {
           result.invoicesMade++;
-          invoice = made.invoice;
+          invoice = made.invoice as VisitInvoice;
         }
       } catch (error) {
         result.errors.push(`Visit ${key}: ${errorMessage(error)}`);
@@ -197,8 +182,7 @@ async function catchUpTenant(tenant: AutomationTenant): Promise<Omit<CatchUpResu
 }
 
 /** Runs for one clinic, or every active clinic with the automation on. */
-export async function runFrontDeskCatchUp(options: { tenantId?: string | Types.ObjectId } = {}): Promise<CatchUpResult> {
-  await connectDB();
+export async function runFrontDeskCatchUp(options: { tenantId?: string | IdLike } = {}): Promise<CatchUpResult> {
   const total: CatchUpResult = { tenants: 0, visits: 0, invoicesMade: 0, needsInvoice: 0, unpaid: 0, undispensed: 0, remindersTomorrow: 0, notified: 0, errors: [] };
   const runs = await forEachTenant(options.tenantId, catchUpTenant, { setting: CATCH_UP_SETTING });
   for (const run of runs) {

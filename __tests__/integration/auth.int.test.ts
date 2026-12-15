@@ -183,7 +183,7 @@ describe('invite links', () => {
     const [row] = await db().select().from(users).where(eq(users.id, id));
     expect(row).toMatchObject({ password: 'new-hash', mustSetPassword: false, inviteTokenHash: null, tempPassword: null });
 
-    const expired = await user({ email: 'e@x.dev', roleId: admin, inviteTokenHash: 'h2', inviteExpiresAt: new Date(Date.now() - 1000) });
+    const expired = await user({ email: 'e@x.dev', roleId: admin, inviteTokenHash: 'h2', inviteExpiresAt: new Date(Date.now() - 60_000) });
     expect(await setPasswordFromInvite(expired, 'h2', 'x')).toBe(false);
   });
 });

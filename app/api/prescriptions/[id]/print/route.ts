@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { logPrinted } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Prescription from '@/models/Prescription';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { getSettings } from '@/lib/settings';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
-import { issueSeal, tenantScopedQuery } from '@/lib/document-seal';
+import { issueSeal } from '@/lib/document-seal';
+import { getPrescription, markCopyPrinted } from '@/lib/data/prescriptions';
 import { loadSigner, pickSignature, signerWroteContent } from '@/lib/doctor-signature';
 import { generatePrescriptionHTML, type PaperSize } from '@/lib/prescription-document';
 import { documentResponse, pdfFilename } from '@/lib/pdf';
@@ -28,7 +27,6 @@ export async function GET(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     const searchParams = request.nextUrl.searchParams;
     const copyType = searchParams.get('copy') === 'clinic' ? 'clinic' : 'patient';
@@ -46,17 +44,11 @@ export async function GET(
     // Only an explicit A5 choice prints A5; unset/legacy settings keep the original A4 layout.
     const paperSize: PaperSize = settingInfo.prescriptionPaperSize === 'A5' ? 'A5' : 'A4';
 
-    const query = tenantScopedQuery(id, tenantId);
-    const prescription = query
-      ? await Prescription.findOne(query)
-          .populate({
-            path: 'patient',
-            select: 'firstName lastName patientCode email phone dateOfBirth address gender',
-            match: { tenantIds: query.tenantId },
-          })
-          .populate({ path: 'prescribedBy', select: 'name email licenseNumber' })
-          .populate({ path: 'visit', select: 'visitCode date followUpDate', match: { tenantId: query.tenantId } })
-      : null;
+    const prescription: any = await getPrescription(tenantId, id, {
+      patientFields: ['firstName', 'lastName', 'patientCode', 'email', 'phone', 'dateOfBirth', 'address'],
+      prescriberFields: ['name', 'email'],
+      visitFields: ['visitCode', 'date', 'followUpDate'],
+    });
 
     if (!prescription) {
       return NextResponse.json(
@@ -73,25 +65,7 @@ export async function GET(
     }
 
     // Update archive tracking
-    if (copyType === 'patient') {
-      prescription.copies = prescription.copies || {};
-      prescription.copies.patientCopy = {
-        ...prescription.copies.patientCopy,
-        printedAt: new Date(),
-        printedBy: session.userId as any,
-      };
-
-      await prescription.save();
-    } else {
-      prescription.copies = prescription.copies || {};
-      prescription.copies.clinicCopy = {
-        ...prescription.copies.clinicCopy,
-        archivedAt: new Date(),
-        archivedBy: session.userId as any,
-        location: 'Digital Archive',
-      };
-      await prescription.save();
-    }
+    await markCopyPrinted(tenantId, prescription._id, copyType, session.userId);
 
     const [seal, signer] = await Promise.all([
       issueSeal({
@@ -110,7 +84,7 @@ export async function GET(
       : null;
 
     // Generate HTML for printable prescription
-    const html = generatePrescriptionHTML(prescription, copyType, signer, signatureSrc, settingInfo, seal, paperSize, tz);
+    const html = await generatePrescriptionHTML(prescription, copyType, signer, signatureSrc, settingInfo, seal, paperSize, tz);
     after(() =>
       logPrinted({
         session,

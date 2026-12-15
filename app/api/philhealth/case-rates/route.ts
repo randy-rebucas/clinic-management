@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import PhilhealthCaseRate from '@/models/PhilhealthCaseRate';
+import { caseRateDoc, createCaseRate, listCaseRates } from '@/lib/data/payers';
+import { UNIQUE_VIOLATION, pgError } from '@/lib/db/errors';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
@@ -14,10 +14,7 @@ export async function GET(request: NextRequest) {
   const permissionCheck = await requirePermission(ctx.session, 'invoices', 'read');
   if (permissionCheck) return permissionCheck;
   try {
-    await connectDB();
-    const query: Record<string, unknown> = { tenantId: ctx.tenantObjectId };
-    if (request.nextUrl.searchParams.get('active') === 'true') query.active = true;
-    const rows = await PhilhealthCaseRate.find(query).select('code kind description amount hciShare pfShare active').sort({ code: 1 }).limit(2000).lean();
+    const rows = await listCaseRates(ctx.tenantId, { activeOnly: request.nextUrl.searchParams.get('active') === 'true' });
     return NextResponse.json({ success: true, data: rows });
   } catch (error) {
     console.error('Error fetching case rates:', error);
@@ -34,8 +31,7 @@ export async function POST(request: NextRequest) {
   const parsed = await parseBody(request, caseRateSchema);
   if (isValidationError(parsed)) return parsed;
   try {
-    await connectDB();
-    const row = await PhilhealthCaseRate.create({ ...parsed.data, tenantId: ctx.tenantObjectId });
+    const row = caseRateDoc(await createCaseRate(ctx.tenantId, parsed.data), true);
     await createAuditLog({
       userId: ctx.session.userId,
       userEmail: ctx.session.email,
@@ -48,7 +44,7 @@ export async function POST(request: NextRequest) {
     });
     return NextResponse.json({ success: true, data: row }, { status: 201 });
   } catch (error: any) {
-    if (error?.code === 11000) return NextResponse.json({ success: false, error: `Case rate ${parsed.data.code} is already on the list.` }, { status: 409 });
+    if (pgError(error)?.code === UNIQUE_VIOLATION) return NextResponse.json({ success: false, error: `Case rate ${parsed.data.code} is already on the list.` }, { status: 409 });
     console.error('Error creating case rate:', error);
     return NextResponse.json({ success: false, error: 'Failed to add the case rate' }, { status: 500 });
   }

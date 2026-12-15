@@ -1,21 +1,16 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import connectDB from '@/lib/mongodb';
 import { logRecordOpened } from '@/lib/audit';
 import { z } from 'zod';
-import { Types } from 'mongoose';
-import Invoice from '@/models/Invoice';
-import Service from '@/models/Service';
-import Visit from '@/models/Visit';
-import Doctor from '@/models/Doctor';
-import User from '@/models/User';
-import { OPEN_STATUSES } from '@/lib/invoices';
+import { visitExists } from '@/lib/data/visits';
+import { getDoctorRow } from '@/lib/data/doctors';
+import { AFTER_WRITE, getInvoice, invoiceDocs, openBalanceOf, populateInvoices, updateInvoice, type InvoiceFields } from '@/lib/data/invoices';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { getSettings } from '@/lib/settings';
-import { requireTenantSession, isTenantSessionError, tenantFilter, patientTenantFilter, isValidId, notFound } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, roundMoney } from '@/lib/api/validate';
 import { invoiceEditableSchema, computeInvoiceTotals, deriveStatus, statutoryDiscountProblem, taxProfileOf } from '../_lib/totals';
 import { resolveInsurance } from '../_lib/insurance';
-import { claimHold } from '@/lib/hmo-claims';
+import { claimHold } from '@/lib/data/hmo-claims';
 import { announceInvoicePaid } from '@/lib/invoice-payments';
 import { resolvePhilhealth, capBenefit, grossOf } from '../_lib/philhealth';
 
@@ -34,7 +29,6 @@ export async function GET(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
 
     if (!isValidId(id)) {
@@ -44,17 +38,14 @@ export async function GET(
       );
     }
 
-    const invoiceData: any = await Invoice.findOne(tenantFilter(tenantId, { _id: new Types.ObjectId(id) }))
-      .populate({
-        path: 'patient',
-        select: 'firstName lastName patientCode phone dateOfBirth',
-        match: patientTenantFilter(tenantId),
-      })
-      .populate({ path: 'visit', select: 'visitCode date visitType', match: tenantFilter(tenantId) })
-      .populate({ path: 'professionalFeeDoctor', select: 'firstName lastName', match: tenantFilter(tenantId) })
-      .populate({ path: 'createdBy', select: 'name', model: User })
-      .populate({ path: 'payments.processedBy', select: 'name', model: User })
-      .lean();
+    const invoiceData: any = await getInvoice(tenantId, id, {
+      patientFields: ['firstName', 'lastName', 'patientCode', 'phone', 'dateOfBirth'],
+      visitFields: ['visitCode', 'date', 'visitType'],
+      doctorFields: ['firstName', 'lastName'],
+      creatorFields: ['name'],
+      processedBy: true,
+      services: true,
+    });
 
     if (!invoiceData) {
       return notFound('Invoice');
@@ -62,35 +53,7 @@ export async function GET(
 
     // What else this patient still owes, so the cashier can collect it in the same visit.
     if (invoiceData.patient?._id) {
-      const [other] = await Invoice.aggregate([
-        {
-          $match: tenantFilter(tenantId, {
-            patient: invoiceData.patient._id,
-            _id: { $ne: invoiceData._id },
-            status: { $in: OPEN_STATUSES },
-          }),
-        },
-        { $group: { _id: null, amount: { $sum: { $ifNull: ['$outstandingBalance', 0] } }, count: { $sum: 1 } } },
-      ]);
-      invoiceData.patientOtherOpen = { amount: Math.round((other?.amount || 0) * 100) / 100, count: other?.count || 0 };
-    }
-
-    // Populate items.serviceId from this clinic's catalog only
-    if (Array.isArray(invoiceData.items)) {
-      const serviceIds = invoiceData.items
-        .map((item: any) => item.serviceId)
-        .filter((sid: unknown) => sid && Types.ObjectId.isValid(String(sid)));
-      if (serviceIds.length) {
-        const services = await Service.find(tenantFilter(tenantId, { _id: { $in: serviceIds } }))
-          .select('name code category unitPrice')
-          .lean();
-        const byId = new Map(services.map((s: any) => [String(s._id), s]));
-        invoiceData.items = invoiceData.items.map((item: any) =>
-          item.serviceId && byId.has(String(item.serviceId))
-            ? { ...item, serviceId: byId.get(String(item.serviceId)) }
-            : item
-        );
-      }
+      invoiceData.patientOtherOpen = await openBalanceOf(tenantId, invoiceData.patient._id, invoiceData._id);
     }
 
     after(() =>
@@ -126,7 +89,6 @@ export async function PUT(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) {
       return NextResponse.json({ success: false, error: 'Invalid invoice ID' }, { status: 400 });
@@ -136,8 +98,7 @@ export async function PUT(
     if (isValidationError(parsed)) return parsed;
     const body = parsed.data;
 
-    const query = tenantFilter(tenantId, { _id: new Types.ObjectId(id) });
-    const current: any = await Invoice.findOne(query).lean();
+    const current: any = await getInvoice(tenantId, id);
     if (!current) {
       return notFound('Invoice');
     }
@@ -148,22 +109,17 @@ export async function PUT(
 
     if (
       body.visit &&
-      !(await Visit.exists(tenantFilter(tenantId, { _id: new Types.ObjectId(body.visit), patient: current.patient })))
+      !(await visitExists(tenantId, body.visit, { patientId: String(current.patient) }))
     ) {
       return NextResponse.json({ success: false, error: 'That visit is not one of this patient’s visits.' }, { status: 400 });
     }
-    if (
-      body.professionalFeeDoctor &&
-      !(await Doctor.exists(tenantFilter(tenantId, { _id: new Types.ObjectId(body.professionalFeeDoctor) })))
-    ) {
+    if (body.professionalFeeDoctor && !(await getDoctorRow(tenantId, body.professionalFeeDoctor))) {
       return NextResponse.json({ success: false, error: 'Invalid doctor selected' }, { status: 400 });
     }
 
-    const $set: Record<string, unknown> = {};
-    const $unset: Record<string, 1> = {};
-    for (const key of ['professionalFeeType', 'professionalFeeNotes'] as const) {
-      if (body[key] !== undefined) $set[key] = body[key];
-    }
+    const $set: InvoiceFields = {};
+    if (body.professionalFeeType !== undefined) $set.professionalFeeType = body.professionalFeeType;
+    if (body.professionalFeeNotes !== undefined) $set.professionalFeeNotes = body.professionalFeeNotes;
     if (body.insurance !== undefined) {
       // Once sent in a transmittal the claim is the payer's record; it changes through the transmittal.
       if (current.insurance?.batch) {
@@ -171,12 +127,10 @@ export async function PUT(
       }
       const insurance = await resolveInsurance(tenantId, body.insurance);
       if (!insurance.ok) return NextResponse.json({ success: false, error: insurance.error }, { status: 400 });
-      $set.insurance = insurance.value;
+      $set.insurance = insurance.value ?? null;
     }
-    for (const key of ['visit', 'professionalFeeDoctor'] as const) {
-      if (body[key] === null) $unset[key] = 1;
-      else if (body[key] !== undefined) $set[key] = body[key];
-    }
+    if (body.visit !== undefined) $set.visit = body.visit;
+    if (body.professionalFeeDoctor !== undefined) $set.professionalFeeDoctor = body.professionalFeeDoctor;
 
     const totalPaid = roundMoney(
       (current.payments || []).reduce((sum: number, p: any) => sum + (Number(p.amount) || 0), 0)
@@ -279,7 +233,7 @@ export async function PUT(
               ? { claimNumber: current.philhealth.claimNumber, note: current.philhealth.note, returnedAt: current.philhealth.returnedAt }
               : {};
         $set.philhealth = { ...capBenefit(philhealth.value, totals.total), ...keep };
-      } else if (body.philhealth === null) $unset.philhealth = 1;
+      } else if (body.philhealth === null) $set.philhealth = null;
       Object.assign($set, {
         items: totals.items,
         discounts: totals.discounts,
@@ -288,8 +242,7 @@ export async function PUT(
         tax: totals.tax,
         total: totals.total,
       });
-      if (totals.breakdown) $set.taxBreakdown = totals.breakdown;
-      else $unset.taxBreakdown = 1;
+      $set.taxBreakdown = totals.breakdown ?? null;
     }
 
     const derived = deriveStatus(total, totalPaid);
@@ -311,40 +264,22 @@ export async function PUT(
     $set.outstandingBalance = roundMoney(total - totalPaid);
 
     // Optimistic concurrency: fail if a payment or edit landed since we read the invoice.
-    const update: Record<string, unknown> = { $set };
-    if (Object.keys($unset).length) update.$unset = $unset;
-    const invoice = await Invoice.findOneAndUpdate(
-      { ...query, updatedAt: current.updatedAt },
-      update,
-      { new: true, runValidators: true }
-    );
+    const row = await updateInvoice(tenantId, id, $set, { unchangedSince: current.updatedAt });
 
-    if (!invoice) {
+    if (!row) {
       return NextResponse.json(
         { success: false, error: 'Invoice was modified by someone else. Please reload and try again.' },
         { status: 409 }
       );
     }
+    const [invoice] = await invoiceDocs([row]);
     // Lowering the total to what's already paid settles the invoice without a payment.
     if (current.status !== 'paid' && invoice.status === 'paid') announceInvoicePaid(invoice);
-
-    await invoice.populate({
-      path: 'patient',
-      select: 'firstName lastName patientCode email phone',
-      match: patientTenantFilter(tenantId),
-    });
-    await invoice.populate('visit', 'visitCode date');
-    await invoice.populate('createdBy', 'name email');
+    await populateInvoices(tenantId, [invoice], AFTER_WRITE);
 
     return NextResponse.json({ success: true, data: invoice });
   } catch (error: any) {
     console.error('Error updating invoice:', error);
-    if (error.name === 'ValidationError') {
-      return NextResponse.json(
-        { success: false, error: 'Invalid invoice data' },
-        { status: 400 }
-      );
-    }
     return NextResponse.json(
       { success: false, error: 'Failed to update invoice' },
       { status: 500 }

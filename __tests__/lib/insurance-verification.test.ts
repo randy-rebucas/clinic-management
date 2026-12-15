@@ -1,24 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { newId } from '@/lib/db/ids';
 vi.mock('server-only', () => ({}));
 import { verifyInsurance, batchVerifyInsurance } from '@/lib/automations/insurance-verification';
-import { Types } from 'mongoose';
+import { patientContacts } from '@/lib/data/patients';
 
-vi.mock('@/lib/mongodb', () => ({
-  default: vi.fn(),
-}));
-
-vi.mock('@/models/Patient', () => ({
-  default: {
-    findOne: vi.fn(),
-  },
-}));
-
-vi.mock('@/models/Appointment', () => ({
-  default: {
-    findOne: vi.fn(),
-    find: vi.fn(),
-  },
-}));
+vi.mock('@/lib/data/patients', () => ({ patientContacts: vi.fn() }));
+vi.mock('@/lib/data/appointments', () => ({ appointmentsAwaitingInsuranceCheck: vi.fn(), markInsuranceChecked: vi.fn() }));
 
 vi.mock('@/lib/settings', () => ({
   getSettings: vi.fn().mockResolvedValue({ automationSettings: { autoInsuranceVerification: true } }),
@@ -44,14 +31,12 @@ vi.mock('@/lib/logger', () => ({
   },
 }));
 
-// verifyInsurance reads the raw patient document: findOne().select().lean()
-function mockFindOne(resolvedValue: unknown) {
-  return { select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(resolvedValue) }) };
-}
-
+// The patient record has no insurance field (Mongo's schema had none either), so every patient
+// found reads as self-pay until insurance is stored somewhere.
 describe('Insurance Verification', () => {
-  const tenantId = new Types.ObjectId();
-  const patientId = new Types.ObjectId();
+  const tenantId = newId();
+  const patientId = newId();
+  const onFile = { _id: String(patientId), firstName: 'Ana', lastName: 'Cruz' };
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -59,24 +44,18 @@ describe('Insurance Verification', () => {
 
   describe('verifyInsurance', () => {
     it('should return error if patient not found', async () => {
-      const Patient = (await import('@/models/Patient')).default;
-      vi.mocked(Patient.findOne).mockReturnValue(mockFindOne(null) as any);
+      vi.mocked(patientContacts).mockResolvedValue([]);
 
       const result = await verifyInsurance(patientId, tenantId);
 
       expect(result.verified).toBe(false);
       expect(result.errors).toContain('Patient not found');
-      // Patient is scoped by the tenantIds array, never tenantId
-      expect(vi.mocked(Patient.findOne).mock.calls[0][0]).toEqual({ _id: patientId, tenantIds: tenantId });
+      // Looked up at this clinic only
+      expect(vi.mocked(patientContacts).mock.calls[0]).toEqual([[patientId], { tenantId: String(tenantId) }]);
     });
 
-    it('should return error if patient has no insurance', async () => {
-      const Patient = (await import('@/models/Patient')).default;
-      vi.mocked(Patient.findOne).mockReturnValue(mockFindOne({
-        _id: patientId,
-        insurance: null,
-        save: vi.fn(),
-      }) as any);
+    it('reports a patient at the clinic as having no insurance on file', async () => {
+      vi.mocked(patientContacts).mockResolvedValue([onFile] as any);
 
       const result = await verifyInsurance(patientId, tenantId);
 
@@ -84,79 +63,30 @@ describe('Insurance Verification', () => {
       expect(result.errors).toContain('Patient does not have insurance information');
       expect(result.noInsurance).toBe(true);
     });
-
-    it('should verify insurance successfully', async () => {
-      const Patient = (await import('@/models/Patient')).default;
-      const mockPatient = {
-        _id: patientId,
-        insurance: {
-          provider: 'Test Insurance',
-          policyNumber: '1234567890',
-        },
-        save: vi.fn().mockResolvedValue(true),
-      };
-      vi.mocked(Patient.findOne).mockReturnValue(mockFindOne(mockPatient) as any);
-
-      const result = await verifyInsurance(patientId, tenantId);
-
-      expect(result.verified).toBe(true);
-      expect(result.insuranceProvider).toBe('Test Insurance');
-      expect(result.policyNumber).toBe('1234567890');
-      // No real eligibility provider is integrated, so simulated results are never written back.
-      expect(mockPatient.save).not.toHaveBeenCalled();
-      expect(result.coverageDetails).toBeUndefined();
-    });
-
-    it('should fail verification for invalid policy number', async () => {
-      const Patient = (await import('@/models/Patient')).default;
-      vi.mocked(Patient.findOne).mockReturnValue(mockFindOne({
-        _id: patientId,
-        insurance: {
-          provider: 'Test Insurance',
-          policyNumber: '123', // Too short
-        },
-        save: vi.fn(),
-      }) as any);
-
-      const result = await verifyInsurance(patientId, tenantId);
-
-      expect(result.verified).toBe(false);
-      expect(result.errors).toContain('Invalid policy number format');
-    });
   });
 
   describe('batchVerifyInsurance', () => {
-    it('should verify multiple patients', async () => {
-      const Patient = (await import('@/models/Patient')).default;
-      const mockPatient = {
-        _id: patientId,
-        insurance: {
-          provider: 'Test Insurance',
-          policyNumber: '1234567890',
-        },
-        save: vi.fn().mockResolvedValue(true),
-      };
-      vi.mocked(Patient.findOne).mockReturnValue(mockFindOne(mockPatient) as any);
+    it('counts self-pay patients as not verified', async () => {
+      vi.mocked(patientContacts).mockResolvedValue([onFile] as any);
 
       const result = await batchVerifyInsurance([patientId, patientId], tenantId);
 
       expect(result.success).toBe(true);
-      expect(result.verified).toBe(2);
-      expect(result.failed).toBe(0);
+      expect(result.verified).toBe(0);
+      expect(result.failed).toBe(2);
       expect(result.results).toHaveLength(2);
+      expect(result.results.every((r) => r.noInsurance)).toBe(true);
     });
 
     it('should handle errors gracefully', async () => {
-      const Patient = (await import('@/models/Patient')).default;
-      vi.mocked(Patient.findOne).mockReturnValue({
-        select: vi.fn().mockReturnValue({ lean: vi.fn().mockRejectedValue(new Error('Database error')) }),
-      } as any);
+      vi.mocked(patientContacts).mockRejectedValue(new Error('Database error'));
 
       const result = await batchVerifyInsurance([patientId], tenantId);
 
       expect(result.success).toBe(true);
       expect(result.verified).toBe(0);
       expect(result.failed).toBe(1);
+      expect(result.results[0].errors).toContain('Failed to verify insurance');
     });
   });
 });

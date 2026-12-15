@@ -1,20 +1,26 @@
 // Lab Result Notification Automation
 // Automatically notifies patients and doctors when lab results are available
 
-import connectDB from '@/lib/mongodb';
-import LabResult from '@/models/LabResult';
+import {
+  claimLabNotification,
+  claimResultsInNotice,
+  getLab,
+  labsToNotify,
+  noteLabNotificationAttempt,
+  settleLabNotification,
+} from '@/lib/data/lab-results';
+import { getClinicPatient } from '@/lib/data/patients';
 import { getSettings } from '@/lib/settings';
-import { createNotification } from '@/lib/notifications';
 import { sendEmail, generateLabResultEmail } from '@/lib/email';
 import { sendSMS, smsSettled } from '@/lib/sms';
 import { sendPushToPatientDevices } from '@/lib/push-notifications';
-import { Types } from 'mongoose';
-import { forEachTenant, automationEnabled, delivered, safeNotify, errorMessage, getTenantStaff, claimForSend, releaseClaim } from './shared';
+import { forEachTenant, automationEnabled, delivered, safeNotify, errorMessage, getTenantStaff } from './shared';
 import { LAB_ROLE } from '@/lib/lab-results';
+import { type IdLike, isHexId } from '@/lib/db/ids';
 
 export interface LabNotificationOptions {
-  labResultId: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId;
+  labResultId: string | IdLike;
+  tenantId: string | IdLike;
   sendSMS?: boolean;
   sendEmail?: boolean;
   sendNotification?: boolean;
@@ -24,6 +30,8 @@ export interface LabNotificationOptions {
 /** Give up on a result after this many runs without reaching the patient. */
 const MAX_NOTIFICATION_ATTEMPTS = 5;
 const BATCH_SIZE = 50;
+/** What a lab result notice reads: the patient's contacts and the ordering doctor. */
+const LOAD = { patientFields: ['firstName', 'lastName', 'email', 'phone'], users: ['orderedBy'] } as const;
 
 /**
  * Send notification for lab result
@@ -33,24 +41,18 @@ export async function sendLabResultNotification(options: LabNotificationOptions)
   sent: boolean;
   error?: string;
 }> {
-  let claimed: Record<string, unknown> | null = null;
+  let claimed: { tenantId: string; id: string } | null = null;
   try {
-    await connectDB();
-
-    const filter: Record<string, unknown> = { _id: new Types.ObjectId(String(options.labResultId)) };
-    if (options.tenantId) filter.tenantId = new Types.ObjectId(String(options.tenantId));
-
-    const labResult = await LabResult.findOne(filter)
-      .populate('patient', 'firstName lastName email phone')
-      .populate('visit', 'visitCode date')
-      .populate('orderedBy', 'name email');
+    const labResult: any = await getLab(String(options.tenantId).toLowerCase(), String(options.labResultId), {
+      populate: { patientFields: [...LOAD.patientFields], users: [...LOAD.users] },
+    });
 
     if (!labResult || !labResult.tenantId) {
       return { success: false, sent: false, error: 'Lab result not found' };
     }
-    const tenantId = new Types.ObjectId(String(labResult.tenantId));
+    const tenantId = String(labResult.tenantId);
 
-    const settings = await getSettings(tenantId.toString());
+    const settings = await getSettings(tenantId);
     if (!automationEnabled(settings, 'autoLabNotifications')) {
       return { success: true, sent: false };
     }
@@ -75,8 +77,8 @@ export async function sendLabResultNotification(options: LabNotificationOptions)
 
     // The cron, the staff "tell the patient" button and the completion hook can all reach here at
     // once; only the one holding the claim sends.
-    const own = { _id: labResult._id, tenantId };
-    if (!(await claimForSend(LabResult, { ...own, notificationSent: { $ne: true } }, 'notificationClaimedAt'))) {
+    const own = { tenantId, id: String(labResult._id) };
+    if (!(await claimLabNotification(own.tenantId, own.id))) {
       return { success: true, sent: false };
     }
     claimed = own;
@@ -111,7 +113,7 @@ export async function sendLabResultNotification(options: LabNotificationOptions)
 
     if (options.sendPush !== false && patient._id) {
       try {
-        const pushResult = await sendPushToPatientDevices(patient._id.toString(), {
+        const pushResult = await sendPushToPatientDevices(String(patient._id), {
           title: 'Lab Results Available',
           // Never the test name: it shows on the lock screen and goes through Apple/Google.
           body: 'A new lab result is ready to view in the app.',
@@ -140,28 +142,15 @@ export async function sendLabResultNotification(options: LabNotificationOptions)
       });
     }
 
-    if (sent) {
-      await LabResult.updateOne(
-        { _id: labResult._id, tenantId },
-        {
-          $set: {
-            notificationSent: true,
-            notificationSentAt: new Date(),
-            notificationMethod: smsSent && emailSent ? 'both' : emailSent ? 'email' : 'sms',
-          },
-          $unset: { notificationClaimedAt: '' },
-        }
-      );
-    }
-
-    if (!sent && smsFinal) {
-      await LabResult.updateOne({ _id: labResult._id, tenantId }, { $set: { notificationSent: true }, $unset: { notificationClaimedAt: '' } });
-    } else if (!sent) {
-      await releaseClaim(LabResult, own, 'notificationClaimedAt');
-    }
+    await settleLabNotification(
+      own.tenantId,
+      own.id,
+      sent ? { sent: true, method: smsSent && emailSent ? 'both' : emailSent ? 'email' : 'sms' } : { sent: false, final: smsFinal }
+    );
+    claimed = null;
     return { success: true, sent };
   } catch (error: any) {
-    if (claimed) await releaseClaim(LabResult, claimed, 'notificationClaimedAt').catch(() => undefined);
+    if (claimed) await settleLabNotification(claimed.tenantId, claimed.id, { sent: false, final: false }).catch(() => undefined);
     console.error('Error sending lab result notification:', error);
     return {
       success: false,
@@ -175,11 +164,11 @@ export async function sendLabResultNotification(options: LabNotificationOptions)
 export interface NewLabOrder {
   orderCode?: string;
   urgency?: string;
-  tests: { _id: Types.ObjectId; testType?: string }[];
+  tests: { _id: string; testType?: string }[];
 }
 
 /** Tell the clinic's lab staff, in-app, that a doctor has sent them a new order (one alert per order). */
-export async function notifyLabStaffOfRequest(order: NewLabOrder, tenantId: string | Types.ObjectId): Promise<void> {
+export async function notifyLabStaffOfRequest(order: NewLabOrder, tenantId: string | IdLike): Promise<void> {
   if (!order.tests.length) return;
   const staff = await getTenantStaff(tenantId, [LAB_ROLE], '_id');
   if (!staff.length) return;
@@ -188,7 +177,7 @@ export async function notifyLabStaffOfRequest(order: NewLabOrder, tenantId: stri
   const names = order.tests.map((t) => t.testType).filter(Boolean) as string[];
   const testType = names.length ? names.join(', ') : order.tests.length > 1 ? `${order.tests.length} lab tests` : 'a lab test';
   const labResult = { _id: order.tests[0]._id, requestCode: order.orderCode };
-  const tid = new Types.ObjectId(String(tenantId));
+  const tid = String(tenantId);
   await Promise.all(
     staff.map((u) =>
       safeNotify({
@@ -217,49 +206,21 @@ export const RESULTS_IN_SETTLE_MS = 8000;
  * Follows autoLabNotifications.
  */
 export async function sendResultsInNotice(
-  labResultId: string | Types.ObjectId,
-  tenantId: string | Types.ObjectId,
+  labResultId: string | IdLike,
+  tenantId: string | IdLike,
   options: { settleMs?: number } = {}
 ): Promise<{ sent: boolean; tests: number }> {
   if (options.settleMs) await new Promise((resolve) => setTimeout(resolve, options.settleMs));
-  await connectDB();
-  const tid = new Types.ObjectId(String(tenantId));
-  if (!automationEnabled(await getSettings(tid.toString()), 'autoLabNotifications')) return { sent: false, tests: 0 };
+  const tid = String(tenantId).toLowerCase();
+  if (!automationEnabled(await getSettings(tid), 'autoLabNotifications')) return { sent: false, tests: 0 };
 
-  const saved = (await LabResult.findOne({ _id: new Types.ObjectId(String(labResultId)), tenantId: tid })
-    .select('patient orderCode')
-    .lean()) as { _id: Types.ObjectId; patient?: Types.ObjectId; orderCode?: string } | null;
-  if (!saved?.patient) return { sent: false, tests: 0 };
+  // This test, or its whole order: always one patient's tests. Each is claimed first, so a
+  // concurrent or repeated call never sends a second message.
+  const { patientId, tests } = await claimResultsInNotice(tid, String(labResultId));
+  if (!patientId || !tests.length) return { sent: false, tests: 0 };
 
-  // This test, or its whole order: always one patient's tests.
-  const qualifies = {
-    tenantId: tid,
-    patient: saved.patient,
-    status: 'completed',
-    awaitingReview: true,
-    notificationSent: { $ne: true },
-    resultsInNoticeAt: { $exists: false },
-  };
-  const candidates = (await LabResult.find({ ...qualifies, ...(saved.orderCode ? { orderCode: saved.orderCode } : { _id: saved._id }) })
-    .select('_id')
-    .limit(50)
-    .lean()) as { _id: Types.ObjectId }[];
-
-  // Claim each test first, so a concurrent or repeated call never sends a second message.
-  type Claimed = { _id: Types.ObjectId; orderCode?: string; requestCode?: string; request?: { testType?: string } };
-  const tests: Claimed[] = [];
-  for (const c of candidates) {
-    const lab = await LabResult.findOneAndUpdate({ ...qualifies, _id: c._id }, { $set: { resultsInNoticeAt: new Date() } }, { new: true })
-      .select('orderCode requestCode request.testType')
-      .lean<Claimed | null>();
-    if (lab) tests.push(lab);
-  }
-  if (!tests.length) return { sent: false, tests: 0 };
-  tests.sort((a, b) => String(a.requestCode ?? '').localeCompare(String(b.requestCode ?? ''), undefined, { numeric: true }));
-
-  const Patient = (await import('@/models/Patient')).default;
-  const patient = (await Patient.findOne({ _id: saved.patient, tenantIds: tid }).select('firstName lastName email phone').lean()) as {
-    _id: Types.ObjectId;
+  const patient = (await getClinicPatient(tid, patientId)) as {
+    _id: string;
     firstName?: string;
     lastName?: string;
     email?: string;
@@ -302,7 +263,7 @@ export async function sendResultsInNotice(
 
   try {
     const push = await sendPushToPatientDevices(
-      patient._id.toString(),
+      String(patient._id),
       {
         title: 'Lab results are in',
         // Never the test name: it shows on the lock screen and goes through Apple/Google.
@@ -322,14 +283,14 @@ export async function sendResultsInNotice(
 
 /** Ask the ordering doctor, in-app, to review a result the lab has completed; the patient hears after. */
 export async function notifyDoctorToReview(
-  labResult: { _id: Types.ObjectId; orderedBy?: unknown; request?: { testType?: string } },
-  tenantId: string | Types.ObjectId
+  labResult: { _id: string; orderedBy?: unknown; request?: { testType?: string } },
+  tenantId: string | IdLike
 ): Promise<void> {
-  const doctor = (labResult.orderedBy as { _id?: Types.ObjectId } | undefined)?._id ?? labResult.orderedBy;
-  if (!doctor || !Types.ObjectId.isValid(String(doctor))) return;
+  const doctor = (labResult.orderedBy as { _id?: string } | undefined)?._id ?? labResult.orderedBy;
+  if (!doctor || !isHexId(String(doctor))) return;
   await safeNotify({
-    userId: new Types.ObjectId(String(doctor)),
-    tenantId: new Types.ObjectId(String(tenantId)),
+    userId: String(doctor),
+    tenantId: String(tenantId),
     type: 'lab_result',
     priority: 'normal',
     title: 'Lab result to review',
@@ -352,8 +313,7 @@ export interface LabNotificationBatchResult {
  * Oldest first; each attempt is counted and a result is retired after
  * MAX_NOTIFICATION_ATTEMPTS so stuck records can't block the queue.
  */
-export async function processLabNotifications(tenantId?: string | Types.ObjectId): Promise<LabNotificationBatchResult> {
-  await connectDB();
+export async function processLabNotifications(tenantId?: string | IdLike): Promise<LabNotificationBatchResult> {
   const total: LabNotificationBatchResult = { processed: 0, sent: 0, failed: 0, gaveUp: 0, errors: [] };
 
   const runs = await forEachTenant(tenantId, async (tenant) => {
@@ -361,27 +321,18 @@ export async function processLabNotifications(tenantId?: string | Types.ObjectId
     // Switched off: leave the results untouched. Counting these runs as failed attempts used to
     // retire every result after five runs, so turning the switch back on sent nothing.
     if (!automationEnabled(await getSettings(tenant.tenantId), 'autoLabNotifications')) return out;
-    const pending = await LabResult.find({
-      tenantId: tenant.tenantObjectId,
-      // Lab-completed results wait for review (awaitingReview) before the patient is told.
-      $or: [{ status: 'reviewed' }, { status: 'completed', awaitingReview: { $ne: true } }],
-      notificationSent: { $ne: true },
-      notificationFailedAt: { $exists: false },
-    })
-      .select('_id notificationAttempts')
-      .sort({ updatedAt: 1 })
-      .limit(BATCH_SIZE)
-      .lean();
+    // Lab-completed results wait for review (awaitingReview) before the patient is told.
+    const pending = await labsToNotify(tenant.tenantId, BATCH_SIZE);
 
-    for (const lr of pending as any[]) {
+    for (const lr of pending) {
       out.processed++;
       let sent = false;
       try {
-        const r = await sendLabResultNotification({ labResultId: lr._id, tenantId: tenant.tenantObjectId });
+        const r = await sendLabResultNotification({ labResultId: lr.id, tenantId: tenant.tenantId });
         sent = r.sent;
-        if (!r.success && r.error) out.errors.push(`LabResult ${lr._id}: ${r.error}`);
+        if (!r.success && r.error) out.errors.push(`LabResult ${lr.id}: ${r.error}`);
       } catch (err) {
-        out.errors.push(`LabResult ${lr._id}: ${errorMessage(err)}`);
+        out.errors.push(`LabResult ${lr.id}: ${errorMessage(err)}`);
       }
 
       if (sent) {
@@ -390,13 +341,10 @@ export async function processLabNotifications(tenantId?: string | Types.ObjectId
       }
       out.failed++;
       const attempts = (lr.notificationAttempts || 0) + 1;
-      const update: Record<string, unknown> = { $set: { notificationAttempts: attempts } };
-      if (attempts >= MAX_NOTIFICATION_ATTEMPTS) {
-        (update.$set as Record<string, unknown>).notificationFailedAt = new Date();
-        out.gaveUp++;
-      }
-      await LabResult.updateOne({ _id: lr._id, tenantId: tenant.tenantObjectId }, update).catch((err) =>
-        out.errors.push(`LabResult ${lr._id}: ${errorMessage(err)}`)
+      const gaveUp = attempts >= MAX_NOTIFICATION_ATTEMPTS;
+      if (gaveUp) out.gaveUp++;
+      await noteLabNotificationAttempt(tenant.tenantId, lr.id, attempts, gaveUp).catch((err) =>
+        out.errors.push(`LabResult ${lr.id}: ${errorMessage(err)}`)
       );
     }
     return out;
@@ -415,65 +363,3 @@ export async function processLabNotifications(tenantId?: string | Types.ObjectId
   }
   return total;
 }
-
-/**
- * Check for abnormal/critical lab values and send urgent alerts
- */
-export async function checkAbnormalLabValues(labResultId: string | Types.ObjectId): Promise<{
-  hasAbnormal: boolean;
-  critical: boolean;
-  alertsSent: boolean;
-}> {
-  try {
-    await connectDB();
-
-    const labResultIdObj = typeof labResultId === 'string' 
-      ? new Types.ObjectId(labResultId) 
-      : labResultId;
-
-    const labResult = await LabResult.findById(labResultIdObj)
-      .populate('patient', 'firstName lastName email phone')
-      .populate('orderedBy', 'name email');
-
-    if (!labResult || !labResult.abnormalFlags) {
-      return { hasAbnormal: false, critical: false, alertsSent: false };
-    }
-
-    const abnormalFlags = labResult.abnormalFlags as any;
-    const hasAbnormal = Object.keys(abnormalFlags).length > 0;
-    const critical = Object.values(abnormalFlags).some((flag: any) => 
-      flag === 'high' || flag === 'low'
-    );
-
-    if (hasAbnormal && critical) {
-      // Send urgent notification to doctor
-      const orderedBy = labResult.orderedBy as any;
-      if (orderedBy && orderedBy._id) {
-        try {
-          await createNotification({
-            userId: orderedBy._id,
-            tenantId: labResult.tenantId,
-            type: 'lab_result',
-            priority: 'urgent',
-            title: 'URGENT: Abnormal Lab Results',
-            message: `Lab results for ${labResult.request.testType} show abnormal/critical values. Immediate review required.`,
-            relatedEntity: {
-              type: 'lab_result',
-              id: labResult._id,
-            },
-            actionUrl: `/lab-results/${labResult._id}`,
-          });
-          return { hasAbnormal: true, critical: true, alertsSent: true };
-        } catch (error) {
-          console.error('Error sending urgent lab alert:', error);
-        }
-      }
-    }
-
-    return { hasAbnormal, critical, alertsSent: false };
-  } catch (error: any) {
-    console.error('Error checking abnormal lab values:', error);
-    return { hasAbnormal: false, critical: false, alertsSent: false };
-  }
-}
-

@@ -1,8 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { Types } from 'mongoose';
+import { newId } from '@/lib/db/ids';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 
 const state = vi.hoisted(() => ({
   visit: null as unknown,
@@ -10,16 +9,21 @@ const state = vi.hoisted(() => ({
   prescriptions: [] as unknown[],
   frontDesk: ['r1'] as string[],
 }));
-const chain = (value: () => unknown) => {
-  const q: Record<string, unknown> = {};
-  q.select = () => q;
-  q.populate = () => q;
-  q.lean = async () => value();
-  return q;
-};
-vi.mock('@/models/Visit', () => ({ default: { findOne: () => chain(() => state.visit) } }));
-vi.mock('@/models/Invoice', () => ({ default: { findOne: () => chain(() => state.invoice) } }));
-vi.mock('@/models/Prescription', () => ({ default: { find: () => chain(() => state.prescriptions) } }));
+vi.mock('@/lib/data/visits', () => ({
+  getVisitRow: async () => (state.visit ? { id: 'v' } : null),
+  visitDocs: async (rows: unknown[]) => rows,
+  populateVisits: async () => [state.visit],
+}));
+vi.mock('@/lib/data/invoices', () => ({
+  invoiceForVisit: async () => {
+    const i = state.invoice as Record<string, unknown> | null;
+    return i ? { ...i, id: String(i._id) } : null;
+  },
+}));
+// prescriptionsOfVisit returns newest first; the automation reverses it to oldest first.
+vi.mock('@/lib/data/prescriptions', () => ({
+  prescriptionsOfVisit: async () => (state.prescriptions as unknown[]).slice().reverse(),
+}));
 
 const notifyStaff = vi.fn(async (_opts: Record<string, any>) => ({ recipients: 1, batchId: 'b' }));
 vi.mock('@/lib/notify', () => ({
@@ -29,11 +33,11 @@ vi.mock('@/lib/notify', () => ({
 
 import { medicationLine, notifyFrontDeskOfClosedVisit, notifyFrontDeskToDispense } from '@/lib/automations/front-desk';
 
-const TENANT = new Types.ObjectId();
-const VISIT = new Types.ObjectId();
-const PATIENT = new Types.ObjectId();
-const INVOICE = new Types.ObjectId();
-const RX = new Types.ObjectId();
+const TENANT = newId();
+const VISIT = newId();
+const PATIENT = newId();
+const INVOICE = newId();
+const RX = newId();
 
 beforeEach(() => {
   notifyStaff.mockClear();

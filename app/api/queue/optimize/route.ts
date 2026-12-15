@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { optimizeQueue, optimizeQueueScheduling } from '@/lib/automations/queue-optimization';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
@@ -19,8 +18,6 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
     const result = await optimizeQueue(ctx.tenantId);
     const schedulingRecommendations = await optimizeQueueScheduling(ctx.tenantId);
 
@@ -54,8 +51,6 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
     const recommendations = await optimizeQueueScheduling(ctx.tenantId);
 
     return NextResponse.json({

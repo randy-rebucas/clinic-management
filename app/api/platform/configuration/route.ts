@@ -10,6 +10,7 @@ import { getBillingIssuer, getPlanPricing, getPlatformFees, getSponsorshipPricin
 import { loadPlatformConfig } from '@/lib/platform-config-page';
 import { billingIssuerSchema, feesSchema, paymongoSectionSchema, pricingSchema, sponsorshipPricingSchema } from '@/lib/platform-config-schema';
 import { formatSerial } from '@/lib/bir';
+import { readJson } from '@/lib/api/validate';
 
 /** GET /api/platform/configuration: every section as the console shows it (no secrets). */
 export async function GET() {
@@ -40,7 +41,7 @@ function invalid(error: z.ZodError) {
 export async function PUT(request: NextRequest) {
   const admin = await requirePlatformApi();
   if (isPlatformError(admin)) return admin;
-  const body = BodySchema.safeParse(await request.json().catch(() => null));
+  const body = BodySchema.safeParse(await readJson(request).catch(() => null));
   if (!body.success) return NextResponse.json({ success: false, error: 'Unknown section' }, { status: 400 });
   const { section, values } = body.data;
 

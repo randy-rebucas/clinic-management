@@ -2,11 +2,15 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { EventEmitter } from 'events';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/api-keys', () => ({ tenantHasApiAccess: vi.fn().mockResolvedValue(true) }));
 vi.mock('@/lib/encryption', () => ({ encryptData: (s: string) => `enc:${s}`, decryptData: (s: string) => s.replace(/^enc:/, '') }));
-vi.mock('@/models/WebhookDelivery', () => ({ default: { findOneAndUpdate: vi.fn(), updateOne: vi.fn() } }));
-vi.mock('@/models/WebhookEndpoint', () => ({ default: { findById: vi.fn(), updateOne: vi.fn(), findOneAndUpdate: vi.fn() } }));
+vi.mock('@/lib/data/developer', () => ({
+  claimDelivery: vi.fn(),
+  endpointForSend: vi.fn(),
+  recordDeliveryAttempt: vi.fn(),
+  resetEndpointFailures: vi.fn(),
+  recordEndpointFailure: vi.fn(),
+}));
 
 let nextStatus = 200;
 const sent: Array<{ url: string; headers: Record<string, string>; body: string }> = [];
@@ -27,23 +31,16 @@ vi.mock('https', () => ({
   },
 }));
 
-import WebhookDelivery from '@/models/WebhookDelivery';
-import WebhookEndpoint from '@/models/WebhookEndpoint';
+import { claimDelivery, endpointForSend, recordDeliveryAttempt, recordEndpointFailure } from '@/lib/data/developer';
 import { attemptDelivery, MAX_ATTEMPTS, RETRY_BACKOFF_MIN, DISABLE_AFTER_FAILURES, signPayload } from '@/lib/webhooks';
 
-const lean = (v: unknown) => ({ lean: vi.fn().mockResolvedValue(v) });
-const select = (v: unknown) => ({ select: vi.fn().mockReturnValue(lean(v)) });
-
 function delivery(attempts = 0) {
-  vi.mocked(WebhookDelivery.findOneAndUpdate).mockReturnValue(
-    lean({ _id: 'd1', endpointId: 'e1', event: 'appointment.created', body: '{"id":"evt_1"}', attempts, status: 'pending' }) as any
-  );
+  vi.mocked(claimDelivery).mockResolvedValue({ id: 'd1', endpointId: 'e1', event: 'appointment.created', body: '{"id":"evt_1"}', attempts });
 }
 function endpoint(consecutiveFailures = 0) {
-  vi.mocked(WebhookEndpoint.findById).mockReturnValue(select({ _id: 'e1', url: 'https://hooks.example.com/x', enabled: true, secretEnc: 'enc:whsec_abc', consecutiveFailures }) as any);
-  vi.mocked(WebhookEndpoint.findOneAndUpdate).mockReturnValue(lean({ consecutiveFailures: consecutiveFailures + 1 }) as any);
+  vi.mocked(endpointForSend).mockResolvedValue({ id: 'e1', url: 'https://hooks.example.com/x', enabled: true, secretEnc: 'enc:whsec_abc', consecutiveFailures });
 }
-const lastSet = () => ((vi.mocked(WebhookDelivery.updateOne).mock.calls.at(-1) as unknown[])[1] as { $set: Record<string, any> }).$set;
+const lastSet = () => vi.mocked(recordDeliveryAttempt).mock.calls.at(-1)![1] as Record<string, any>;
 
 describe('attemptDelivery', () => {
   beforeEach(() => {
@@ -53,7 +50,7 @@ describe('attemptDelivery', () => {
   });
 
   it('skips a delivery another sender has claimed', async () => {
-    vi.mocked(WebhookDelivery.findOneAndUpdate).mockReturnValue(lean(null) as any);
+    vi.mocked(claimDelivery).mockResolvedValue(null);
     expect(await attemptDelivery('d1')).toBe('skipped');
     expect(sent).toHaveLength(0);
   });
@@ -96,6 +93,6 @@ describe('attemptDelivery', () => {
     endpoint(DISABLE_AFTER_FAILURES - 1);
     nextStatus = 503;
     await attemptDelivery('d1');
-    expect(WebhookEndpoint.updateOne).toHaveBeenCalledWith({ _id: 'e1' }, { $set: expect.objectContaining({ enabled: false }) });
+    expect(recordEndpointFailure).toHaveBeenCalledWith('e1', DISABLE_AFTER_FAILURES, expect.stringContaining('Turned off'));
   });
 });

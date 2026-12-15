@@ -17,7 +17,7 @@ import { tenants, users } from './tenancy';
 import { services, VAT_CLASSES } from './inventory';
 import { PAYMENT_PROVIDERS } from '../../payments/providers';
 import type { BillingIssuer } from '@/lib/platform-config-schema';
-import type { PlatformInvoiceBuyer } from '@/models/PlatformInvoice';
+import type { PlatformInvoiceBuyer } from '@/lib/domain/PlatformInvoice';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import { visits } from './clinical';
 import { patients } from './patients';

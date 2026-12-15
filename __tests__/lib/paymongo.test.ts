@@ -1,21 +1,17 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { newId } from '@/lib/db/ids';
 import { createHmac } from 'crypto';
-import { Types } from 'mongoose';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/SubscriptionOrder', () => ({ default: { updateOne: vi.fn() } }));
-vi.mock('@/models/Invoice', () => ({ default: { exists: vi.fn() } }));
-vi.mock('@/models/MedicalRepresentative', () => ({ default: { updateOne: vi.fn() } }));
+vi.mock('@/lib/data/subscriptions', () => ({ ensureSubscriptionOrder: vi.fn() }));
+vi.mock('@/lib/data/reps', () => ({ activateRepPayment: vi.fn() }));
+vi.mock('@/lib/medrep-invite', () => ({ sendDeferredRepInvite: vi.fn(async () => undefined) }));
 vi.mock('@/lib/subscription', () => ({ activateSubscriptionFromOrder: vi.fn() }));
-vi.mock('@/lib/invoice-payments', () => ({ recordInvoicePayments: vi.fn() }));
 vi.mock('@/lib/clinic-sponsorship', () => ({ applySponsorshipPayment: vi.fn() }));
 
-import Invoice from '@/models/Invoice';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import SubscriptionOrder from '@/models/SubscriptionOrder';
+import { activateRepPayment } from '@/lib/data/reps';
+import { ensureSubscriptionOrder } from '@/lib/data/subscriptions';
 import { activateSubscriptionFromOrder } from '@/lib/subscription';
-import { recordInvoicePayments } from '@/lib/invoice-payments';
 import { applySponsorshipPayment } from '@/lib/clinic-sponsorship';
 import { checkoutMethods, createCheckoutSession, verifyPaymongoSignature, type CheckoutPurpose, type CheckoutSession } from '@/lib/paymongo';
 import { applyPaidCheckout } from '@/lib/paymongo-apply';
@@ -60,28 +56,21 @@ describe('applyPaidCheckout', () => {
     vi.mocked(activateSubscriptionFromOrder).mockResolvedValue({ ok: true, alreadyApplied: false, subscription: {} });
     const r = await applyPaidCheckout(session({ purpose: 'subscription', orderId: 'pm_x', tenantId: TENANT, plan: 'basic', billingCycle: 'monthly', amount: '1499' }));
     expect(r).toEqual({ ok: true, applied: true });
-    expect(SubscriptionOrder.updateOne).toHaveBeenCalledWith({ orderId: 'pm_x' }, expect.objectContaining({ $setOnInsert: expect.objectContaining({ plan: 'basic', currency: 'PHP' }) }), { upsert: true });
+    expect(ensureSubscriptionOrder).toHaveBeenCalledWith(expect.objectContaining({ orderId: 'pm_x', plan: 'basic', currency: 'PHP' }));
     expect(activateSubscriptionFromOrder).toHaveBeenCalledWith('pm_x', { transactionId: 'pay_1', amount: 1499, currency: 'PHP' });
   });
 
-  it('posts an online payment to the invoice once', async () => {
-    const invoiceId = String(new Types.ObjectId());
-    vi.mocked(Invoice.exists).mockResolvedValue(null);
-    vi.mocked(recordInvoicePayments).mockResolvedValue({ ok: true, invoice: {} });
-    await applyPaidCheckout(session({ purpose: 'invoice', tenantId: TENANT, invoiceId }, 850));
-    expect(vi.mocked(recordInvoicePayments).mock.calls[0][0].payments[0]).toMatchObject({ method: 'online', amount: 850, referenceNo: 'pay_1' });
-
-    vi.mocked(Invoice.exists).mockResolvedValue({ _id: invoiceId } as any);
-    const again = await applyPaidCheckout(session({ purpose: 'invoice', tenantId: TENANT, invoiceId }, 850));
-    expect(again).toMatchObject({ ok: true, applied: false });
-    expect(recordInvoicePayments).toHaveBeenCalledTimes(1);
+  it('no longer applies old invoice checkouts paid into the platform account', async () => {
+    const invoiceId = String(newId());
+    const r = await applyPaidCheckout(session({ purpose: 'invoice', tenantId: TENANT, invoiceId }, 850));
+    expect(r).toMatchObject({ ok: false, retry: false });
   });
 
   it('activates a medical rep only when the full fee was paid', async () => {
-    const repId = String(new Types.ObjectId());
-    vi.mocked(MedicalRepresentative.updateOne).mockResolvedValue({ modifiedCount: 1 } as any);
+    const repId = String(newId());
+    vi.mocked(activateRepPayment).mockResolvedValue(true);
     expect(await applyPaidCheckout(session({ purpose: 'medrep', repId, amount: '1000' }, 500))).toMatchObject({ ok: false });
-    expect(MedicalRepresentative.updateOne).not.toHaveBeenCalled();
+    expect(activateRepPayment).not.toHaveBeenCalled();
     expect(await applyPaidCheckout(session({ purpose: 'medrep', repId, amount: '1000' }, 1000))).toEqual({ ok: true, applied: true });
   });
 

@@ -1,11 +1,5 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
-import { Types } from 'mongoose';
-import { recordPatientRefused } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Doctor from '@/models/Doctor';
-import WaitlistEntry from '@/models/WaitlistEntry';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
@@ -14,32 +8,20 @@ import { getTenantContext } from '@/lib/tenant';
 import { getSettings } from '@/lib/settings';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { bookingHorizon, clinicClock } from '@/lib/booking-slots';
-import { addToWaitlist } from '@/lib/automations/waitlist-management';
 import { automationEnabled } from '@/lib/automations/shared';
-import { memberTenantIds, resolveTenantFilter } from '../_lib/patient-scope';
+import { memberTenantIds, resolveTenantScope } from '../_lib/patient-scope';
+import { activeSessionPatient } from '../_lib/owned-record';
+import { upsertWaitingEntry } from '@/lib/data/waitlist';
+import { activeDoctorById, patientWaitlist, removeWaitlistEntry, waitingEntriesOf, waitlistEntryDoc } from '@/lib/data/patient-app-schedule';
 import { linkedRecords, recordAtClinic } from '../_lib/linked-records';
 import { clinicNames } from '../_lib/clinic-names';
 import {
   FILLED_VISIBLE_MS,
   MAX_ACTIVE_WAITLIST_ENTRIES,
-  WAITLIST_DOCTOR_POPULATE,
   isLapsed,
   logWaitlistChange,
   toPatientWaitlistEntry,
 } from './_lib/waitlist-view';
-
-type PatientLean = { _id: unknown; active?: boolean; email?: string; tenantIds?: unknown[]; accountId?: unknown };
-
-async function signedInPatient(request: NextRequest, patientId: string): Promise<PatientLean | NextResponse> {
-  await connectDB();
-  const patient = await Patient.findById(patientId).select('active email tenantIds accountId').lean<PatientLean | null>();
-  if (!patient) return NextResponse.json({ success: false, error: 'Patient not found.' }, { status: 404 });
-  if (patient.active === false) {
-    await recordPatientRefused(patient, request, 'access');
-    return NextResponse.json({ success: false, error: 'Account is inactive.' }, { status: 403 });
-  }
-  return patient;
-}
 
 /**
  * GET /api/patients/me/waitlist
@@ -52,23 +34,17 @@ export async function GET(request: NextRequest) {
   if (!session) return patientAuthError(request);
 
   try {
-    const patient = await signedInPatient(request, session.patientId);
+    const patient = await activeSessionPatient(request, session);
     if (patient instanceof NextResponse) return patient;
 
     const linked = await linkedRecords(patient);
-    const tenant = resolveTenantFilter(linked.tenantIds, session, request.nextUrl.searchParams.get('tenantId'));
+    const tenant = resolveTenantScope(linked.tenantIds, session, request.nextUrl.searchParams.get('tenantId'));
     if (!tenant.ok) return tenant.response;
 
-    const rows = await WaitlistEntry.find({
-      patient: { $in: linked.patientIds },
-      ...tenant.filter,
-      $or: [{ status: 'waiting' }, { status: 'filled', filledAt: { $gte: new Date(Date.now() - FILLED_VISIBLE_MS) } }],
-    })
-      .select('-priority')
-      .populate(WAITLIST_DOCTOR_POPULATE)
-      .sort({ createdAt: -1 })
-      .limit(50)
-      .lean<Record<string, any>[]>();
+    const rows = await patientWaitlist(
+      { patientIds: linked.patientIds, tenantIds: tenant.scope },
+      new Date(Date.now() - FILLED_VISIBLE_MS)
+    );
     const names = await clinicNames(rows.map((r) => r.tenantId));
 
     return NextResponse.json({
@@ -109,28 +85,26 @@ export async function POST(request: NextRequest) {
     if (isValidationError(parsed)) return parsed;
     const { doctorId, preferredDate, preferredTime } = parsed.data;
 
-    const patient = await signedInPatient(request, session.patientId);
+    const patient = await activeSessionPatient(request, session);
     if (patient instanceof NextResponse) return patient;
     const linked = await linkedRecords(patient);
 
     // The clinic is the doctor's, and this person must be registered there (as for booking).
-    const doctor = await Doctor.findOne({ _id: doctorId, status: 'active' })
-      .select('tenantId firstName lastName')
-      .lean<{ _id: Types.ObjectId; tenantId?: Types.ObjectId; firstName?: string; lastName?: string } | null>();
-    const clinics = memberTenantIds(linked.tenantIds, session).map(String);
-    if (!doctor?.tenantId || !clinics.includes(String(doctor.tenantId))) {
+    const doctor = await activeDoctorById(doctorId);
+    const clinics = memberTenantIds(linked.tenantIds, session);
+    if (!doctor?.tenantId || !clinics.includes(doctor.tenantId)) {
       return NextResponse.json({ success: false, error: 'Doctor not found' }, { status: 404 });
     }
     const tenantId = doctor.tenantId;
     const ctx = await getTenantContext();
-    if (ctx.tenantId && ctx.tenantId !== String(tenantId)) {
+    if (ctx.tenantId && ctx.tenantId.toLowerCase() !== tenantId) {
       return NextResponse.json({ success: false, error: 'Doctor not found' }, { status: 404 });
     }
     // Each clinic keeps its own record of this person; the entry is made on that one.
     const patientId = recordAtClinic(linked, tenantId);
     if (!patientId) return NextResponse.json({ success: false, error: 'Doctor not found' }, { status: 404 });
 
-    const settings = await getSettings(String(tenantId));
+    const settings = await getSettings(tenantId);
     if (!automationEnabled(settings, 'autoWaitlistManagement')) {
       return conflict('WAITLIST_OFF', 'This clinic isn’t using a waitlist. Please choose another time or call the clinic.');
     }
@@ -145,13 +119,11 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const waiting = await WaitlistEntry.find({ patient: { $in: linked.patientIds }, status: 'waiting' })
-      .select('tenantId patient doctor preferredDate status')
-      .lean<Record<string, any>[]>();
+    const waiting = await waitingEntriesOf(linked.patientIds);
     const live = waiting.filter((e) => !isLapsed(e));
-    const atThisClinic = waiting.find((e) => String(e.tenantId) === String(tenantId) && String(e.patient) === String(patientId));
+    const atThisClinic = waiting.find((e) => e.tenantId === tenantId && e.patient === patientId);
     if (atThisClinic && !isLapsed(atThisClinic)) {
-      const same = atThisClinic.doctor && String(atThisClinic.doctor) === String(doctor._id);
+      const same = atThisClinic.doctor && atThisClinic.doctor === doctor._id;
       return conflict(
         'ALREADY_WAITING',
         same
@@ -165,26 +137,16 @@ export async function POST(request: NextRequest) {
     // An entry whose day has long passed can't be matched any more: retire it so the new one
     // queues from now rather than taking over its place in line.
     if (atThisClinic) {
-      await WaitlistEntry.updateOne({ _id: atThisClinic._id, status: 'waiting' }, { $set: { status: 'removed' } });
+      await removeWaitlistEntry({ patientIds: [atThisClinic.patient], tenantIds: [atThisClinic.tenantId] }, atThisClinic._id);
     }
 
-    const added = await addToWaitlist(patientId, {
-      tenantId,
+    const row = await upsertWaitingEntry(tenantId, patientId, {
       doctorId: doctor._id,
-      preferredDate: preferredDate ? new Date(`${preferredDate}T00:00:00.000Z`) : undefined,
-      preferredTime,
+      preferredDate: preferredDate ? new Date(`${preferredDate}T00:00:00.000Z`) : null,
+      preferredTime: preferredTime ?? null,
+      priority: 0,
     });
-    if (!added.success) {
-      return NextResponse.json({ success: false, error: 'Couldn’t add you to the waitlist. Please try again.' }, { status: 500 });
-    }
-
-    const entry = await WaitlistEntry.findOne({ tenantId, patient: patientId, status: 'waiting' })
-      .select('-priority')
-      .populate(WAITLIST_DOCTOR_POPULATE)
-      .lean<Record<string, any> | null>();
-    if (!entry) {
-      return NextResponse.json({ success: false, error: 'Couldn’t add you to the waitlist. Please try again.' }, { status: 500 });
-    }
+    const entry = await waitlistEntryDoc(row);
 
     const doctorText = `Dr. ${[doctor.firstName, doctor.lastName].filter(Boolean).join(' ')}`.trim();
     after(() =>

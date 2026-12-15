@@ -1,39 +1,26 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import PushSubscription from '@/models/PushSubscription';
 import { verifySession } from '@/app/lib/dal';
-import { Types } from 'mongoose';
-import { asString } from '@/lib/api/validate';
+import { isHexId } from '@/lib/db/ids';
+import { removePushSubscriptions } from '@/lib/data/notifications';
+import { asString, readJson } from '@/lib/api/validate';
 
 export async function POST(request: NextRequest) {
   const session = await verifySession();
-  if (!session || !Types.ObjectId.isValid(session.userId)) {
+  if (!session || !isHexId(session.userId)) {
     return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
   }
 
   try {
     let body: unknown = {};
     try {
-      body = await request.json();
+      body = await readJson(request);
     } catch {
       body = {};
     }
     const endpoint = asString((body as { endpoint?: unknown } | null)?.endpoint);
 
-    await connectDB();
-
-    if (endpoint) {
-      // Remove a specific subscription by endpoint
-      await PushSubscription.deleteOne({
-        endpoint,
-        userId: new Types.ObjectId(session.userId),
-      });
-    } else {
-      // Remove all subscriptions for this user
-      await PushSubscription.deleteMany({
-        userId: new Types.ObjectId(session.userId),
-      });
-    }
+    // One subscription by endpoint, or all of this user's.
+    await removePushSubscriptions(session.userId, endpoint || undefined);
 
     return NextResponse.json({ success: true });
   } catch (error: any) {

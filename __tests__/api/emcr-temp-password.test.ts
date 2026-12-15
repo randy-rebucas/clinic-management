@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { newId } from '@/lib/db/ids';
 import { NextRequest } from 'next/server';
 
 vi.mock('server-only', () => ({}));
 vi.mock('next/server', async (importOriginal) => ({ ...(await importOriginal<typeof import('next/server')>()), after: vi.fn() }));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/app/lib/auth-helpers', () => ({ requirePermission: vi.fn().mockResolvedValue(null) }));
 vi.mock('@/lib/api/tenant-session', () => ({
   requireTenantSession: vi.fn(),
@@ -31,7 +31,6 @@ vi.mock('@/lib/emcr/invite', () => ({
 }));
 vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
 
-import { Types } from 'mongoose';
 import { patientContacts } from '@/lib/data/emcr-invites';
 import { ensureEmcrAccountByPhone, findEmcrAccount } from '@/lib/data/emcr-accounts';
 import { requireTenantSession } from '@/lib/api/tenant-session';
@@ -39,10 +38,10 @@ import { redeemInvite, revokeInvites } from '@/lib/emcr/invite';
 import { setAccountPassword } from '@/lib/emcr/password';
 import { POST } from '@/app/api/patients/[id]/app-invite/route';
 
-const CLINIC_A = new Types.ObjectId();
-const CLINIC_B = new Types.ObjectId();
-const PATIENT = new Types.ObjectId();
-const ACCOUNT = String(new Types.ObjectId());
+const CLINIC_A = newId();
+const CLINIC_B = newId();
+const PATIENT = newId();
+const ACCOUNT = String(newId());
 const PHONE = '+639171234567';
 
 
@@ -63,7 +62,6 @@ describe('POST /api/patients/[id]/app-invite with a temporary password', () => {
     vi.mocked(requireTenantSession).mockResolvedValue({
       session: { userId: 'u', email: 'a@b.c', role: 'admin' },
       tenantId: String(CLINIC_A),
-      tenantObjectId: CLINIC_A,
     } as any);
     const patient = { _id: PATIENT, firstName: 'A', phone: PHONE, active: true };
     vi.mocked(patientContacts).mockResolvedValue([patient] as any);
@@ -85,7 +83,7 @@ describe('POST /api/patients/[id]/app-invite with a temporary password', () => {
   });
 
   it.each([
-    ['a phone-proven account with no password', { _id: ACCOUNT, phone: PHONE, selfPatientId: new Types.ObjectId() }],
+    ['a phone-proven account with no password', { _id: ACCOUNT, phone: PHONE, selfPatientId: newId() }],
     ['the temporary password of another clinic', { _id: ACCOUNT, phone: PHONE, passwordSetBy: 'staff', passwordTenantId: CLINIC_B }],
     ['a temporary password from before clinics were recorded', { _id: ACCOUNT, phone: PHONE, passwordSetBy: 'staff' }],
     ['a password the holder chose', { _id: ACCOUNT, phone: PHONE, passwordSetBy: 'user' }],

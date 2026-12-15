@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { repTenantIdsOf } from '@/lib/data/rep-field';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
 import { getClinicForReps, repMayBook, bookedSlotCounts } from '@/lib/rep-visits';
 import { slotsForDay, parseVisitDay, localNow } from '@/lib/rep-visit-rules';
-import { requireRepSession, isRepSessionError, repProfileFilter } from '../../../_lib/rep-session';
+import { requireRepSession, isRepSessionError } from '../../../_lib/rep-session';
 
 /**
  * GET /api/medical-representatives/clinics/[id]/slots?date=YYYY-MM-DD
@@ -24,12 +23,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       return NextResponse.json({ success: false, error: 'date must be YYYY-MM-DD.' }, { status: 400 });
     }
 
-    await connectDB();
-    const [clinic, profile] = await Promise.all([
-      getClinicForReps(id),
-      MedicalRepresentative.findOne(repProfileFilter(rep)).select('tenantIds').lean<{ tenantIds?: unknown[] } | null>(),
-    ]);
-    if (!clinic || !repMayBook(clinic, profile?.tenantIds).allowed) return notFound('Clinic');
+    const [clinic, tenantIds] = await Promise.all([getClinicForReps(id), repTenantIdsOf(rep.owner)]);
+    if (!clinic || !repMayBook(clinic, tenantIds ?? undefined).allowed) return notFound('Clinic');
 
     const slots = slotsForDay(clinic.settings, day, await bookedSlotCounts(clinic.id, date), localNow(clinic.timezone));
     return NextResponse.json({

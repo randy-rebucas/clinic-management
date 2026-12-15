@@ -9,6 +9,7 @@ import { eq } from 'drizzle-orm';
 import { createAuditLog } from '@/lib/audit';
 import { getClientIp } from '@/lib/middleware/rate-limit';
 import { parseSignatureImage } from '@/lib/doctor-signature';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * The signed-in doctor's own signature, printed on documents they issue.
@@ -49,7 +50,7 @@ export async function PUT(request: NextRequest) {
   const doctorId = await ownDoctorId(session.userId);
   if (!doctorId) return notADoctor();
 
-  const body = await request.json().catch(() => null);
+  const body = await readJson(request).catch(() => null);
   const parsed = parseSignatureImage(body?.image);
   if (!parsed.ok) return NextResponse.json({ success: false, error: parsed.error }, { status: 400 });
 

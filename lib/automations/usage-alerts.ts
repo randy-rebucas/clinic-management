@@ -3,17 +3,15 @@
  * Sends alerts when approaching subscription limits (80%, 90%, 100%)
  */
 
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
+import { activeSubscribedTenantIds, getTenantPlan, setUsageAlertLevels } from '@/lib/data/subscriptions';
 import { getSubscriptionUsage } from '@/lib/subscription-limits';
 import { checkSubscriptionStatus } from '@/lib/subscription';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { getSettings } from '@/lib/settings';
-import { Types } from 'mongoose';
 import { getTenantStaff, safeNotify } from './shared';
 
 export interface UsageAlert {
-  tenantId: Types.ObjectId;
+  tenantId: string;
   alertType: 'patients' | 'users' | 'doctors' | 'appointments' | 'visits' | 'sms' | 'storage';
   current: number;
   limit: number | null;
@@ -25,19 +23,15 @@ export interface UsageAlert {
 /**
  * Check usage and send alerts if thresholds are met
  */
-export async function checkAndSendUsageAlerts(tenantId: string | Types.ObjectId): Promise<{
+export async function checkAndSendUsageAlerts(tenantId: string | { toString(): string }): Promise<{
   success: boolean;
   alertsSent: number;
   alerts: UsageAlert[];
 }> {
   try {
-    await connectDB();
+    const tenantIdObj = String(tenantId).toLowerCase();
 
-    const tenantIdObj = typeof tenantId === 'string' 
-      ? new Types.ObjectId(tenantId) 
-      : tenantId;
-
-    const tenant = await Tenant.findById(tenantIdObj);
+    const tenant = await getTenantPlan(tenantIdObj);
     if (!tenant) {
       return { success: false, alertsSent: 0, alerts: [] };
     }
@@ -110,7 +104,7 @@ export async function checkAndSendUsageAlerts(tenantId: string | Types.ObjectId)
 
     // Only alert when a limit crosses a higher threshold than last reported; usage that
     // drops back below 80% resets that type so a later climb alerts again.
-    const previousLevels: Record<string, number> = { ...((tenant.subscription as any)?.usageAlertLevels || {}) };
+    const previousLevels: Record<string, number> = { ...(tenant.subscription?.usageAlertLevels || {}) };
     const nextLevels: Record<string, number> = {};
     for (const type of ['patients', 'users', 'doctors', 'appointments', 'visits', 'sms', 'storage']) {
       const alert = alerts.find((a) => a.alertType === type);
@@ -168,7 +162,7 @@ export async function checkAndSendUsageAlerts(tenantId: string | Types.ObjectId)
 
     const changed = Object.keys(nextLevels).some((k) => (nextLevels[k] || 0) !== (previousLevels[k] || 0));
     if (changed) {
-      await Tenant.updateOne({ _id: tenantIdObj }, { $set: { 'subscription.usageAlertLevels': nextLevels } });
+      await setUsageAlertLevels(tenantIdObj, nextLevels);
     }
 
     return { success: true, alertsSent, alerts: newAlerts };
@@ -188,26 +182,21 @@ export async function processUsageAlerts(): Promise<{
   totalAlertsSent: number;
 }> {
   try {
-    await connectDB();
-
     // Get all active tenants with active subscriptions
-    const tenants = await Tenant.find({
-      'subscription.status': 'active',
-      status: 'active',
-    }).select('_id subscription');
+    const tenants = await activeSubscribedTenantIds();
 
     let tenantsProcessed = 0;
     let totalAlertsSent = 0;
 
     for (const tenant of tenants) {
       try {
-        const result = await checkAndSendUsageAlerts(tenant._id);
+        const result = await checkAndSendUsageAlerts(tenant);
         if (result.success) {
           tenantsProcessed++;
           totalAlertsSent += result.alertsSent;
         }
       } catch (error) {
-        console.error(`Error processing alerts for tenant ${tenant._id}:`, error);
+        console.error(`Error processing alerts for tenant ${tenant}:`, error);
       }
     }
 

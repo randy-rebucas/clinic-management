@@ -1,5 +1,4 @@
 import 'server-only';
-import { Types } from 'mongoose';
 import { normalizePhone } from '@/lib/phone';
 import { phoneVariants } from '@/app/api/patients/auth/shared';
 import { sameStoredName } from '@/lib/emcr/name-match';
@@ -19,27 +18,20 @@ import { getSignInPatient, linkCandidates, loginGroupRecords, setLoginGroup } fr
 /** Upper bound on records one phone number links (a shared clinic or family line stays bounded). */
 const MAX_LINKED_RECORDS = 20;
 
-/**
- * Read from Postgres, but ids come back as ObjectIds: most callers still query Mongo with them
- * (`patient: { $in: patientIds }`). Drop the wrapping when the patient app (me/*) moves.
- */
-
-/** A linked record with the clinics it belongs to. */
-export type LinkedRecord = { _id: Types.ObjectId; tenantIds: unknown[] };
+/** A linked record with the clinics it belongs to (lowercase hex ids). */
+export type LinkedRecord = { _id: string; tenantIds: string[] };
 
 export type LinkedRecords = {
-  /** Every record of this person (the signed-in one first). Use as `patient: { $in: patientIds }`. */
-  patientIds: Types.ObjectId[];
+  /** Every record of this person (the signed-in one first). */
+  patientIds: string[];
   /** Union of those records' clinics, for the patient-scope helpers. */
-  tenantIds: unknown[];
+  tenantIds: string[];
   records: LinkedRecord[];
 };
 
 type PatientLike = { _id: unknown; accountId?: unknown; tenantIds?: unknown[] | null };
 
-function toObjectId(value: unknown): Types.ObjectId {
-  return value instanceof Types.ObjectId ? value : new Types.ObjectId(String(value));
-}
+const lower = (value: unknown) => String(value).toLowerCase();
 
 function uniqueIds(values: unknown[]): unknown[] {
   const seen = new Map<string, unknown>();
@@ -52,25 +44,25 @@ function uniqueIds(values: unknown[]): unknown[] {
  * `accountId` and `tenantIds` selected on `patient`. Inactive linked records are left out.
  */
 export async function linkedRecords(patient: PatientLike): Promise<LinkedRecords> {
-  const self: LinkedRecord = { _id: toObjectId(patient._id), tenantIds: patient.tenantIds ?? [] };
+  const self: LinkedRecord = { _id: lower(patient._id), tenantIds: (patient.tenantIds ?? []).filter(Boolean).map(lower) };
   let records: LinkedRecord[] = [self];
 
   if (patient.accountId) {
-    const others = await loginGroupRecords(String(patient.accountId), String(self._id), MAX_LINKED_RECORDS);
-    records = [self, ...others.map((r) => ({ _id: new Types.ObjectId(r._id), tenantIds: r.tenantIds.map((id) => new Types.ObjectId(id)) }))];
+    const others = await loginGroupRecords(String(patient.accountId), self._id, MAX_LINKED_RECORDS);
+    records = [self, ...others.map((r) => ({ _id: lower(r._id), tenantIds: r.tenantIds.map(lower) }))];
   }
 
   return {
     patientIds: records.map((r) => r._id),
-    tenantIds: uniqueIds(records.flatMap((r) => r.tenantIds)),
+    tenantIds: [...new Set(records.flatMap((r) => r.tenantIds))],
     records,
   };
 }
 
 /** The linked record registered at `tenantId` (bookings are made on that clinic's record). */
-export function recordAtClinic(linked: LinkedRecords, tenantId: unknown): Types.ObjectId | null {
-  const key = String(tenantId);
-  return linked.records.find((r) => r.tenantIds.some((id) => String(id) === key))?._id ?? null;
+export function recordAtClinic(linked: LinkedRecords, tenantId: unknown): string | null {
+  const key = lower(tenantId);
+  return linked.records.find((r) => r.tenantIds.includes(key))?._id ?? null;
 }
 
 function birthDay(value: unknown): string | null {

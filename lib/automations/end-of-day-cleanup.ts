@@ -3,13 +3,13 @@
 // Unattended appointments become 'no-show' (or 'completed' when the patient was
 // actually seen); appointments later than "now" are never touched.
 
-import connectDB from '@/lib/mongodb';
-import Queue from '@/models/Queue';
-import Appointment from '@/models/Appointment';
-import Visit from '@/models/Visit';
-import { Types } from 'mongoose';
+import { ACTIVE_STATUSES, openAppointmentsInRange, setAppointmentStatusIf } from '@/lib/data/appointments';
+import { appointmentServedInQueue, closeQueueDay } from '@/lib/data/queue';
+import { hadVisitBetween } from '@/lib/data/visits';
+import { appointmentStatusWebhook } from '@/lib/webhook-model-hooks';
 import { dayRangeInTz, dayRangeOffsetInTz, combineDateAndTimeInTz } from '@/lib/tz';
 import { forEachTenant, errorMessage, type AutomationTenant } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface EndOfDayCleanupResult {
   queues: {
@@ -28,7 +28,7 @@ export interface EndOfDayCleanupResult {
 
 export interface EndOfDayCleanupOptions {
   /** Scope cleanup to a specific tenant. Omit to run across all active tenants. */
-  tenantId?: Types.ObjectId | string;
+  tenantId?: IdLike | string;
   /**
    * Clinic-local day to clean up. Defaults to yesterday + today (so a missed run catches up).
    */
@@ -39,7 +39,7 @@ export interface EndOfDayCleanupOptions {
   appointmentCompletionStatus?: 'no-show' | 'cancelled' | 'completed';
 }
 
-const OPEN_APPOINTMENT_STATUSES = ['pending', 'scheduled', 'confirmed', 'rescheduled'];
+const OPEN_APPOINTMENT_STATUSES: string[] = ACTIVE_STATUSES;
 const MAX_APPOINTMENTS = 2000;
 
 async function cleanupTenant(
@@ -55,7 +55,7 @@ async function cleanupTenant(
 
   const now = new Date();
   const tz = tenant.timezone;
-  const tenantId = tenant.tenantObjectId;
+  const tenantId = tenant.tenantId;
 
   let rangeStart: Date;
   let rangeEnd: Date;
@@ -69,25 +69,10 @@ async function cleanupTenant(
 
   // 1. Queue entries
   try {
-    const base = { tenantId, queuedAt: { $gte: rangeStart, $lte: rangeEnd } };
     const waitingStatus = options.queueCompletionStatus === 'completed' ? 'completed' : 'cancelled';
-
-    const [inProgress, notHere, waiting] = await Promise.all([
-      Queue.updateMany(
-        { ...base, status: { $in: ['in-progress', 'away'] }, awayReason: { $ne: 'missed' } },
-        { $set: { status: 'completed', completedAt: now, completionNotes: 'Auto-closed by end-of-day cleanup' } }
-      ),
-      Queue.updateMany(
-        { ...base, status: 'away', awayReason: 'missed' },
-        { $set: { status: 'no-show', completionNotes: 'Auto-closed by end-of-day cleanup (did not come back)' } }
-      ),
-      Queue.updateMany(
-        { ...base, status: 'waiting' },
-        { $set: { status: waitingStatus, completionNotes: 'Auto-closed by end-of-day cleanup (not seen)' } }
-      ),
-    ]);
-    result.queues.matched = [inProgress, notHere, waiting].reduce((sum, r) => sum + (r.matchedCount ?? 0), 0);
-    result.queues.updated = [inProgress, notHere, waiting].reduce((sum, r) => sum + (r.modifiedCount ?? 0), 0);
+    const counts = await closeQueueDay(tenantId, { start: rangeStart, end: rangeEnd }, waitingStatus, now);
+    result.queues.matched = counts.reduce((sum, n) => sum + n, 0);
+    result.queues.updated = result.queues.matched;
   } catch (err: unknown) {
     const msg = errorMessage(err);
     console.error('[EndOfDayCleanup] Queue cleanup error:', msg);
@@ -97,41 +82,31 @@ async function cleanupTenant(
   // 2. Appointments whose time has passed and were never closed
   try {
     const unattendedStatus = options.appointmentCompletionStatus ?? 'no-show';
-    const appointments = await Appointment.find({
-      tenantId,
-      status: { $in: OPEN_APPOINTMENT_STATUSES },
-      $or: [
-        { appointmentDate: { $gte: rangeStart, $lte: rangeEnd } },
-        { scheduledAt: { $gte: rangeStart, $lte: rangeEnd } },
-      ],
-    })
-      .select('_id patient appointmentDate appointmentTime scheduledAt duration')
-      .limit(MAX_APPOINTMENTS)
-      .lean();
+    const appointments = await openAppointmentsInRange(tenantId, { start: rangeStart, end: rangeEnd }, ACTIVE_STATUSES, MAX_APPOINTMENTS);
 
-    for (const appt of appointments as any[]) {
+    for (const appt of appointments) {
       try {
         const startsAt: Date = appt.scheduledAt
           ? new Date(appt.scheduledAt)
-          : combineDateAndTimeInTz(appt.appointmentDate, appt.appointmentTime || '23:59', tz);
+          : combineDateAndTimeInTz(appt.appointmentDate!, appt.appointmentTime || '23:59', tz);
         const endsAt = new Date(startsAt.getTime() + (appt.duration || 30) * 60 * 1000);
         if (endsAt > now) continue;
         result.appointments.matched++;
 
         const { start, end } = dayRangeInTz(startsAt, tz);
         const [servedInQueue, visit] = await Promise.all([
-          Queue.exists({ tenantId, appointment: appt._id, status: { $in: ['completed', 'in-progress'] } }),
-          Visit.exists({ tenantId, patient: appt.patient, date: { $gte: start, $lte: end } }),
+          appointmentServedInQueue(tenantId, appt.id),
+          hadVisitBetween(tenantId, appt.patientId, start, end),
         ]);
         const status = servedInQueue || visit ? 'completed' : unattendedStatus;
 
-        const res = await Appointment.updateOne(
-          { _id: appt._id, tenantId, status: { $in: OPEN_APPOINTMENT_STATUSES } },
-          { $set: { status } }
-        );
-        result.appointments.updated += res.modifiedCount ?? 0;
+        const previous = await setAppointmentStatusIf(tenantId, appt.id, ACTIVE_STATUSES, status);
+        if (previous) {
+          result.appointments.updated += 1;
+          appointmentStatusWebhook([{ id: appt.id, previous }]);
+        }
       } catch (err) {
-        result.errors.push(`Appointment ${appt._id}: ${errorMessage(err)}`);
+        result.errors.push(`Appointment ${appt.id}: ${errorMessage(err)}`);
       }
     }
   } catch (err: unknown) {
@@ -149,8 +124,6 @@ async function cleanupTenant(
 export async function runEndOfDayCleanup(
   options: EndOfDayCleanupOptions = {}
 ): Promise<EndOfDayCleanupResult> {
-  await connectDB();
-
   const total: EndOfDayCleanupResult = {
     queues: { matched: 0, updated: 0, statuses: ['waiting', 'in-progress', 'away'] },
     appointments: { matched: 0, updated: 0, statuses: OPEN_APPOINTMENT_STATUSES },

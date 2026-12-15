@@ -1,10 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { newId } from '@/lib/db/ids';
 import { NextRequest } from 'next/server';
-import { Types } from 'mongoose';
 
 vi.mock('next/server', async (orig) => ({ ...(await orig<typeof import('next/server')>()), after: (fn: () => unknown) => fn() }));
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), info: vi.fn(), warn: vi.fn() } }));
 vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
 vi.mock('@/lib/middleware/rate-limit', () => ({
@@ -12,8 +11,6 @@ vi.mock('@/lib/middleware/rate-limit', () => ({
   applyAuthRateLimits: vi.fn().mockResolvedValue(null),
   rateLimiters: { public: {}, auth: {}, authAccount: {}, emcrClaimDaily: {}, otpRequest: {} },
 }));
-vi.mock('@/models/Patient', () => ({ default: {} }));
-vi.mock('@/models/MobileDevice', () => ({ default: {} }));
 vi.mock('@/app/lib/refresh-tokens', () => ({}));
 vi.mock('@/lib/emcr/invite', () => ({
   issueInvite: vi.fn().mockResolvedValue({ code: 'ABCD2345', expiresAt: new Date('2026-11-12') }),
@@ -41,10 +38,10 @@ import { POST as issue } from '@/app/api/patients/self-qr/issue/route';
 import { POST as revoke } from '@/app/api/patients/self-qr/revoke/route';
 
 const PHONE = '+639171234567';
-const DOCTOR = new Types.ObjectId().toString();
-const TENANT = new Types.ObjectId();
+const DOCTOR = newId().toString();
+const TENANT = newId();
 const record = {
-  _id: new Types.ObjectId(),
+  _id: newId(),
   firstName: 'Ana',
   lastName: 'Santos',
   phone: '09171234567',
@@ -88,7 +85,7 @@ describe('POST /api/patients/self-qr/issue', () => {
 
   it('gives one generic error for any wrong answer', async () => {
     const res = await issue(
-      req('/api/patients/self-qr/issue', { ticket: ticket(), patientId: String(record._id), kind: 'login', answers: { ...answers, doctorId: new Types.ObjectId().toString() } })
+      req('/api/patients/self-qr/issue', { ticket: ticket(), patientId: String(record._id), kind: 'login', answers: { ...answers, doctorId: newId().toString() } })
     );
     expect(res.status).toBe(400);
     expect((await res.json()).code).toBe('NO_MATCH');

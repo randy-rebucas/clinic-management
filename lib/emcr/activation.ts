@@ -10,6 +10,7 @@ import {
   getVoucherBatch,
   releaseActivationCode,
 } from '@/lib/data/emcr-vouchers';
+import { voucherPurchaseTerms } from '@/lib/data/voucher-purchases';
 import { deriveKey, type PatientSessionPayload } from '@/app/lib/dal';
 import { decryptData, encryptData } from '@/lib/encryption';
 import { findAccountForSession, type EmcrAccountLean } from '@/lib/emcr/account';
@@ -18,13 +19,16 @@ import { findAccountForSession, type EmcrAccountLean } from '@/lib/emcr/account'
  * eMCR activation, paid in cash: the patient buys a printed voucher (₱80) at a clinic counter and
  * types its code in the app. Each code gives one year, renewals stack on the current expiry.
  * The clinic bought the codes up front at the wholesale price (₱60, its 25% commission is the
- * difference), so no money moves through the app.
+ * difference), so no money moves through the app. A patient can also buy a code on the website
+ * (/voucher, paid through PayMongo: lib/emcr/voucher-purchase.ts); it redeems the same way.
  */
 
 export const VOUCHER_FACE_VALUE = 80;
 export const VOUCHER_WHOLESALE_PRICE = 60;
 export const ACTIVATION_DAYS = 365;
 export const MAX_BATCH_QUANTITY = 1000;
+/** "Voucher from …" for a code bought online at /voucher. */
+export const ONLINE_SELLER = 'MyClinicSoft (online)';
 
 /** No look-alikes (0/O, 1/I/L). 31^12 ≈ 7.9e17 codes. */
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -133,7 +137,15 @@ export async function redeemActivationCode(accountId: unknown, input: unknown, n
   if (!row || row.status === 'void') return { ok: false, reason: 'invalid' };
   if (row.status === 'redeemed') return { ok: false, reason: 'used' };
 
-  const batch = await getVoucherBatch(row.batchId);
+  // A code bought online has no batch: its row exists only once PayMongo confirmed the payment.
+  type BatchTerms = { id?: string; status: string; plan?: EmcrPlan | null; days: number; clinicName: string };
+  let batch: BatchTerms | null = null;
+  if (row.batchId) {
+    batch = await getVoucherBatch(row.batchId);
+  } else if (row.purchaseId) {
+    const purchase = await voucherPurchaseTerms(row.purchaseId);
+    batch = purchase ? { status: purchase.status, plan: 'basic', days: purchase.days, clinicName: ONLINE_SELLER } : null;
+  }
   if (!batch || batch.status === 'void') return { ok: false, reason: 'invalid' };
   if (batch.status !== 'paid') return { ok: false, reason: 'not_paid' };
 
@@ -143,7 +155,16 @@ export async function redeemActivationCode(accountId: unknown, input: unknown, n
   const days = batch.days || ACTIVATION_DAYS;
   const updated = await extendEmcrActivation(
     account,
-    { plan, days, entry: { source: 'code', ref: row.id, batchId: batch.id, tenantId: row.tenantId } },
+    {
+      plan,
+      days,
+      entry: {
+        source: 'code',
+        ref: row.id,
+        ...(batch.id ? { batchId: batch.id } : {}),
+        ...(row.tenantId ? { tenantId: row.tenantId } : {}),
+      },
+    },
     now
   );
 

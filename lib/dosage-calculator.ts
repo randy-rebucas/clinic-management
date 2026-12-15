@@ -1,4 +1,4 @@
-import { IMedicine } from '@/models/Medicine';
+import { IMedicine } from '@/lib/domain/Medicine';
 
 export interface PatientInfo {
   age?: number; // in years

@@ -1,16 +1,14 @@
 import 'server-only';
 import { NextRequest, NextResponse } from 'next/server';
 import bcrypt from 'bcryptjs';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import User from '@/models/User';
-import Role from '@/models/Role';
+import { findRepUserForSignIn, getRepUser, repProfileOfUser, touchRepLogin, type RepRow, type RepUser } from '@/lib/data/reps';
 import { sanitizeEmail } from '@/app/lib/security';
 import { issueSessionToken, SESSION_TTL_SECONDS } from '@/app/lib/dal';
 import { issueRefreshToken, REFRESH_TOKEN_TTL_SECONDS } from '@/app/lib/refresh-tokens';
 import { getTenantContext } from '@/lib/tenant';
 import { createAuditLog } from '@/lib/audit';
 import { applyAuthRateLimits, getClientIp, rateLimiters, resetRateLimit } from '@/lib/middleware/rate-limit';
+import { readJson } from '@/lib/api/validate';
 
 const INVALID_CREDENTIALS = 'Invalid email or password.';
 
@@ -18,7 +16,7 @@ const INVALID_CREDENTIALS = 'Invalid email or password.';
 export const MEDREP_DEACTIVATED = 'MEDREP_DEACTIVATED';
 export const DEACTIVATED_MESSAGE = 'Your account has been deactivated. Contact support.';
 
-export function isRepDeactivated(medicalRep: { isActivated?: boolean; status?: string } | null | undefined): boolean {
+export function isRepDeactivated(medicalRep: { isActivated?: boolean | null; status?: string | null } | null | undefined): boolean {
 	return !!medicalRep?.isActivated && medicalRep.status !== 'active';
 }
 
@@ -34,7 +32,7 @@ function getDummyHash(): string {
  */
 export async function auditRepSignIn(
 	request: NextRequest,
-	user: any,
+	user: { _id?: unknown; email?: string; tenantId?: string | null } | null | undefined,
 	email: string,
 	tenantId: string | null,
 	success: boolean,
@@ -42,7 +40,7 @@ export async function auditRepSignIn(
 ) {
 	try {
 		await createAuditLog({
-			userId: user?._id?.toString(),
+			userId: user?._id ? String(user._id) : undefined,
 			userEmail: user?.email ?? email.slice(0, 254),
 			userRole: 'medical-representative',
 			tenantId: tenantId ?? user?.tenantId ?? undefined,
@@ -62,8 +60,8 @@ export async function auditRepSignIn(
 }
 
 export type RepCredentials = {
-	user: any;
-	medicalRep: any;
+	user: RepUser;
+	medicalRep: RepRow & { _id: string };
 	roleId?: string;
 	tenantId: string | null;
 	email: string;
@@ -84,7 +82,7 @@ export async function verifyRepCredentials(
 
 	let body: { email?: unknown; password?: unknown };
 	try {
-		body = await request.json();
+		body = await readJson(request);
 	} catch {
 		return fail('Invalid request body. Expected JSON.', 400);
 	}
@@ -100,38 +98,22 @@ export async function verifyRepCredentials(
 	const limited = await applyAuthRateLimits(request, accountKey);
 	if (limited) return { ok: false, response: limited };
 
-	await connectDB();
-
 	// Scope the user lookup to the current tenant to prevent cross-tenant auth
 	const tenantContext = await getTenantContext();
 	const tenantId = tenantContext.tenantId;
-	const userQuery: Record<string, unknown> = { email: sanitizedEmail };
-	if (tenantId) userQuery.tenantId = tenantId;
-
-	const user = await User.findOne(userQuery).select('+password').populate('role');
+	const found = await findRepUserForSignIn(sanitizedEmail, tenantId);
 
 	// Verify the password before revealing anything about the account
-	const passwordMatch = await bcrypt.compare(password, user?.password || getDummyHash());
-	if (!user || !user.password || !passwordMatch) {
+	const passwordMatch = await bcrypt.compare(password, found?.password || getDummyHash());
+	if (!found || !found.password || !passwordMatch) {
 		// Not awaited: the response time must not reveal whether the account exists.
-		void auditRepSignIn(request, user, sanitizedEmail, tenantId, false, user ? 'Wrong password' : 'No account with this email');
+		void auditRepSignIn(request, found, sanitizedEmail, tenantId, false, found ? 'Wrong password' : 'No account with this email');
 		return fail(INVALID_CREDENTIALS, 401);
 	}
+	const { password: _password, ...user } = found;
+	const roleId = user.roleId;
 
-	const roleNameFromPopulate = typeof user.role === 'object' && user.role && 'name' in user.role
-		? (user.role as any).name
-		: undefined;
-	const roleId = typeof user.role === 'object' && user.role && '_id' in user.role
-		? (user.role as any)._id?.toString()
-		: user.role?.toString();
-
-	let roleName = roleNameFromPopulate;
-	if (!roleName && roleId) {
-		const role = await Role.findById(roleId).select('name').lean<{ name?: string } | null>();
-		roleName = role?.name;
-	}
-
-	if (roleName !== 'medical-representative') {
+	if (user.roleName !== 'medical-representative') {
 		await auditRepSignIn(request, user, sanitizedEmail, tenantId, false, 'Not a medical representative account');
 		return fail(INVALID_CREDENTIALS, 401);
 	}
@@ -146,14 +128,13 @@ export async function verifyRepCredentials(
 		return fail('Your account is not active. Please contact support.', 403, { code: 'USER_INACTIVE' });
 	}
 
-	const medicalRep = user.medicalRepresentativeProfile
-		? await MedicalRepresentative.findById(user.medicalRepresentativeProfile)
-		: await MedicalRepresentative.findOne({ email: sanitizedEmail });
+	const profile = await repProfileOfUser({ email: sanitizedEmail, medicalRepresentativeProfile: user.medicalRepresentativeProfile });
 
-	if (!medicalRep) {
+	if (!profile) {
 		return fail('Medical representative profile not found.', 404);
 	}
 
+	const medicalRep = { ...profile, _id: profile.id };
 	if (isRepDeactivated(medicalRep)) {
 		await auditRepSignIn(request, user, sanitizedEmail, tenantId, false, 'Representative profile deactivated');
 		return fail(DEACTIVATED_MESSAGE, 403, { code: MEDREP_DEACTIVATED });
@@ -170,10 +151,7 @@ export async function verifyRepCredentials(
 
 /** Record a completed sign-in: last-login timestamps and the audit entry. */
 export async function recordRepSignIn(request: NextRequest, creds: RepCredentials) {
-	await Promise.all([
-		MedicalRepresentative.updateOne({ _id: creds.medicalRep._id }, { lastLogin: new Date() }),
-		User.updateOne({ _id: creds.user._id }, { lastLogin: new Date() }),
-	]);
+	await touchRepLogin(creds.medicalRep._id, creds.user._id);
 	await auditRepSignIn(request, creds.user, creds.email, creds.tenantId, true);
 }
 
@@ -193,17 +171,17 @@ export async function repTokenResponse(request: NextRequest, creds: RepCredentia
  * The app's token pair for a rep: a session JWT (Bearer) plus a refresh token in `family`
  * (a new chain when omitted). Both are tied to the user's current sessionVersion.
  */
-export async function issueRepAppTokens(user: any, roleId?: string, family?: string) {
+export async function issueRepAppTokens(user: Pick<RepUser, '_id' | 'email' | 'sessionVersion'>, roleId?: string, family?: string) {
 	const sessionVersion = user.sessionVersion ?? 0;
 	const { token } = await issueSessionToken(
-		user._id.toString(),
+		String(user._id),
 		user.email,
 		'medical-representative',
 		roleId,
 		undefined,
 		sessionVersion
 	);
-	const refreshToken = await issueRefreshToken('user', user._id, sessionVersion, family);
+	const refreshToken = await issueRefreshToken('user', String(user._id), sessionVersion, family);
 	return {
 		token,
 		tokenType: 'Bearer' as const,
@@ -220,22 +198,18 @@ export async function issueRepAppTokens(user: any, roleId?: string, family?: str
  */
 export async function loadActiveRep(
 	userId: string
-): Promise<{ ok: true; user: any; roleId?: string } | { ok: false; deactivated: boolean }> {
-	await connectDB();
-	const user = await User.findById(userId).populate('role');
-	const role = user?.role as any;
-	if (!user || user.status !== 'active' || role?.name !== 'medical-representative') return { ok: false, deactivated: false };
-	const medicalRep = user.medicalRepresentativeProfile
-		? await MedicalRepresentative.findById(user.medicalRepresentativeProfile).select('isActivated status').lean<any>()
-		: await MedicalRepresentative.findOne({ email: user.email }).select('isActivated status').lean<any>();
+): Promise<{ ok: true; user: RepUser; roleId?: string } | { ok: false; deactivated: boolean }> {
+	const user = await getRepUser(userId);
+	if (!user || user.status !== 'active' || user.roleName !== 'medical-representative') return { ok: false, deactivated: false };
+	const medicalRep = await repProfileOfUser(user);
 	if (!medicalRep?.isActivated || medicalRep.status !== 'active') return { ok: false, deactivated: isRepDeactivated(medicalRep) };
-	return { ok: true, user, roleId: role?._id?.toString() };
+	return { ok: true, user, roleId: user.roleId };
 }
 
 /** The rep summary returned on sign-in. */
-export function repSummary(medicalRep: any) {
+export function repSummary(medicalRep: { _id?: unknown; id?: string; firstName: string; lastName: string; company?: string | null; email: string }) {
 	return {
-		id: medicalRep._id,
+		id: String(medicalRep._id ?? medicalRep.id),
 		name: `${medicalRep.firstName} ${medicalRep.lastName}`.trim(),
 		company: medicalRep.company,
 		email: medicalRep.email,

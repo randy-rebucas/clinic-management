@@ -6,6 +6,7 @@ import { getOwnProfile, loadAccountRow, saveOwnProfile } from '@/lib/data/accoun
 import { createAuditLog } from '@/lib/audit';
 import { getClientIp } from '@/lib/middleware/rate-limit';
 import { loadAccount, profileFieldOf, profilePhoneRequired } from '@/lib/account';
+import { readJson } from '@/lib/api/validate';
 
 const ProfileInput = z.object({
   firstName: z.string().trim().min(1, 'Enter your first name.').max(60, 'Keep it under 60 characters.'),
@@ -41,7 +42,7 @@ export async function PUT(request: NextRequest) {
 
   let body: unknown;
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request format' }, { status: 400 });
   }

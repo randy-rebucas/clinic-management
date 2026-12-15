@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { getRepUser, repProfileOfUser } from '@/lib/data/reps';
 import { verifyPending2faToken } from '@/app/lib/dal';
 import { verifyUserTotp } from '@/app/api/auth/2fa/totp';
 import { applyAuthRateLimits } from '@/lib/middleware/rate-limit';
 import { auditRepSignIn, repTokenResponse, isRepDeactivated, MEDREP_DEACTIVATED, DEACTIVATED_MESSAGE } from '../../_lib/rep-login';
+import { readJson } from '@/lib/api/validate';
 
 const EXPIRED = 'Your sign-in attempt expired. Please sign in again.';
 
@@ -20,7 +19,7 @@ const EXPIRED = 'Your sign-in attempt expired. Please sign in again.';
 export async function POST(request: NextRequest) {
   let body: { pendingToken?: unknown; code?: unknown };
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request body. Expected JSON.' }, { status: 400 });
   }
@@ -42,16 +41,13 @@ export async function POST(request: NextRequest) {
   if (limited) return limited;
 
   try {
-    await connectDB();
-    const user = await User.findById(pending.userId).populate('role');
-    const roleName = (user?.role as any)?.name;
-    if (!user || user.status !== 'active' || !user.totpEnabled || roleName !== 'medical-representative') {
+    const user = await getRepUser(pending.userId);
+    if (!user || user.status !== 'active' || !user.totpEnabled || user.roleName !== 'medical-representative') {
       return NextResponse.json({ success: false, error: EXPIRED, code: 'PENDING_2FA_EXPIRED' }, { status: 401 });
     }
 
-    const medicalRep = user.medicalRepresentativeProfile
-      ? await MedicalRepresentative.findById(user.medicalRepresentativeProfile)
-      : await MedicalRepresentative.findOne({ email: user.email });
+    const profile = await repProfileOfUser(user);
+    const medicalRep = profile ? { ...profile, _id: profile.id } : null;
     if (isRepDeactivated(medicalRep)) {
       return NextResponse.json({ success: false, error: DEACTIVATED_MESSAGE, code: MEDREP_DEACTIVATED }, { status: 403 });
     }
@@ -62,7 +58,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (!(await verifyUserTotp(user._id.toString(), code))) {
+    if (!(await verifyUserTotp(user._id, code))) {
       await auditRepSignIn(request, user, user.email, pending.tenantId ?? null, false, 'Wrong two-step code');
       return NextResponse.json(
         { success: false, error: 'Invalid or already used code. Please try again.' },
@@ -73,7 +69,7 @@ export async function POST(request: NextRequest) {
     return await repTokenResponse(request, {
       user,
       medicalRep,
-      roleId: (user.role as any)?._id?.toString(),
+      roleId: user.roleId,
       tenantId: pending.tenantId ?? null,
       email: user.email,
     });

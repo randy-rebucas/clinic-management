@@ -1,12 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Invoice from '@/models/Invoice';
+import { isHexId } from '@/lib/db/ids';
+import { apiInvoices, type InvoiceStatus } from '@/lib/data/invoices';
 import { requireApiKey, isApiError, apiError, pageParams, pageOf } from '@/lib/api-keys';
 import { serializeInvoice } from '@/lib/public-api';
 
 const STATUSES = ['unpaid', 'partial', 'paid', 'refunded'];
-const INVOICE_FIELDS = 'invoiceNumber patient visit status subtotal total totalPaid outstandingBalance items createdAt updatedAt';
 
 /** GET /api/v1/invoices — newest first. Query: limit, cursor, status, patient_id, updated_since. */
 export async function GET(request: NextRequest) {
@@ -16,26 +14,25 @@ export async function GET(request: NextRequest) {
   if (page instanceof NextResponse) return page;
 
   const sp = request.nextUrl.searchParams;
-  const filter: Record<string, unknown> = { tenantId: ctx.tenantObjectId };
-  if (page.after) filter._id = { $lt: page.after };
+  const filter: Parameters<typeof apiInvoices>[1] = { limit: page.limit + 1 };
+  if (page.after) filter.beforeId = String(page.after);
   const status = sp.get('status');
   if (status) {
     if (!STATUSES.includes(status)) return apiError(400, 'invalid_parameter', `status must be one of ${STATUSES.join(', ')}.`);
-    filter.status = status;
+    filter.status = status as InvoiceStatus;
   }
   const patientId = sp.get('patient_id');
   if (patientId) {
-    if (!Types.ObjectId.isValid(patientId)) return apiError(400, 'invalid_parameter', 'patient_id is not a valid id.');
-    filter.patient = new Types.ObjectId(patientId);
+    if (!isHexId(patientId.toLowerCase())) return apiError(400, 'invalid_parameter', 'patient_id is not a valid id.');
+    filter.patientId = patientId;
   }
   const since = sp.get('updated_since');
   if (since) {
     const d = new Date(since);
     if (Number.isNaN(d.getTime())) return apiError(400, 'invalid_parameter', 'updated_since must be an ISO 8601 date.');
-    filter.updatedAt = { $gte: d };
+    filter.updatedSince = d;
   }
 
-  await connectDB();
-  const rows = await Invoice.find(filter).select(INVOICE_FIELDS).sort({ _id: -1 }).limit(page.limit + 1).lean<any[]>();
+  const rows = await apiInvoices(ctx.tenantId, filter);
   return NextResponse.json(pageOf(rows.map(serializeInvoice), page.limit));
 }

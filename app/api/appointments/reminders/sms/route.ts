@@ -6,6 +6,7 @@ import { requireTenantSession, isTenantSessionError, isValidId, notFound } from 
 import { normalizePhone } from '@/lib/phone';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { formatInTz } from '@/lib/tz';
+import { readJson } from '@/lib/api/validate';
 
 // Send SMS reminder for a specific appointment
 export async function POST(request: NextRequest) {
@@ -16,7 +17,7 @@ export async function POST(request: NextRequest) {
   if (permissionCheck) return permissionCheck;
 
   try {
-    const body = await request.json().catch(() => ({}));
+    const body = await readJson(request).catch(() => ({}));
     const appointmentId = body?.appointmentId;
 
     if (!isValidId(appointmentId)) {

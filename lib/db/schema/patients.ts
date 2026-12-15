@@ -16,7 +16,7 @@ import {
 import { idPk, idRef } from '../ids';
 import { timestamps } from './core';
 import { tenants, users } from './tenancy';
-import type { PushCategory } from '@/models/MobileDevice';
+import type { PushCategory } from '@/lib/push-categories';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import { appointments, visits } from './clinical';
 import { doctors } from './tenancy';
@@ -633,10 +633,11 @@ export const activationCodes = pgTable(
     codeHash: text('code_hash').notNull(),
     codeEncrypted: text('code_encrypted').notNull(), // select:false
     last4: text('last4').notNull(),
-    batchId: idRef('batch_id')
-      .notNull()
-      .references(() => voucherBatches.id),
-    tenantId: idRef('tenant_id').notNull().references(() => tenants.id),
+    // A clinic voucher has a batch and a clinic; one bought online (/voucher) has neither and
+    // points at its purchase instead (activation_codes_owner_chk).
+    batchId: idRef('batch_id').references(() => voucherBatches.id),
+    tenantId: idRef('tenant_id').references(() => tenants.id),
+    purchaseId: idRef('purchase_id').references((): AnyPgColumn => voucherPurchases.id),
     status: text('status', { enum: ['unsold', 'redeemed', 'void'] }).notNull().default('unsold'),
     redeemedById: idRef('redeemed_by_id').references(() => emcrAccounts.id), // Mongoose field: redeemedBy
     redeemedAt: timestamp('redeemed_at', { withTimezone: true }),
@@ -647,7 +648,47 @@ export const activationCodes = pgTable(
     uniqueIndex('activation_codes_code_hash_uq').on(t.codeHash),
     index('activation_codes_tenant_idx').on(t.tenantId),
     index('activation_codes_batch_status_idx').on(t.batchId, t.status),
+    // Online codes, for the platform's online-voucher page.
+    index('activation_codes_purchase_idx').on(t.purchaseId).where(sql`${t.purchaseId} is not null`),
     check('activation_codes_status_chk', sql`${t.status} in ('unsold', 'redeemed', 'void')`),
+    check(
+      'activation_codes_owner_chk',
+      sql`(${t.batchId} is not null and ${t.tenantId} is not null) or ${t.purchaseId} is not null`
+    ),
+  ]
+);
+
+// voucher_purchases (models/VoucherPurchase.ts): one eMCR voucher bought online on /voucher,
+// paid through the platform's PayMongo account. The code is drawn when the purchase starts and
+// becomes redeemable (its activation_codes row is written) when the payment lands. `token` is
+// the secret in the buyer's return link. Unpaid rows older than 30 days are deleted by the
+// notification-cleanup cron (Mongo had a partial TTL index); paid rows are the sales record.
+export const voucherPurchases = pgTable(
+  'voucher_purchases',
+  {
+    id: idPk(),
+    token: text('token').notNull(),
+    email: text('email').notNull(), // trimmed, lowercased
+    amount: numeric('amount', { precision: 12, scale: 2, mode: 'number' }).notNull(),
+    days: integer('days').notNull(),
+    status: text('status', { enum: ['pending', 'paid'] }).notNull().default('pending'),
+    codeEncrypted: text('code_encrypted').notNull(), // select:false
+    checkoutSessionId: text('checkout_session_id'),
+    paymentId: text('payment_id'),
+    paidAmount: numeric('paid_amount', { precision: 12, scale: 2, mode: 'number' }),
+    paidAt: timestamp('paid_at', { withTimezone: true }),
+    activationCodeId: idRef('activation_code_id').references((): AnyPgColumn => activationCodes.id),
+    emailedAt: timestamp('emailed_at', { withTimezone: true }),
+    ...timestamps,
+  },
+  (t) => [
+    uniqueIndex('voucher_purchases_token_uq').on(t.token),
+    index('voucher_purchases_status_created_idx').on(t.status, t.createdAt.desc()),
+    index('voucher_purchases_email_created_idx').on(t.email, t.createdAt.desc()),
+    index('voucher_purchases_status_paid_idx').on(t.status, t.paidAt),
+    check('voucher_purchases_status_chk', sql`${t.status} in ('pending', 'paid')`),
+    check('voucher_purchases_amount_chk', sql`${t.amount} >= 0`),
+    check('voucher_purchases_days_chk', sql`${t.days} >= 1`),
   ]
 );
 

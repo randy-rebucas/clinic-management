@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Product from '@/models/Product';
+import { deleteRepProduct, getRepProduct, repProductExpiry, updateRepProduct } from '@/lib/data/rep-field';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { requireRepSession, isRepSessionError } from '../../_lib/rep-session';
@@ -40,9 +39,7 @@ export async function GET(
     const { id: productId } = await params;
     if (!isValidId(productId)) return notFound('Product');
 
-    await connectDB();
-
-    const product = await Product.findOne({ ...rep.ownerFilter, _id: productId }).lean();
+    const product = await getRepProduct(rep.owner, productId);
     if (!product) return notFound('Product');
 
     return NextResponse.json({ success: true, data: product });
@@ -74,43 +71,25 @@ export async function PUT(
     if (isValidationError(parsed)) return parsed;
     const body = parsed.data;
 
-    await connectDB();
-
     // A new expiry date gets a fresh "expires soon" alert.
-    const current = await Product.findOne({ ...rep.ownerFilter, _id: productId })
-      .select('expiryDate')
-      .lean<{ expiryDate?: Date } | null>();
+    const current = await repProductExpiry(rep.owner, productId);
     if (!current) return notFound('Product');
     const expiryChanged = current.expiryDate?.getTime() !== body.expiryDate.getTime();
 
-    // PUT takes the full object: an empty dosage or strength clears it (Mongoose drops undefined
-    // from $set, which would keep the old value).
-    const unset: Record<string, 1> = {
-      ...(expiryChanged ? { expiryAlertSentAt: 1 } : {}),
-      ...(body.packSize === null ? { packSize: 1 } : {}),
-      ...(body.dosage === undefined ? { dosage: 1 } : {}),
-      ...(body.strength === undefined ? { strength: 1 } : {}),
-    };
-
-    const updatedProduct = await Product.findOneAndUpdate(
-      { ...rep.ownerFilter, _id: productId },
-      {
-        ...(Object.keys(unset).length ? { $unset: unset } : {}),
-        $set: {
-          ...(body.packSize ? { packSize: body.packSize } : {}),
-          ...(body.dosage !== undefined ? { dosage: body.dosage } : {}),
-          ...(body.strength !== undefined ? { strength: body.strength } : {}),
-          name: body.name,
-          category: body.category,
-          manufacturer: body.manufacturer,
-          description: body.description,
-          packaging: body.packaging,
-          expiryDate: body.expiryDate,
-          status: body.status || 'active',
-        },
-      },
-      { new: true, runValidators: true }
-    ).lean();
+    // PUT takes the full object: an empty dosage or strength clears it, null packSize clears it.
+    const updatedProduct = await updateRepProduct(rep.owner, productId, {
+      ...(expiryChanged ? { expiryAlertSentAt: null } : {}),
+      ...(body.packSize === null ? { packSize: null } : body.packSize ? { packSize: body.packSize } : {}),
+      dosage: body.dosage ?? null,
+      strength: body.strength ?? null,
+      name: body.name,
+      category: body.category,
+      manufacturer: body.manufacturer,
+      description: body.description,
+      packaging: body.packaging,
+      expiryDate: body.expiryDate,
+      status: body.status || 'active',
+    });
 
     if (!updatedProduct) return notFound('Product');
 
@@ -143,14 +122,18 @@ export async function DELETE(
     const { id: productId } = await params;
     if (!isValidId(productId)) return notFound('Product');
 
-    await connectDB();
-
-    const deletedProduct = await Product.findOneAndDelete({
-      ...rep.ownerFilter,
-      _id: productId,
-    }).lean();
-
-    if (!deletedProduct) return notFound('Product');
+    const outcome = await deleteRepProduct(rep.owner, productId);
+    if (outcome === 'missing') return notFound('Product');
+    if (outcome === 'in-deliveries') {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'This product is on delivery records, so it can’t be deleted. Mark it inactive instead.',
+          code: 'PRODUCT_IN_DELIVERIES',
+        },
+        { status: 409 }
+      );
+    }
 
     return NextResponse.json({
       success: true,

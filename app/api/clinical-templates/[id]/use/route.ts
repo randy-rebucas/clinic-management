@@ -1,6 +1,5 @@
 import { NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import ClinicalTemplate from '@/models/ClinicalTemplate';
+import { noteTemplateUse } from '@/lib/data/clinical-templates';
 import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 
 /**
@@ -10,15 +9,11 @@ import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api
 export async function POST(_request: Request, { params }: { params: Promise<{ id: string }> }) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const { id } = await params;
   if (!isValidId(id)) return NextResponse.json({ success: true });
 
-  await connectDB();
-  await ClinicalTemplate.updateOne(
-    { _id: id, tenantId: tenantObjectId, $or: [{ ownerId: session.userId }, { shared: true }] },
-    { $inc: { usageCount: 1 }, $set: { lastUsedAt: new Date() } }
-  );
+  await noteTemplateUse(tenantId, id, session.userId);
   return NextResponse.json({ success: true });
 }

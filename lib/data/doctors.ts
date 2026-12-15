@@ -469,3 +469,29 @@ export async function getSignerByUser(
   if (!row) return null;
   return { name: row.name, doctor: row.doctorId ? await getSignerDoctor(tenantId, row.doctorId, db) : null };
 }
+
+/**
+ * The doctor behind a calendar feed link: their name and clinic, and their login's session
+ * version and status (the feed token is bound to them). Null when either is missing.
+ */
+export async function calendarFeedOwner(
+  doctorId: string,
+  db: DbOrTx = getDb()
+): Promise<{ firstName: string; lastName: string; tenantId: string; sessionVersion: number; userStatus: string } | null> {
+  const id = doctorId.toLowerCase();
+  if (!isHexId(id)) return null;
+  const [row] = await db
+    .select({
+      firstName: doctors.firstName,
+      lastName: doctors.lastName,
+      tenantId: doctors.tenantId,
+      sessionVersion: users.sessionVersion,
+      userStatus: users.status,
+    })
+    .from(doctors)
+    .innerJoin(users, eq(users.doctorProfileId, doctors.id))
+    .where(eq(doctors.id, id))
+    .orderBy(asc(users.id))
+    .limit(1);
+  return row?.tenantId ? { ...row, tenantId: row.tenantId, sessionVersion: row.sessionVersion ?? 0 } : null;
+}

@@ -69,6 +69,8 @@ async function pgSums(): Promise<Map<string, Sums>> {
 }
 
 async function main() {
+  // Bulk work: lift the database's 30s statement timeout for this process (direct endpoint only).
+  process.env.PG_STATEMENT_TIMEOUT ??= '0';
   if (!process.env.MONGODB_URI || !process.env.DATABASE_URL) throw new Error('MONGODB_URI and DATABASE_URL must both be set.');
   await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 10_000 });
 

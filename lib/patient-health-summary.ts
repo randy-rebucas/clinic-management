@@ -1,10 +1,7 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Prescription from '@/models/Prescription';
-import Tenant from '@/models/Tenant';
-import '@/models/User';
+import { getPatientRecords } from '@/lib/data/patients';
+import { summaryPrescriptions } from '@/lib/data/patient-app-records';
+import { clinicDisplayNames } from '@/lib/data/tenants';
 
 /**
  * A patient's health summary across every clinic they are registered at: allergies, conditions,
@@ -216,7 +213,7 @@ export function splitMedications(
 // ── Loading ──────────────────────────────────────────────────────────────────
 
 type SummaryRecord = {
-  _id: Types.ObjectId;
+  _id: string;
   firstName: string;
   middleName?: string;
   lastName: string;
@@ -224,7 +221,8 @@ type SummaryRecord = {
   dateOfBirth?: Date;
   sex?: string;
   patientCode?: string;
-  tenantIds?: Types.ObjectId[];
+  active?: boolean;
+  tenantIds?: string[];
   allergies?: RawAllergy[];
   preExistingConditions?: RawCondition[];
   immunizations?: RawImmunization[];
@@ -236,46 +234,33 @@ type SummaryRecord = {
  */
 export async function buildHealthSummary(options: {
   patientId: unknown;
-  patientIds: Types.ObjectId[];
-  scope: unknown[] | null;
+  patientIds: string[];
+  scope: string[] | null;
   now?: Date;
 }): Promise<HealthSummary | null> {
   const now = options.now ?? new Date();
-  await connectDB();
 
-  const records = await Patient.find({ _id: { $in: options.patientIds }, active: { $ne: false } })
-    .select('firstName middleName lastName suffix dateOfBirth sex patientCode tenantIds allergies preExistingConditions immunizations')
-    .lean<SummaryRecord[]>();
-  const self = records.find((r) => String(r._id) === String(options.patientId)) ?? records[0];
+  const records = ((await getPatientRecords(options.patientIds)) as unknown as SummaryRecord[]).filter((r) => r.active !== false);
+  const self = records.find((r) => r._id === String(options.patientId).toLowerCase()) ?? records[0];
   if (!self) return null;
 
-  const scopeKeys = options.scope ? new Set(options.scope.map(String)) : null;
+  const scopeKeys = options.scope ? new Set(options.scope.map((id) => id.toLowerCase())) : null;
   const inScope = (tenantId: unknown) => !scopeKeys || scopeKeys.has(String(tenantId));
   const recordClinics = (r: SummaryRecord) => (r.tenantIds ?? []).filter(inScope);
   const visible = records.filter((r) => recordClinics(r).length > 0 || (!scopeKeys && !(r.tenantIds ?? []).length));
 
   const tenantIds = [...new Set(visible.flatMap(recordClinics).map(String))];
-  const tenants = tenantIds.length
-    ? await Tenant.find({ _id: { $in: tenantIds.map((id) => new Types.ObjectId(id)) } })
-        .select('name displayName')
-        .lean<{ _id: Types.ObjectId; name?: string; displayName?: string }[]>()
-    : [];
-  const nameOf = new Map(tenants.map((t) => [String(t._id), t.displayName || t.name || 'Clinic']));
+  const nameOf = await clinicDisplayNames(tenantIds);
   const clinicName = (tenantId: unknown) => (tenantId ? nameOf.get(String(tenantId)) ?? null : null);
   // A record usually belongs to one clinic; name it by its first clinic in scope.
   const recordClinic = (r: SummaryRecord) => clinicName(recordClinics(r)[0]);
 
-  const prescriptions = await Prescription.find({
-    patient: { $in: visible.map((r) => r._id) },
-    ...(scopeKeys ? { tenantId: { $in: options.scope } } : {}),
-    status: { $ne: 'cancelled' },
-    issuedAt: { $gte: new Date(now.getTime() - RECENT_MEDICATION_DAYS * DAY_MS) },
-  })
-    .select('issuedAt status tenantId medications prescribedBy')
-    .populate({ path: 'prescribedBy', select: 'name' })
-    .sort({ issuedAt: -1 })
-    .limit(200)
-    .lean<RawPrescription[]>();
+  const prescriptions: RawPrescription[] = await summaryPrescriptions(
+    visible.map((r) => r._id),
+    scopeKeys ? [...scopeKeys] : null,
+    new Date(now.getTime() - RECENT_MEDICATION_DAYS * DAY_MS),
+    200
+  );
 
   return {
     generatedAt: now.toISOString(),

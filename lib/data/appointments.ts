@@ -1,11 +1,12 @@
 import 'server-only';
 
-import { and, asc, desc, eq, gte, inArray, lt, lte, ne, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, lt, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import { getDb, type DbOrTx } from '@/lib/db';
 import { isHexId, newId } from '@/lib/db/ids';
 import { UNIQUE_VIOLATION, pgError } from '@/lib/db/errors';
 import { nextSequence, formatCode } from '@/lib/db/counters';
 import { patientInTenant } from '@/lib/db/scope';
+import { claimFree } from '@/lib/db/claims';
 import {
   appointments,
   documents,
@@ -572,4 +573,450 @@ export async function patientAtClinic(tenantId: string, patientId: string, db: D
     .where(and(eq(patientTenants.tenantId, tenantId), eq(patientTenants.patientId, lower(patientId))))
     .limit(1);
   return !!row;
+}
+
+/**
+ * Bookings since `since` that name a room (free text), grouped by the trimmed lower-case name,
+ * split into before today, today and after. For the rooms page. Cancelled ones don't count.
+ */
+export async function roomBookingCounts(
+  tenantId: string,
+  since: Date,
+  today: { start: Date; end: Date },
+  db: DbOrTx = getDb()
+): Promise<{ key: string; label: string; past: number; today: number; ahead: number }[]> {
+  const start = today.start.toISOString();
+  const end = today.end.toISOString();
+  const rows = await db
+    .select({
+      key: sql<string>`lower(btrim(${appointments.room}))`,
+      label: sql<string>`(array_agg(btrim(${appointments.room}) order by ${appointments.createdAt}, ${appointments.id}))[1]`,
+      past: sql<number>`count(*) filter (where ${appointments.appointmentDate} < ${start}::timestamptz)::int`,
+      today: sql<number>`count(*) filter (where ${appointments.appointmentDate} >= ${start}::timestamptz and ${appointments.appointmentDate} <= ${end}::timestamptz)::int`,
+      ahead: sql<number>`count(*) filter (where ${appointments.appointmentDate} > ${end}::timestamptz)::int`,
+    })
+    .from(appointments)
+    .where(
+      and(
+        eq(appointments.tenantId, tenantId),
+        gte(appointments.appointmentDate, since),
+        ne(appointments.status, 'cancelled'),
+        sql`${appointments.room} is not null and ${appointments.room} <> ''`
+      )
+    )
+    .groupBy(sql`lower(btrim(${appointments.room}))`);
+  return rows.map((r) => ({ ...r, past: Number(r.past), today: Number(r.today), ahead: Number(r.ahead) }));
+}
+
+/**
+ * Closes the patient's open appointment when their queue entry ends: the given one, else their
+ * newest open one dated within `day` (never a future one). Returns its id and previous status,
+ * for the status webhook, or null when none changed.
+ */
+export async function closeOpenAppointment(
+  tenantId: string,
+  q: { patientId: string; appointmentId?: string | null; day?: { start: Date; end: Date }; status: 'completed' | 'cancelled' | 'no-show' },
+  db: DbOrTx = getDb()
+): Promise<{ id: string; previous: AppointmentStatus } | null> {
+  if (!q.appointmentId && !q.day) return null;
+  return db.transaction(async (tx) => {
+    const [row] = await tx
+      .select({ id: appointments.id, status: appointments.status })
+      .from(appointments)
+      .where(
+        and(
+          eq(appointments.tenantId, tenantId),
+          eq(appointments.patientId, lower(q.patientId)),
+          inArray(appointments.status, ACTIVE_STATUSES),
+          q.appointmentId
+            ? eq(appointments.id, lower(q.appointmentId))
+            : or(
+                and(gte(appointments.appointmentDate, q.day!.start), lte(appointments.appointmentDate, q.day!.end)),
+                and(gte(appointments.scheduledAt, q.day!.start), lte(appointments.scheduledAt, q.day!.end))
+              )
+        )
+      )
+      .orderBy(sql`${appointments.appointmentDate} desc nulls last`, sql`${appointments.appointmentTime} desc nulls last`)
+      .limit(1)
+      .for('update');
+    if (!row) return null;
+    await tx.update(appointments).set({ status: q.status }).where(eq(appointments.id, row.id));
+    return { id: row.id, previous: row.status };
+  });
+}
+
+/**
+ * Open appointments of a clinic dated (or scheduled) within [start, end], for the end-of-day
+ * cleanup and the no-show check. `statuses` defaults to all open ones.
+ */
+export async function openAppointmentsInRange(
+  tenantId: string,
+  range: { start: Date; end: Date; endExclusive?: boolean; requireTime?: boolean },
+  statuses: AppointmentStatus[] = ACTIVE_STATUSES,
+  limit = 2000,
+  db: DbOrTx = getDb()
+): Promise<Pick<AppointmentRow, 'id' | 'patientId' | 'appointmentDate' | 'appointmentTime' | 'scheduledAt' | 'duration'>[]> {
+  const upTo = (col: typeof appointments.appointmentDate | typeof appointments.scheduledAt) => (range.endExclusive ? lt(col, range.end) : lte(col, range.end));
+  return db
+    .select({
+      id: appointments.id,
+      patientId: appointments.patientId,
+      appointmentDate: appointments.appointmentDate,
+      appointmentTime: appointments.appointmentTime,
+      scheduledAt: appointments.scheduledAt,
+      duration: appointments.duration,
+    })
+    .from(appointments)
+    .where(
+      and(
+        eq(appointments.tenantId, tenantId),
+        inArray(appointments.status, statuses),
+        or(
+          and(gte(appointments.scheduledAt, range.start), upTo(appointments.scheduledAt)),
+          and(
+            gte(appointments.appointmentDate, range.start),
+            upTo(appointments.appointmentDate),
+            range.requireTime ? sql`coalesce(${appointments.appointmentTime}, '') <> ''` : undefined
+          )
+        )
+      )
+    )
+    .orderBy(asc(appointments.id))
+    .limit(limit);
+}
+
+/** Sets the status of an appointment only while it is in `from`; returns the previous status, or null. */
+export async function setAppointmentStatusIf(
+  tenantId: string,
+  id: string,
+  from: AppointmentStatus[],
+  status: AppointmentStatus,
+  db: DbOrTx = getDb()
+): Promise<AppointmentStatus | null> {
+  return db.transaction(async (tx) => {
+    const [row] = await tx
+      .select({ id: appointments.id, status: appointments.status })
+      .from(appointments)
+      .where(and(eq(appointments.tenantId, tenantId), eq(appointments.id, lower(id)), inArray(appointments.status, from)))
+      .for('update');
+    if (!row) return null;
+    if (row.status === status) return null;
+    await tx.update(appointments).set({ status }).where(eq(appointments.id, row.id));
+    return row.status;
+  });
+}
+
+/** The doctor each of these appointments was booked with (null when none). */
+export async function bookedDoctors(
+  tenantId: string,
+  appointmentIds: (string | null | undefined)[],
+  db: DbOrTx = getDb()
+): Promise<Map<string, string | null>> {
+  const wanted = [...new Set(appointmentIds.filter((v): v is string => !!v))];
+  if (!wanted.length) return new Map();
+  const rows = await db
+    .select({ id: appointments.id, doctorId: appointments.doctorId })
+    .from(appointments)
+    .where(and(eq(appointments.tenantId, tenantId), inArray(appointments.id, wanted)));
+  return new Map(rows.map((r) => [r.id, r.doctorId]));
+}
+
+/** Time, doctor and status of the clinic's appointments dated from `since` on (scheduling hints). */
+export async function appointmentsSince(
+  tenantId: string,
+  since: Date,
+  db: DbOrTx = getDb()
+): Promise<Pick<AppointmentRow, 'appointmentDate' | 'appointmentTime' | 'doctorId' | 'status'>[]> {
+  return db
+    .select({
+      appointmentDate: appointments.appointmentDate,
+      appointmentTime: appointments.appointmentTime,
+      doctorId: appointments.doctorId,
+      status: appointments.status,
+    })
+    .from(appointments)
+    .where(and(eq(appointments.tenantId, tenantId), gte(appointments.appointmentDate, since)));
+}
+
+/**
+ * The patient page's appointments block: the newest `recent` (latest date first), the total, and
+ * the next active one from `from` on. Doctor is { _id, firstName, lastName } (null when not this
+ * clinic's); only the fields the page shows.
+ */
+export async function patientAppointmentsSummary(
+  tenantId: string,
+  patientId: string,
+  opts: { recent: number; from: Date },
+  db: DbOrTx = getDb()
+): Promise<{ items: AppointmentDoc[]; total: number; next: AppointmentDoc | null }> {
+  const mine = and(eq(appointments.tenantId, tenantId), eq(appointments.patientId, lower(patientId)));
+  const [recent, [{ total }], upcoming] = await Promise.all([
+    db
+      .select()
+      .from(appointments)
+      .where(mine)
+      .orderBy(sql`${appointments.appointmentDate} desc nulls last`, sql`${appointments.appointmentTime} desc nulls last`, desc(appointments.id))
+      .limit(opts.recent),
+    db.select({ total: sql<number>`count(*)::int` }).from(appointments).where(mine),
+    db
+      .select()
+      .from(appointments)
+      .where(and(mine, inArray(appointments.status, ACTIVE_STATUSES), gte(appointments.appointmentDate, opts.from)))
+      .orderBy(asc(appointments.appointmentDate), sql`${appointments.appointmentTime} asc nulls first`, asc(appointments.id))
+      .limit(1),
+  ]);
+  const fields = ['_id', 'appointmentCode', 'appointmentDate', 'appointmentTime', 'status', 'reason', 'doctor', 'isWalkIn'];
+  const pick = (doc: AppointmentDoc, keep: string[]) =>
+    Object.fromEntries(Object.entries(doc).filter(([k]) => keep.includes(k))) as AppointmentDoc;
+  const docs = await populateAppointments(tenantId, [...recent, ...upcoming], { doctorSpecialty: false, provider: false }, db);
+  return {
+    items: docs.slice(0, recent.length).map((d) => pick(d, fields)),
+    total,
+    next: upcoming.length ? pick(docs[recent.length], fields.filter((f) => f !== 'isWalkIn')) : null,
+  };
+}
+
+// ── Reminders ────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Active (pending, scheduled, confirmed) appointments of the clinic on [start, end], by date or
+ * scheduledAt, not yet reminded; patient (firstName lastName phone) and doctor populated.
+ */
+export async function appointmentsDueReminder(
+  tenantId: string,
+  start: Date,
+  end: Date,
+  limit: number,
+  db: DbOrTx = getDb()
+): Promise<AppointmentDoc[]> {
+  const rows = await db
+    .select()
+    .from(appointments)
+    .where(
+      and(
+        eq(appointments.tenantId, tenantId),
+        inArray(appointments.status, ['pending', 'scheduled', 'confirmed']),
+        isNull(appointments.reminderSentAt),
+        or(
+          and(gte(appointments.appointmentDate, start), lte(appointments.appointmentDate, end)),
+          and(gte(appointments.scheduledAt, start), lte(appointments.scheduledAt, end))
+        )
+      )
+    )
+    .orderBy(asc(appointments.id))
+    .limit(limit);
+  return populateAppointments(tenantId, rows, { patientFields: ['firstName', 'lastName', 'phone'], doctorSpecialty: false, provider: false }, db);
+}
+
+/** Claim the appointment's reminder before sending; false when it was sent or another run holds it. */
+export async function claimAppointmentReminder(tenantId: string, id: string, db: DbOrTx = getDb()): Promise<boolean> {
+  const rows = await db
+    .update(appointments)
+    .set({ reminderClaimedAt: new Date() })
+    .where(
+      and(
+        eq(appointments.tenantId, tenantId),
+        eq(appointments.id, lower(id)),
+        isNull(appointments.reminderSentAt),
+        claimFree(appointments.reminderClaimedAt)
+      )
+    )
+    .returning({ id: appointments.id });
+  return rows.length === 1;
+}
+
+/** The reminder went out (`sent`), or give the claim back so a later run tries again. */
+export async function settleAppointmentReminder(tenantId: string, id: string, sent: boolean, db: DbOrTx = getDb()): Promise<void> {
+  await db
+    .update(appointments)
+    .set(sent ? { reminderSentAt: new Date(), reminderClaimedAt: null } : { reminderClaimedAt: null })
+    .where(and(eq(appointments.tenantId, tenantId), eq(appointments.id, lower(id))));
+}
+
+/** No-shows per patient at the clinic, last marked since `since` (the cancellation policy), with the latest. */
+export async function noShowCountsByPatient(
+  tenantId: string,
+  since: Date,
+  limit: number,
+  db: DbOrTx = getDb()
+): Promise<{ patientId: string; count: number; last: Date }[]> {
+  const rows = await db
+    .select({
+      patientId: appointments.patientId,
+      count: sql<number>`count(*)::int`,
+      last: sql<Date>`max(${appointments.updatedAt})`.mapWith((v) => new Date(v)),
+    })
+    .from(appointments)
+    .where(and(eq(appointments.tenantId, tenantId), eq(appointments.status, 'no-show'), gte(appointments.updatedAt, since)))
+    .groupBy(appointments.patientId)
+    .orderBy(asc(appointments.patientId))
+    .limit(limit);
+  return rows;
+}
+
+// ── Insurance check ──────────────────────────────────────────────────────────────────────
+
+/** Active appointments on [start, end] whose insurance hasn't been checked, by id. */
+export async function appointmentsAwaitingInsuranceCheck(
+  tenantId: string,
+  start: Date,
+  end: Date,
+  limit: number,
+  db: DbOrTx = getDb()
+): Promise<string[]> {
+  const rows = await db
+    .select({ id: appointments.id })
+    .from(appointments)
+    .where(
+      and(
+        eq(appointments.tenantId, tenantId),
+        gte(appointments.appointmentDate, start),
+        lte(appointments.appointmentDate, end),
+        inArray(appointments.status, ['pending', 'scheduled', 'confirmed']),
+        isNull(appointments.insuranceCheckedAt)
+      )
+    )
+    .orderBy(asc(appointments.id))
+    .limit(limit);
+  return rows.map((r) => r.id);
+}
+
+/**
+ * Mark the appointment's insurance as checked, once: the patient's id when this call marked it,
+ * null when it isn't the clinic's or was already checked (so overlapping runs check it once).
+ */
+export async function markInsuranceChecked(tenantId: string, id: string, db: DbOrTx = getDb()): Promise<string | null> {
+  if (!isHexId(lower(id))) return null;
+  const [row] = await db
+    .update(appointments)
+    .set({ insuranceCheckedAt: new Date() })
+    .where(and(eq(appointments.tenantId, tenantId), eq(appointments.id, lower(id)), isNull(appointments.insuranceCheckedAt)))
+    .returning({ patientId: appointments.patientId });
+  return row?.patientId ?? null;
+}
+
+// ── Recurring series ─────────────────────────────────────────────────────────────────────
+
+/** Completed appointments updated since `since` whose notes mention recurring (the series to extend). */
+export async function recentlyCompletedRecurring(tenantId: string, since: Date, limit: number, db: DbOrTx = getDb()): Promise<AppointmentRow[]> {
+  return db
+    .select()
+    .from(appointments)
+    .where(
+      and(
+        eq(appointments.tenantId, tenantId),
+        eq(appointments.status, 'completed'),
+        sql`${appointments.notes} ~* 'recurring|recur'`,
+        gte(appointments.updatedAt, since)
+      )
+    )
+    .orderBy(asc(appointments.id))
+    .limit(limit);
+}
+
+/**
+ * The next occurrence of a series, unless one exists: any appointment (whatever its status, so a
+ * cancelled or missed one isn't recreated) made from `parentId`, or the patient's on that day
+ * (`ymd`, or a date in [dayStart, dayEnd]). Serialized per parent, so overlapping runs make one.
+ * Null when it already exists.
+ */
+export async function createRecurringOccurrence(
+  tenantId: string,
+  parentId: string,
+  window: { ymd: string; dayStart: Date; dayEnd: Date },
+  values: AppointmentValues & { patientId: string },
+  db: DbOrTx = getDb()
+): Promise<AppointmentRow | null> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${'recurring:' + parentId}))`);
+    const [existing] = await tx
+      .select({ id: appointments.id })
+      .from(appointments)
+      .where(
+        and(
+          eq(appointments.tenantId, tenantId),
+          or(
+            eq(appointments.recurringParentId, parentId),
+            and(eq(appointments.patientId, values.patientId), eq(appointments.recurringOccurrenceDate, window.ymd)),
+            and(
+              eq(appointments.patientId, values.patientId),
+              gte(appointments.appointmentDate, window.dayStart),
+              lte(appointments.appointmentDate, window.dayEnd)
+            )
+          )
+        )
+      )
+      .limit(1);
+    if (existing) return null;
+    return createAppointment(
+      tenantId,
+      { ...values, appointmentCode: await nextAppointmentCode(tenantId, tx), recurringParentId: parentId, recurringOccurrenceDate: window.ymd },
+      tx
+    );
+  });
+}
+
+// ── SMS replies ──────────────────────────────────────────────────────────────────────────
+
+/**
+ * Active (pending, scheduled, confirmed) appointments dated in [from, to] of patients whose phone
+ * is one of `phones`, only where the patient belongs to the appointment's clinic; soonest first,
+ * with patient { _id, firstName, lastName }. Any clinic: the inbound SMS number is shared.
+ */
+export async function upcomingAppointmentsByPhone(
+  phones: string[],
+  from: Date,
+  to: Date,
+  db: DbOrTx = getDb()
+): Promise<(AppointmentRow & { patientFirstName: string; patientLastName: string })[]> {
+  if (!phones.length) return [];
+  const rows = await db
+    .select({ a: appointments, firstName: patients.firstName, lastName: patients.lastName })
+    .from(appointments)
+    .innerJoin(patients, eq(patients.id, appointments.patientId))
+    .innerJoin(patientTenants, and(eq(patientTenants.patientId, appointments.patientId), eq(patientTenants.tenantId, appointments.tenantId)))
+    .where(
+      and(
+        inArray(patients.phone, phones),
+        inArray(appointments.status, ['pending', 'scheduled', 'confirmed']),
+        gte(appointments.appointmentDate, from),
+        lte(appointments.appointmentDate, to)
+      )
+    )
+    .orderBy(asc(appointments.appointmentDate), asc(appointments.id));
+  return rows.map((r) => ({ ...r.a, patientFirstName: r.firstName, patientLastName: r.lastName }));
+}
+
+/** The doctor's appointments dated in [from, to] that aren't cancelled, patient { firstName lastName } populated (the calendar feed). */
+export async function doctorCalendarAppointments(
+  tenantId: string,
+  doctorId: string,
+  from: Date,
+  to: Date,
+  db: DbOrTx = getDb()
+): Promise<AppointmentDoc[]> {
+  const rows = await db
+    .select()
+    .from(appointments)
+    .where(
+      and(
+        eq(appointments.tenantId, tenantId),
+        eq(appointments.doctorId, lower(doctorId)),
+        ne(appointments.status, 'cancelled'),
+        gte(appointments.appointmentDate, from),
+        lte(appointments.appointmentDate, to)
+      )
+    )
+    .orderBy(asc(appointments.appointmentDate), asc(appointments.id));
+  return populateAppointments(tenantId, rows, { patientFields: ['firstName', 'lastName'], doctorSpecialty: false, provider: false }, db);
+}
+
+/** How many appointments at this clinic name the doctor. */
+export async function countDoctorAppointments(tenantId: string, doctorId: string, db: DbOrTx = getDb()): Promise<number> {
+  if (!isHexId(lower(doctorId))) return 0;
+  const [row] = await db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(appointments)
+    .where(and(eq(appointments.tenantId, tenantId), eq(appointments.doctorId, lower(doctorId))));
+  return row?.n ?? 0;
 }

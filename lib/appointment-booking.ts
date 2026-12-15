@@ -1,4 +1,3 @@
-import type { Types } from 'mongoose';
 import { dayRangeInTz, formatInTz, combineDateAndTimeInTz } from '@/lib/tz';
 import {
   SlotTakenError,
@@ -6,6 +5,7 @@ import {
   nextAppointmentCode as nextCode,
   nextWalkInNumber as nextWalkIn,
 } from '@/lib/data/appointments';
+import { type IdLike } from '@/lib/db/ids';
 
 /** Statuses that occupy a doctor's time slot. */
 export const ACTIVE_APPOINTMENT_STATUSES = ['pending', 'scheduled', 'confirmed', 'rescheduled'];
@@ -43,13 +43,13 @@ export function appointmentDayRange(date: Date | string, tz: string) {
  * [time, time + duration) on the same clinic-local day.
  */
 export async function findDoctorConflict(opts: {
-  tenantId: string | Types.ObjectId;
-  doctorId: string | Types.ObjectId;
+  tenantId: string | IdLike;
+  doctorId: string | IdLike;
   appointmentDate: Date | string;
   appointmentTime: string;
   duration?: number;
   tz: string;
-  excludeId?: string | Types.ObjectId;
+  excludeId?: string | IdLike;
 }) {
   const start = timeToMinutes(opts.appointmentTime);
   if (start === null) return null;
@@ -70,12 +70,12 @@ export async function findDoctorConflict(opts: {
 }
 
 /** Allocate the next APT-xxxxxx code for a tenant (the Postgres counter, for every caller). */
-export async function nextAppointmentCode(tenantId: string | Types.ObjectId): Promise<string> {
+export async function nextAppointmentCode(tenantId: string | IdLike): Promise<string> {
   return nextCode(String(tenantId));
 }
 
 /** Allocate the next walk-in queue number for the clinic-local day. */
-export async function nextWalkInNumber(tenantId: string | Types.ObjectId, tz: string, date: Date = new Date()): Promise<number> {
+export async function nextWalkInNumber(tenantId: string | IdLike, tz: string, date: Date = new Date()): Promise<number> {
   const { start, end } = dayRangeInTz(date, tz);
   return nextWalkIn(String(tenantId), { key: formatInTz(date, 'yyyy-MM-dd', tz), start, end });
 }

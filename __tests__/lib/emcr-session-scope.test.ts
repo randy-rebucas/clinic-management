@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { newId } from '@/lib/db/ids';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/data/emcr-accounts', () => ({ ensureEmcrAccountByPhone: vi.fn() }));
 vi.mock('@/app/lib/dal', () => ({
   issuePatientToken: vi.fn().mockResolvedValue('token'),
@@ -15,7 +15,6 @@ vi.mock('@/lib/emcr/activation', () => ({ activationView: vi.fn() }));
 vi.mock('@/lib/emcr/login-id', () => ({ fullLoginId: vi.fn() }));
 vi.mock('@/lib/emcr/password', () => ({ cancelClinicPassword: vi.fn() }));
 
-import { Types } from 'mongoose';
 import { ensureEmcrAccountByPhone } from '@/lib/data/emcr-accounts';
 import { issuePatientToken } from '@/app/lib/dal';
 import { issueRefreshToken } from '@/app/lib/refresh-tokens';
@@ -23,15 +22,15 @@ import { accountSessionSubject } from '@/lib/emcr/account';
 import { cancelClinicPassword } from '@/lib/emcr/password';
 import { accountSessionFields, consumeAccountOtp } from '@/lib/emcr/session';
 
-const CLINIC = String(new Types.ObjectId());
+const CLINIC = String(newId());
 const PHONE = '+639171234567';
-const account = { _id: String(new Types.ObjectId()), phone: PHONE, passwordTenantId: CLINIC };
+const account = { _id: String(newId()), phone: PHONE, passwordTenantId: CLINIC };
 const refreshScope = () => vi.mocked(issueRefreshToken).mock.calls[0][4];
 
 describe('eMCR sessions from a password a clinic knows', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(accountSessionSubject).mockResolvedValue({ patient: { _id: String(new Types.ObjectId()), sessionVersion: 0 } as any });
+    vi.mocked(accountSessionSubject).mockResolvedValue({ patient: { _id: String(newId()), sessionVersion: 0 } as any });
   });
 
   it('a password sign-in reaches that clinic only, across refreshes too', async () => {

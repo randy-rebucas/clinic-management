@@ -2,10 +2,8 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 // Route work handed to after() runs inline: there is no request scope in unit tests.
 vi.mock('next/server', async (orig) => ({ ...(await orig<typeof import('next/server')>()), after: (fn: () => unknown) => fn() }));
 import { NextRequest } from 'next/server';
-import { Types } from 'mongoose';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), info: vi.fn() } }));
 vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
 vi.mock('@/lib/notify', () => ({ notifyStaff: vi.fn().mockResolvedValue({ recipients: 2, batchId: 'b' }) }));
@@ -30,10 +28,18 @@ vi.mock('@/lib/appointment-booking', async (orig) => ({
   ...(await orig<typeof import('@/lib/appointment-booking')>()),
   findDoctorConflict: vi.fn().mockResolvedValue(null),
 }));
-vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn() } }));
-vi.mock('@/models/Doctor', () => ({ default: { findOne: vi.fn() } }));
-vi.mock('@/models/User', () => ({ default: { find: vi.fn() } }));
-vi.mock('@/models/Appointment', () => ({ default: { findOne: vi.fn(), findOneAndUpdate: vi.fn(), populate: vi.fn() } }));
+vi.mock('@/lib/data/patient-auth', () => ({ getSignInPatient: vi.fn() }));
+vi.mock('@/lib/data/doctors', () => ({ getDoctorHours: vi.fn() }));
+vi.mock('@/lib/webhook-model-hooks', () => ({ appointmentStatusWebhook: vi.fn() }));
+vi.mock('@/lib/data/patient-app-schedule', async () => ({
+  activeDoctorUserIds: vi.fn(),
+  bookingDoc: vi.fn(async ({ id, patientId, doctorId, ...row }: any) => ({ ...row, _id: id, doctor: doctorId, patient: { _id: patientId, firstName: 'Juan', lastName: 'Dela Cruz', phone: '09171234567' } })),
+  cancelPatientAppointment: vi.fn(),
+  patientAppointmentRow: vi.fn(),
+  patientHasAppointmentAt: vi.fn(async () => false),
+  reschedulePatientAppointment: vi.fn(),
+  isSlotIndexViolation: (e: any) => e?.code === '23505',
+}));
 
 import { verifyPatientAuth } from '@/app/lib/patient-auth';
 import { linkedRecords } from '@/app/api/patients/me/_lib/linked-records';
@@ -42,25 +48,31 @@ import { findDoctorConflict } from '@/lib/appointment-booking';
 import { createAuditLog } from '@/lib/audit';
 import { notifyStaff } from '@/lib/notify';
 import { sendSMS } from '@/lib/sms';
-import Appointment from '@/models/Appointment';
-import Doctor from '@/models/Doctor';
-import Patient from '@/models/Patient';
-import User from '@/models/User';
+import { getSignInPatient } from '@/lib/data/patient-auth';
+import { getDoctorHours } from '@/lib/data/doctors';
+import { appointmentStatusWebhook } from '@/lib/webhook-model-hooks';
+import {
+  activeDoctorUserIds,
+  cancelPatientAppointment,
+  patientAppointmentRow,
+  patientHasAppointmentAt,
+  reschedulePatientAppointment,
+} from '@/lib/data/patient-app-schedule';
 import { DELETE, PATCH } from '@/app/api/patients/appointments/[id]/route';
 
-const TENANT = new Types.ObjectId('507f1f77bcf86cd799439011');
-const PATIENT = new Types.ObjectId('507f1f77bcf86cd799439012');
-const DOCTOR = new Types.ObjectId('507f1f77bcf86cd799439013');
+const TENANT = '507f1f77bcf86cd799439011';
+const PATIENT = '507f1f77bcf86cd799439012';
+const DOCTOR = '507f1f77bcf86cd799439013';
 const APPT = '507f1f77bcf86cd799439014';
 const GUARDIAN = '507f1f77bcf86cd799439015';
 const DOCTOR_USER = '507f1f77bcf86cd799439016';
 
-/** Stored as the booking route stores it: the clinic day at UTC midnight. */
-const current = (over: Record<string, unknown> = {}) => ({
-  _id: new Types.ObjectId(APPT),
+/** The stored row, as the booking route stores it: the clinic day at UTC midnight. */
+const current = (over: Record<string, unknown> = {}): any => ({
+  id: APPT,
   tenantId: TENANT,
-  patient: PATIENT,
-  doctor: DOCTOR,
+  patientId: PATIENT,
+  doctorId: DOCTOR,
   appointmentCode: 'APT-000042',
   appointmentDate: new Date('2027-01-15'),
   appointmentTime: '09:00',
@@ -72,23 +84,13 @@ const current = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
-const lean = (value: unknown) => {
-  const q: any = { lean: vi.fn().mockResolvedValue(value) };
-  q.select = vi.fn().mockReturnValue(q);
-  return q;
+const findOneReturns = (appointment: unknown, patientClash = false) => {
+  vi.mocked(patientAppointmentRow).mockResolvedValueOnce(appointment as any);
+  vi.mocked(patientHasAppointmentAt).mockResolvedValueOnce(patientClash);
 };
-/** Appointment.findOne: the route's own lookup first, then the helper's patient-clash lookup. */
-const findOneReturns = (appointment: unknown, patientClash: unknown = null) =>
-  vi.mocked(Appointment.findOne)
-    .mockReturnValueOnce(lean(appointment) as any)
-    .mockReturnValueOnce(lean(patientClash) as any);
 const updateReturns = (value: unknown) => {
-  const q: any = {};
-  q.populate = vi.fn().mockReturnValue(q);
-  q.then = (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) =>
-    (value instanceof Error ? Promise.reject(value) : Promise.resolve(value)).then(resolve, reject);
-  vi.mocked(Appointment.findOneAndUpdate).mockReturnValue(q);
-  return q;
+  if (value instanceof Error) vi.mocked(reschedulePatientAppointment).mockRejectedValueOnce(value);
+  else vi.mocked(reschedulePatientAppointment).mockResolvedValueOnce(value as any);
 };
 
 const call = (body: unknown, id = APPT) =>
@@ -102,13 +104,14 @@ describe('PATCH /api/patients/appointments/[id] (reschedule)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     // Queued per-call results must not leak from one test into the next.
-    vi.mocked(Appointment.findOne).mockReset();
-    vi.mocked(Appointment.findOneAndUpdate).mockReset();
-    vi.mocked(verifyPatientAuth).mockResolvedValue({ patientId: String(PATIENT), email: 'p@x.y', type: 'patient' } as any);
-    vi.mocked(Patient.findById).mockReturnValue(lean({ _id: PATIENT, tenantIds: [TENANT] }) as any);
+    vi.mocked(patientAppointmentRow).mockReset();
+    vi.mocked(reschedulePatientAppointment).mockReset();
+    vi.mocked(patientHasAppointmentAt).mockReset().mockResolvedValue(false);
+    vi.mocked(verifyPatientAuth).mockResolvedValue({ patientId: PATIENT, email: 'p@x.y', type: 'patient' } as any);
+    vi.mocked(getSignInPatient).mockResolvedValue({ _id: PATIENT, tenantIds: [TENANT] } as any);
     vi.mocked(linkedRecords).mockResolvedValue({ patientIds: [PATIENT], tenantIds: [TENANT] } as any);
-    vi.mocked(Doctor.findOne).mockReturnValue(lean({ _id: DOCTOR, firstName: 'Ana', lastName: 'Cruz', schedule: [] }) as any);
-    vi.mocked(User.find).mockReturnValue(lean([{ _id: DOCTOR_USER }]) as any);
+    vi.mocked(getDoctorHours).mockResolvedValue({ id: DOCTOR, firstName: 'Ana', lastName: 'Cruz', status: 'active', schedule: [] } as any);
+    vi.mocked(activeDoctorUserIds).mockResolvedValue([DOCTOR_USER]);
     vi.mocked(slotRejection).mockReturnValue(null);
     vi.mocked(findDoctorConflict).mockResolvedValue(null);
   });
@@ -121,12 +124,8 @@ describe('PATCH /api/patients/appointments/[id] (reschedule)', () => {
   it("404 for an appointment that isn't the patient's, looked up only among their records and clinics", async () => {
     findOneReturns(null);
     expect((await call(MOVE)).status).toBe(404);
-    expect(vi.mocked(Appointment.findOne).mock.calls[0][0]).toEqual({
-      _id: APPT,
-      patient: { $in: [PATIENT] },
-      tenantId: { $in: [TENANT] },
-    });
-    expect(Appointment.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(patientAppointmentRow).toHaveBeenCalledWith([PATIENT], [TENANT], APPT);
+    expect(reschedulePatientAppointment).not.toHaveBeenCalled();
   });
 
   it('400 for a closed appointment, as cancelling', async () => {
@@ -139,7 +138,7 @@ describe('PATCH /api/patients/appointments/[id] (reschedule)', () => {
   it('400 once the appointment has started', async () => {
     findOneReturns(current({ appointmentDate: new Date('2020-01-15') }));
     expect((await call(MOVE)).status).toBe(400);
-    expect(Appointment.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(reschedulePatientAppointment).not.toHaveBeenCalled();
   });
 
   it('400 for a slot the booking form could not have offered', async () => {
@@ -161,7 +160,7 @@ describe('PATCH /api/patients/appointments/[id] (reschedule)', () => {
   });
 
   it('409 when the patient already has another appointment then', async () => {
-    findOneReturns(current(), { _id: 'mine' });
+    findOneReturns(current(), true);
     const res = await call(MOVE);
     expect(res.status).toBe(409);
     expect((await res.json()).error).toMatch(/already have an appointment/);
@@ -169,7 +168,7 @@ describe('PATCH /api/patients/appointments/[id] (reschedule)', () => {
 
   it('409 when the unique slot index catches a race', async () => {
     findOneReturns(current());
-    updateReturns(Object.assign(new Error('dup'), { code: 11000, keyPattern: { doctor: 1, appointmentTime: 1 } }));
+    updateReturns(Object.assign(new Error('dup'), { code: '23505' }));
     expect((await call(MOVE)).status).toBe(409);
   });
 
@@ -185,11 +184,7 @@ describe('PATCH /api/patients/appointments/[id] (reschedule)', () => {
       patientId: String(PATIENT), guardianId: GUARDIAN, email: 'g@x.y', type: 'patient',
     } as any);
     findOneReturns(current());
-    const moved = {
-      ...current({ appointmentDate: new Date('2027-01-16'), appointmentTime: '10:00', status: 'pending' }),
-      patient: { _id: PATIENT, firstName: 'Juan', lastName: 'Dela Cruz', phone: '09171234567' },
-      doctor: { _id: DOCTOR, firstName: 'Ana', lastName: 'Cruz' },
-    };
+    const moved = current({ appointmentDate: new Date('2027-01-16'), appointmentTime: '10:00', status: 'pending' });
     updateReturns(moved);
 
     const res = await call(MOVE);
@@ -198,14 +193,13 @@ describe('PATCH /api/patients/appointments/[id] (reschedule)', () => {
     expect(body.data._id).toBe(APPT);
     expect(body.data.notes).toBeUndefined();
 
-    const [filter, update] = vi.mocked(Appointment.findOneAndUpdate).mock.calls[0] as any[];
-    expect(String(filter._id)).toBe(APPT);
-    expect(filter).toMatchObject({ tenantId: TENANT, appointmentTime: '09:00' });
-    expect(update.$set).toMatchObject({ appointmentTime: '10:00', status: 'pending' });
-    expect(update.$set.appointmentDate.toISOString()).toBe('2027-01-16T00:00:00.000Z');
-    expect(update.$set.notes).toMatch(/^Staff note\nRescheduled by patient from Fri, Jan 15 at 09:00 to Sat, Jan 16 at 10:00/);
-    expect(update.$set).not.toHaveProperty('modality');
-    expect(update.$unset).toEqual({ reminderSentAt: 1, reminderClaimedAt: 1 });
+    const [tenantId, id, from, to] = vi.mocked(reschedulePatientAppointment).mock.calls[0];
+    expect([tenantId, id]).toEqual([TENANT, APPT]);
+    expect(from).toEqual({ appointmentDate: new Date('2027-01-15'), appointmentTime: '09:00' });
+    expect(to.appointmentTime).toBe('10:00');
+    expect(to.appointmentDate.toISOString()).toBe('2027-01-16T00:00:00.000Z');
+    expect(to.note).toMatch(/^Rescheduled by patient from Fri, Jan 15 at 09:00 to Sat, Jan 16 at 10:00/);
+    expect(appointmentStatusWebhook).toHaveBeenCalledWith([{ id: APPT, previous: 'confirmed' }]);
 
     expect(createAuditLog).toHaveBeenCalledWith(expect.objectContaining({
       userId: GUARDIAN,
@@ -213,7 +207,7 @@ describe('PATCH /api/patients/appointments/[id] (reschedule)', () => {
       action: 'update',
       resource: 'appointment',
       resourceId: APPT,
-      dataSubject: String(PATIENT),
+      dataSubject: PATIENT,
       description: expect.stringContaining('(by a family member)'),
       changes: expect.arrayContaining([
         { field: 'appointmentTime', oldValue: '09:00', newValue: '10:00' },
@@ -221,12 +215,12 @@ describe('PATCH /api/patients/appointments/[id] (reschedule)', () => {
       ]),
     }));
     expect(notifyStaff).toHaveBeenCalledWith(expect.objectContaining({
-      tenantId: String(TENANT),
+      tenantId: TENANT,
       audience: { roles: ['admin', 'owner', 'receptionist'], userIds: [DOCTOR_USER] },
       type: 'appointment',
       actionUrl: `/appointments/${APPT}`,
     }));
-    expect((vi.mocked(User.find).mock.calls[0] as unknown[])[0]).toMatchObject({ tenantId: TENANT, doctorProfile: DOCTOR });
+    expect(activeDoctorUserIds).toHaveBeenCalledWith(TENANT, DOCTOR);
     expect(sendSMS).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('has been moved to') }));
     expect(vi.mocked(sendSMS).mock.calls[0][0].message).toContain('video visit');
   });
@@ -235,7 +229,7 @@ describe('PATCH /api/patients/appointments/[id] (reschedule)', () => {
     findOneReturns(current());
     const res = await call({ appointmentDate: '2027-01-15', appointmentTime: '09:00' });
     expect(res.status).toBe(200);
-    expect(Appointment.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(reschedulePatientAppointment).not.toHaveBeenCalled();
     expect(notifyStaff).not.toHaveBeenCalled();
     expect(createAuditLog).not.toHaveBeenCalled();
   });
@@ -253,23 +247,24 @@ describe('DELETE /api/patients/appointments/[id] (cancel)', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(Appointment.findOne).mockReset();
-    vi.mocked(Appointment.findOneAndUpdate).mockReset();
-    vi.mocked(verifyPatientAuth).mockResolvedValue({ patientId: String(PATIENT), email: 'p@x.y', type: 'patient' } as any);
-    vi.mocked(Patient.findById).mockReturnValue(lean({ _id: PATIENT, tenantIds: [TENANT], firstName: 'Juan', lastName: 'Reyes' }) as any);
+    vi.mocked(patientAppointmentRow).mockReset();
+    vi.mocked(cancelPatientAppointment).mockReset();
+    vi.mocked(verifyPatientAuth).mockResolvedValue({ patientId: PATIENT, email: 'p@x.y', type: 'patient' } as any);
+    vi.mocked(getSignInPatient).mockResolvedValue({ _id: PATIENT, tenantIds: [TENANT], firstName: 'Juan', lastName: 'Reyes' } as any);
     vi.mocked(linkedRecords).mockResolvedValue({ patientIds: [PATIENT], tenantIds: [TENANT] } as any);
-    vi.mocked(User.find).mockReturnValue(lean([{ _id: DOCTOR_USER }]) as any);
+    vi.mocked(activeDoctorUserIds).mockResolvedValue([DOCTOR_USER]);
   });
 
   it('cancels only while still open, then logs it and tells the front desk and the doctor', async () => {
-    vi.mocked(Appointment.findOne).mockResolvedValueOnce(current() as any);
-    vi.mocked(Appointment.findOneAndUpdate).mockResolvedValueOnce(current({ status: 'cancelled' }) as any);
+    vi.mocked(patientAppointmentRow).mockResolvedValueOnce(current());
+    vi.mocked(cancelPatientAppointment).mockResolvedValueOnce(current({ status: 'cancelled' }));
 
     const res = await cancel();
     expect(res.status).toBe(200);
-    const [filter, update] = vi.mocked(Appointment.findOneAndUpdate).mock.calls[0] as any[];
-    expect(filter).toMatchObject({ _id: new Types.ObjectId(APPT), tenantId: TENANT, status: { $nin: ['completed', 'cancelled', 'no-show'] } });
-    expect(update.$set.status).toBe('cancelled');
+    const [tenantId, id, note] = vi.mocked(cancelPatientAppointment).mock.calls[0];
+    expect([tenantId, id]).toEqual([TENANT, APPT]);
+    expect(note).toMatch(/^Cancelled by patient on /);
+    expect(appointmentStatusWebhook).toHaveBeenCalledWith([{ id: APPT, previous: 'confirmed' }]);
     // The staff notice runs in after(): let its lookups settle.
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(createAuditLog).toHaveBeenCalledWith(
@@ -284,8 +279,8 @@ describe('DELETE /api/patients/appointments/[id] (cancel)', () => {
   });
 
   it('409 when staff closed the appointment meanwhile (never overwrites completed or no-show)', async () => {
-    vi.mocked(Appointment.findOne).mockResolvedValueOnce(current() as any);
-    vi.mocked(Appointment.findOneAndUpdate).mockResolvedValueOnce(null);
+    vi.mocked(patientAppointmentRow).mockResolvedValueOnce(current());
+    vi.mocked(cancelPatientAppointment).mockResolvedValueOnce(null);
 
     expect((await cancel()).status).toBe(409);
     expect(createAuditLog).not.toHaveBeenCalled();
@@ -293,8 +288,8 @@ describe('DELETE /api/patients/appointments/[id] (cancel)', () => {
   });
 
   it('400 for an appointment already closed', async () => {
-    vi.mocked(Appointment.findOne).mockResolvedValueOnce(current({ status: 'no-show' }) as any);
+    vi.mocked(patientAppointmentRow).mockResolvedValueOnce(current({ status: 'no-show' }));
     expect((await cancel()).status).toBe(400);
-    expect(Appointment.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(cancelPatientAppointment).not.toHaveBeenCalled();
   });
 });

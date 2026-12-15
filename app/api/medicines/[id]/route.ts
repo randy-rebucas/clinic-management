@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Medicine from '@/models/Medicine';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
-import { parseBody, isValidationError, escapeRegex } from '@/lib/api/validate';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
+import { getMedicine, medicineDoc, medicineNamed, retireMedicine, updateMedicine } from '@/lib/data/medicines';
+import { parseBody, isValidationError } from '@/lib/api/validate';
 import { createAuditLog } from '@/lib/audit';
 import { unitOf } from '@/lib/medicines';
 import { medicineUpdateSchema } from '../schema';
@@ -19,11 +18,10 @@ export async function GET(
   if (isTenantSessionError(ctx)) return ctx;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Medicine');
 
-    const medicine = await Medicine.findOne(tenantFilter(ctx.tenantId, { _id: id })).lean();
+    const medicine = await getMedicine(ctx.tenantId, id);
     if (!medicine) return notFound('Medicine');
 
     return NextResponse.json({ success: true, data: medicine });
@@ -70,33 +68,24 @@ export async function PUT(
   }
 
   try {
-    await connectDB();
-
-    const before = await Medicine.findOne(tenantFilter(ctx.tenantId, { _id: id })).lean<Record<string, unknown> | null>();
-    if (!before) return notFound('Medicine');
+    if (!(await getMedicine(ctx.tenantId, id))) return notFound('Medicine');
 
     if (typeof $set.name === 'string') {
-      const clash = await Medicine.findOne(
-        tenantFilter(ctx.tenantId, { _id: { $ne: before._id }, name: new RegExp(`^${escapeRegex($set.name)}$`, 'i') })
-      )
-        .select('_id name')
-        .lean<{ _id: unknown; name: string } | null>();
+      const clash = await medicineNamed(ctx.tenantId, $set.name, { exceptId: id });
       if (clash) {
         return NextResponse.json(
-          { success: false, error: `Another medicine is already called ${clash.name}.`, existingId: String(clash._id) },
+          { success: false, error: `Another medicine is already called ${clash.name}.`, existingId: clash.id },
           { status: 409 }
         );
       }
     }
 
-    const medicine = await Medicine.findOneAndUpdate(
-      tenantFilter(ctx.tenantId, { _id: id }),
-      { ...(Object.keys($set).length ? { $set } : {}), ...(Object.keys($unset).length ? { $unset } : {}) },
-      { new: true, runValidators: true }
-    );
-    if (!medicine) return notFound('Medicine');
+    const saved = await updateMedicine(ctx.tenantId, id, $set, Object.keys($unset));
+    if (!saved) return notFound('Medicine');
 
-    const after = medicine.toObject() as Record<string, unknown>;
+    const before = medicineDoc(saved.before) as Record<string, unknown>;
+    const medicine = medicineDoc(saved.after);
+    const after = medicine as Record<string, unknown>;
     const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
     const changes = [...Object.keys($set), ...Object.keys($unset)]
       .filter((field) => field !== 'unit' && !same(before[field], after[field]))
@@ -125,12 +114,6 @@ export async function PUT(
     });
   } catch (error: any) {
     console.error('Error updating medicine:', error);
-    if (error.name === 'ValidationError' || error.name === 'CastError') {
-      return NextResponse.json(
-        { success: false, error: 'Invalid medicine data' },
-        { status: 400 }
-      );
-    }
     return NextResponse.json(
       { success: false, error: 'Failed to update medicine' },
       { status: 500 }
@@ -154,20 +137,15 @@ export async function DELETE(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Medicine');
 
-    const medicine = await Medicine.findOneAndUpdate(
-      tenantFilter(ctx.tenantId, { _id: id, active: true }),
-      { $set: { active: false } },
-      { new: true }
-    );
-    if (!medicine) {
-      const exists = await Medicine.exists(tenantFilter(ctx.tenantId, { _id: id }));
-      if (!exists) return notFound('Medicine');
+    const retired = await retireMedicine(ctx.tenantId, id);
+    if (retired === 'not-found') return notFound('Medicine');
+    if (retired === 'already') {
       return NextResponse.json({ success: false, error: 'This medicine is already off the list.' }, { status: 409 });
     }
+    const medicine = medicineDoc(retired);
 
     await createAuditLog({
       userId: ctx.session.userId,

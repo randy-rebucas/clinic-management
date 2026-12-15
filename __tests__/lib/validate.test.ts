@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import { NextRequest } from 'next/server';
-import { parseBody, isValidationError, asString, escapeRegex, roundMoney, zObjectId, zPersonName, zIsoDate } from '@/lib/api/validate';
+import { parseBody, isValidationError, asString, escapeRegex, roundMoney, zObjectId, zPersonName, zIsoDate, jsonObject, readJson, stripNul } from '@/lib/api/validate';
 
 const jsonRequest = (body: string) =>
   new NextRequest('http://localhost/api/x', {
@@ -11,6 +11,24 @@ const jsonRequest = (body: string) =>
   });
 
 const schema = z.object({ name: z.string(), age: z.number().optional() });
+
+describe('NUL characters', () => {
+  it('are taken out of strings and keys at any depth', async () => {
+    const raw = '{"name":"A\\u0000na","list":["x\\u0000",{"k\\u0000":"v"}],"n":1,"z":null}';
+    const clean = { name: 'Ana', list: ['x', { k: 'v' }], n: 1, z: null };
+    expect(await readJson(jsonRequest(raw))).toEqual(clean);
+    expect(jsonObject(JSON.parse(raw))).toEqual(clean);
+    expect(await parseBody(jsonRequest(raw), schema)).toMatchObject({ data: { name: 'Ana' } });
+  });
+
+  it('leave a body without them alone, and "__proto__" a plain key', () => {
+    const body = { a: ['b'] };
+    expect(stripNul(body)).toBe(body);
+    const odd = stripNul(JSON.parse('{"__proto__":{"admin":true},"a":"\\u0000"}'));
+    expect((odd as any).admin).toBeUndefined();
+    expect(Object.getPrototypeOf(odd)).toBe(Object.prototype);
+  });
+});
 
 describe('parseBody', () => {
   it('strips unknown keys (mass-assignment guard)', async () => {

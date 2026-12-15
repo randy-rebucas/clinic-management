@@ -1,14 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { validateRequest } from 'twilio/lib/webhooks/webhooks';
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
-import Patient from '@/models/Patient';
+import { setAppointmentStatusIf, upcomingAppointmentsByPhone } from '@/lib/data/appointments';
+import { appointmentStatusWebhook } from '@/lib/webhook-model-hooks';
 import { createNotification } from '@/lib/notifications';
 import { phoneVariants } from '@/app/api/patients/auth/shared';
 import { normalizePhone } from '@/lib/phone';
 import { setSmsPreference } from '@/lib/sms-preferences';
 import { signedTwilioUrl } from '@/lib/twilio-webhook';
-import { Types } from 'mongoose';
 
 /**
  * POST /api/webhooks/twilio
@@ -35,34 +33,11 @@ async function findUpcomingAppointmentByPhone(phone: string) {
   const variants = phoneVariants(phone);
   if (variants.length === 0) return { appointment: null, ambiguous: false };
 
-  const patients = await Patient.find({ phone: { $in: variants } })
-    .select('_id tenantIds')
-    .lean<Array<{ _id: Types.ObjectId; tenantIds?: Types.ObjectId[] }>>();
-
-  if (!patients.length) return { appointment: null, ambiguous: false };
-
-  const patientTenants = new Map(
-    patients.map((p) => [String(p._id), new Set((p.tenantIds || []).map(String))])
-  );
-
   const now = new Date();
   const sevenDaysAhead = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
 
-  const appointments = (await Appointment.find({
-    patient: { $in: patients.map((p) => p._id) },
-    tenantId: { $exists: true, $ne: null },
-    status: { $in: ['pending', 'scheduled', 'confirmed'] },
-    appointmentDate: { $gte: now, $lte: sevenDaysAhead },
-  })
-    .sort({ appointmentDate: 1 })
-    .populate('patient', 'firstName lastName')
-    .lean()) as any[];
-
   // Only appointments whose patient actually belongs to the appointment's clinic.
-  const eligible = appointments.filter((a) => {
-    const patientId = String(a.patient?._id ?? a.patient);
-    return patientTenants.get(patientId)?.has(String(a.tenantId));
-  });
+  const eligible = await upcomingAppointmentsByPhone(variants, now, sevenDaysAhead);
 
   if (!eligible.length) return { appointment: null, ambiguous: false };
 
@@ -123,8 +98,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    await connectDB();
-
     const { appointment, ambiguous } = await findUpcomingAppointmentByPhone(fromPhone);
 
     if (ambiguous) {
@@ -139,8 +112,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const patient = appointment.patient as any;
-    const tenantObjectId = new Types.ObjectId(String(appointment.tenantId));
+    const tenantId = appointment.tenantId!;
     const apptDate = appointment.appointmentDate
       ? new Date(appointment.appointmentDate).toLocaleDateString('en-US', {
           weekday: 'short',
@@ -150,24 +122,24 @@ export async function POST(request: NextRequest) {
       : 'your upcoming appointment';
     const apptTime = appointment.appointmentTime ?? '';
     const when = `${apptDate}${apptTime ? ` at ${apptTime}` : ''}`;
-    const patientName = `${patient?.firstName ?? 'Patient'} ${patient?.lastName ?? ''}`.trim();
+    const patientName = `${appointment.patientFirstName || 'Patient'} ${appointment.patientLastName ?? ''}`.trim();
 
     const newStatus = isConfirm ? 'confirmed' : 'cancelled';
-    await Appointment.updateOne(
-      { _id: appointment._id, tenantId: tenantObjectId },
-      { $set: { status: newStatus } }
-    );
+    // Only from an active status (a desk may have changed it since it was read); the status
+    // webhook goes out when it actually changed (Mongo's update hook sent it).
+    const previous = await setAppointmentStatusIf(tenantId, appointment.id, ['pending', 'scheduled', 'confirmed'], newStatus);
+    if (previous) appointmentStatusWebhook([{ id: appointment.id, previous }]);
 
-    if (appointment.createdBy) {
+    if (appointment.createdById) {
       try {
         await createNotification({
-          tenantId: tenantObjectId,
-          userId: appointment.createdBy,
+          tenantId,
+          userId: appointment.createdById,
           type: 'appointment',
           priority: isConfirm ? 'normal' : 'high',
           title: isConfirm ? 'Appointment Confirmed via SMS' : 'Appointment Cancelled via SMS',
           message: `${patientName} ${isConfirm ? 'confirmed' : 'cancelled'} their appointment on ${when}.`,
-          actionUrl: `/appointments/${appointment._id}`,
+          actionUrl: `/appointments/${appointment.id}`,
         } as any);
       } catch (notifyError) {
         console.error('[Twilio webhook] Failed to create staff notification:', notifyError);

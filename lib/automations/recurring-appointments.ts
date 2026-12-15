@@ -1,45 +1,49 @@
 // Recurring Appointment Automation
 // Automatically creates recurring appointments
 
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
+import {
+  createRecurringOccurrence,
+  populateAppointments,
+  recentlyCompletedRecurring,
+  type AppointmentRow,
+} from '@/lib/data/appointments';
+import { appointmentCreatedWebhook } from '@/lib/webhook-model-hooks';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
 import { combineDateAndTimeInTz, formatInTz } from '@/lib/tz';
 import { addDays, addMonths, addYears } from 'date-fns';
-import { Types } from 'mongoose';
 import {
   forEachTenant,
   automationEnabled,
   getTenantTimezone,
-  nextAppointmentCode,
   displayDate,
   displayTime,
   errorMessage,
   BATCH_LIMIT,
   type AutomationTenant,
 } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 type Frequency = 'weekly' | 'biweekly' | 'monthly' | 'quarterly' | 'yearly';
 
 export interface RecurringAppointmentConfig {
-  patientId: Types.ObjectId;
-  doctorId?: Types.ObjectId;
-  providerId?: Types.ObjectId;
+  patientId: string;
+  doctorId?: string | null;
+  providerId?: string | null;
   frequency: Frequency;
   startDate: Date;
   endDate?: Date;
   duration?: number; // in minutes
   reason?: string;
   notes?: string;
-  tenantId?: Types.ObjectId;
+  tenantId?: string;
   sendNotification?: boolean;
 }
 
 export interface RecurringAppointmentOptions {
-  appointmentId: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId;
+  appointmentId: string | IdLike;
+  tenantId?: string | IdLike;
   createNext?: boolean;
   sendNotification?: boolean;
 }
@@ -77,7 +81,7 @@ export function calculateNextAppointmentDate(lastAppointmentDate: Date, frequenc
 }
 
 /** Next occurrence as a clinic-local "yyyy-MM-dd", computed on the calendar date (no TZ drift). */
-function nextOccurrenceYmd(lastAppointment: any, frequency: Frequency, tz: string): string | null {
+function nextOccurrenceYmd(lastAppointment: Pick<AppointmentRow, 'appointmentDate' | 'scheduledAt'>, frequency: Frequency, tz: string): string | null {
   const ref = lastAppointment.appointmentDate || lastAppointment.scheduledAt;
   if (!ref) return null;
   const ymd = formatInTz(ref, 'yyyy-MM-dd', tz);
@@ -89,7 +93,7 @@ function nextOccurrenceYmd(lastAppointment: any, frequency: Frequency, tz: strin
  * Create next appointment in recurring series
  */
 export async function createNextRecurringAppointment(
-  lastAppointment: any,
+  lastAppointment: AppointmentRow,
   config: RecurringAppointmentConfig
 ): Promise<{
   success: boolean;
@@ -97,15 +101,13 @@ export async function createNextRecurringAppointment(
   error?: string;
 }> {
   try {
-    await connectDB();
-
     const tenantId = config.tenantId || lastAppointment.tenantId;
     if (!tenantId) {
       return { success: false, error: 'Tenant is required' };
     }
-    const tid = new Types.ObjectId(String(tenantId));
+    const tid = String(tenantId);
 
-    const settings = await getSettings(tid.toString());
+    const settings = await getSettings(tid);
     if (!automationEnabled(settings, 'autoRecurringAppointments')) {
       return { success: true };
     }
@@ -124,49 +126,43 @@ export async function createNextRecurringAppointment(
     // Any status counts: a cancelled or no-show occurrence must not be recreated.
     const dayStart = combineDateAndTimeInTz(ymd, '00:00', tz);
     const dayEnd = new Date(combineDateAndTimeInTz(ymd, '23:59', tz).getTime() + 59999);
-    const existing = await Appointment.exists({
-      tenantId: tid,
-      $or: [
-        { recurringParentId: lastAppointment._id },
-        { patient: config.patientId, recurringOccurrenceDate: ymd },
-        { patient: config.patientId, appointmentDate: { $gte: dayStart, $lte: dayEnd } },
-      ],
-    });
-    if (existing) {
-      return { success: true };
-    }
-
     const appointmentTime: string | undefined =
       lastAppointment.appointmentTime ||
       (lastAppointment.scheduledAt ? formatInTz(lastAppointment.scheduledAt, 'HH:mm', tz) : undefined);
 
     const baseNotes = String(config.notes || '').split(AUTO_NOTE).join('').trim();
-    const appointmentCode = await nextAppointmentCode(tid);
-
-    const appointment = await Appointment.create({
-      tenantId: tid,
-      patient: config.patientId,
-      doctor: config.doctorId,
-      provider: config.providerId,
-      appointmentCode,
-      appointmentDate: new Date(`${ymd}T00:00:00.000Z`),
-      appointmentTime,
-      scheduledAt: combineDateAndTimeInTz(ymd, appointmentTime || '09:00', tz),
-      status: 'scheduled',
-      reason: config.reason || `Recurring appointment (${config.frequency})`,
-      notes: `${baseNotes}\n${AUTO_NOTE}`.trim(),
-      duration: config.duration || 30,
-      recurringParentId: lastAppointment._id,
-      recurringOccurrenceDate: ymd,
+    const row = await createRecurringOccurrence(
+      tid,
+      lastAppointment.id,
+      { ymd, dayStart, dayEnd },
+      {
+        patientId: config.patientId,
+        doctorId: config.doctorId ?? null,
+        providerId: config.providerId ?? null,
+        appointmentDate: new Date(`${ymd}T00:00:00.000Z`),
+        appointmentTime,
+        scheduledAt: combineDateAndTimeInTz(ymd, appointmentTime || '09:00', tz),
+        status: 'scheduled',
+        reason: config.reason || `Recurring appointment (${config.frequency})`,
+        notes: `${baseNotes}\n${AUTO_NOTE}`.trim(),
+        duration: config.duration || 30,
+      }
+    );
+    if (!row) {
+      return { success: true };
+    }
+    const appointmentCode = row.appointmentCode;
+    const [appointment] = await populateAppointments(tid, [row], {
+      patientFields: ['firstName', 'lastName', 'email', 'phone'],
+      doctorSpecialty: false,
+      provider: false,
     });
-
-    await appointment.populate('patient', 'firstName lastName email phone');
-    await appointment.populate('doctor', 'firstName lastName');
+    appointmentCreatedWebhook(appointment);
 
     const patient = appointment.patient as any;
     if (patient && config.sendNotification !== false) {
       const clinicName = settings.clinicName || 'Clinic';
-      const dateText = displayDate(appointment.scheduledAt, tz);
+      const dateText = displayDate(row.scheduledAt, tz);
       const timeText = displayTime(appointmentTime);
 
       if (patient.phone) {
@@ -213,33 +209,26 @@ async function processTenant(tenant: AutomationTenant): Promise<RecurringResult>
   if (!automationEnabled(settings, 'autoRecurringAppointments')) return out;
 
   const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-  const appointments = await Appointment.find({
-    tenantId: tenant.tenantObjectId,
-    status: 'completed',
-    notes: { $regex: /recurring|recur/i },
-    updatedAt: { $gte: sevenDaysAgo },
-  })
-    .limit(BATCH_LIMIT)
-    .lean();
+  const appointments = await recentlyCompletedRecurring(tenant.tenantId, sevenDaysAgo, BATCH_LIMIT);
 
-  for (const appointment of appointments as any[]) {
+  for (const appointment of appointments) {
     out.processed++;
     try {
       const frequency = (extractFrequencyFromNotes(appointment.notes || '') || 'monthly') as Frequency;
       const result = await createNextRecurringAppointment(appointment, {
-        patientId: appointment.patient,
-        doctorId: appointment.doctor,
-        providerId: appointment.provider,
+        patientId: appointment.patientId,
+        doctorId: appointment.doctorId,
+        providerId: appointment.providerId,
         frequency,
         startDate: appointment.appointmentDate || appointment.scheduledAt || new Date(),
         duration: appointment.duration || 30,
-        reason: appointment.reason,
-        notes: appointment.notes,
-        tenantId: tenant.tenantObjectId,
+        reason: appointment.reason ?? undefined,
+        notes: appointment.notes ?? undefined,
+        tenantId: tenant.tenantId,
         sendNotification: true,
       });
       out.results.push({
-        appointmentId: String(appointment._id),
+        appointmentId: appointment.id,
         success: result.success,
         created: !!result.appointment,
         error: result.error,
@@ -248,7 +237,7 @@ async function processTenant(tenant: AutomationTenant): Promise<RecurringResult>
       else if (!result.success) out.errors++;
     } catch (error) {
       out.errors++;
-      out.results.push({ appointmentId: String(appointment._id), success: false, error: errorMessage(error) });
+      out.results.push({ appointmentId: appointment.id, success: false, error: errorMessage(error) });
     }
   }
 
@@ -259,9 +248,8 @@ async function processTenant(tenant: AutomationTenant): Promise<RecurringResult>
  * Process completed recurring appointments and create the next ones.
  * Without a tenantId every active tenant is processed.
  */
-export async function processRecurringAppointments(tenantId?: string | Types.ObjectId): Promise<RecurringResult> {
+export async function processRecurringAppointments(tenantId?: string | IdLike): Promise<RecurringResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoRecurringAppointments' });
     const total: RecurringResult = { success: runs.every((r) => r.success), processed: 0, created: 0, errors: 0, results: [] };
     for (const run of runs) {

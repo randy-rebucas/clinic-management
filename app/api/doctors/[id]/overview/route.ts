@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
 import { doctorExists } from '@/lib/data/doctors';
-import Appointment from '@/models/Appointment';
+import { appointmentsPerDoctorDay } from '@/lib/data/doctor-stats';
 import { getPermissionChecker, refuseAccess } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter, isValidId, notFound } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { getSettings } from '@/lib/settings';
 import { combineDateAndTimeInTz, dayRangeInTz, formatInTz } from '@/lib/tz';
@@ -27,7 +25,7 @@ const BEHIND = 30;
 export async function GET(_request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const can = await getPermissionChecker(session);
   if (!can('doctors', 'read')) {
@@ -35,7 +33,6 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Doctor');
     const exists = await doctorExists(tenantId, id);
@@ -44,26 +41,14 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
     const tz = await getTenantTimezone(tenantId);
     const now = new Date();
     const today = formatInTz(now, 'yyyy-MM-dd', tz);
-    const doctorId = new Types.ObjectId(id);
     const myDoctorId = await myDoctorProfileId(tenantId, session.userId);
     const withBookings = can('appointments', 'read');
     const withActivity = canSeeDoctorActivity(session, myDoctorId, id);
 
     const startOf = (key: string) => combineDateAndTimeInTz(key, '00:00', tz);
     const endOf = (key: string) => dayRangeInTz(combineDateAndTimeInTz(key, '12:00', tz), tz).end;
-    const byDay = (from: Date, to: Date) =>
-      Appointment.aggregate([
-        { $match: { tenantId: tenantObjectId, doctor: doctorId, appointmentDate: { $gte: from, $lte: to } } },
-        {
-          $group: {
-            _id: { $dateToString: { format: '%Y-%m-%d', date: '$appointmentDate', timezone: tz } },
-            booked: { $sum: { $cond: [{ $ne: ['$status', 'cancelled'] }, 1, 0] } },
-            seen: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, 1, 0] } },
-            noShow: { $sum: { $cond: [{ $eq: ['$status', 'no-show'] }, 1, 0] } },
-            cancelled: { $sum: { $cond: [{ $eq: ['$status', 'cancelled'] }, 1, 0] } },
-          },
-        },
-      ]) as Promise<DayRow[]>;
+    const byDay = (from: Date, to: Date): Promise<DayRow[]> =>
+      appointmentsPerDoctorDay(tenantId, { from, to, tz, doctorId: id }).then((rows) => rows.map((r) => ({ ...r, _id: r.day })));
 
     const aheadKeys = Array.from({ length: AHEAD }, (_, i) => addDays(today, i));
     const behindKeys = Array.from({ length: BEHIND }, (_, i) => addDays(today, i - BEHIND + 1));
@@ -73,7 +58,7 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
       withBookings ? byDay(startOf(aheadKeys[0]), endOf(aheadKeys[AHEAD - 1])) : Promise.resolve(null),
       withActivity ? byDay(startOf(behindKeys[0]), endOf(today)) : Promise.resolve(null),
       withActivity
-        ? computeDoctorStats(tenantId, [doctorId], { start: startOf(behindKeys[0]), end: endOf(today) }).then((m) => m.get(id)!)
+        ? computeDoctorStats(tenantId, [id], { start: startOf(behindKeys[0]), end: endOf(today) }).then((m) => m.get(id)!)
         : Promise.resolve(null),
     ]);
 

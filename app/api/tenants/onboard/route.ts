@@ -9,6 +9,7 @@ import { sendEmail } from '@/lib/email';
 import { lookupReferralCode, redeemReferralCode } from '@/lib/rep-referral';
 import { extractSubdomain } from '@/lib/subdomain';
 import { DATE_FORMATS, PH_DEFAULTS, isPhZipCode, normalizePhPhone, subdomainError } from '@/lib/tenant-onboarding';
+import { readJson } from '@/lib/api/validate';
 
 function validateSubdomain(subdomain: string): { valid: boolean; error?: string } {
   const error = subdomainError(subdomain);
@@ -33,7 +34,7 @@ export async function POST(request: NextRequest) {
   try {
     let body;
     try {
-      body = await request.json();
+      body = await readJson(request);
     } catch (parseError: any) {
       console.error('Failed to parse request body:', parseError);
       return NextResponse.json(

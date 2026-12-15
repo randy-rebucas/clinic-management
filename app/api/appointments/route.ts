@@ -2,7 +2,6 @@ import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { getSettings } from '@/lib/settings';
-import { Types } from 'mongoose';
 import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId, zShortText, zLongText } from '@/lib/api/validate';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
@@ -127,7 +126,7 @@ const SLOT_TAKEN = 'The doctor already has an appointment at this time. Please c
 export async function POST(request: NextRequest) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'appointments', 'write');
   if (permissionCheck) {
@@ -258,7 +257,7 @@ export async function POST(request: NextRequest) {
         appointmentDate: (row.appointmentDate || row.scheduledAt)!,
         appointmentTime: row.appointmentTime || '09:00',
         reason: row.reason ?? undefined,
-        tenantId: tenantObjectId,
+        tenantId,
       }).catch((error) => {
         console.error('Error in smart appointment assignment:', error);
       });

@@ -1,11 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { recordPatientRefused } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Document from '@/models/Document';
+import { patientDocumentPage } from '@/lib/data/patient-app-records';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
-import { parsePagination, resolveTenantFilter } from '../_lib/patient-scope';
+import { parsePagination, resolveTenantScope } from '../_lib/patient-scope';
+import { activeSessionPatient } from '../_lib/owned-record';
 import { linkedRecords } from '../_lib/linked-records';
 import { requireActiveEmcr } from '@/lib/emcr/activation';
 
@@ -22,46 +20,24 @@ export async function GET(request: NextRequest) {
   if (locked) return locked;
 
   try {
-    await connectDB();
-
-    const patient = await Patient.findById(session.patientId).select('active email tenantIds accountId').lean();
-    if (!patient) {
-      return NextResponse.json({ success: false, error: 'Patient not found.' }, { status: 404 });
-    }
-    if ((patient as any).active === false) {
-      await recordPatientRefused(patient as any, request, 'access');
-      return NextResponse.json({ success: false, error: 'Account is inactive.' }, { status: 403 });
-    }
+    const patient = await activeSessionPatient(request, session);
+    if (patient instanceof NextResponse) return patient;
 
     const searchParams = request.nextUrl.searchParams;
     const { page, limit, skip } = parsePagination(searchParams, { defaultLimit: 20, maxLimit: 50 });
     const categoryFilter = searchParams.get('category');
 
     // This person's records at every clinic (one per clinic when linked by phone).
-    const linked = await linkedRecords(patient as any);
-    const tenant = resolveTenantFilter(linked.tenantIds, session, searchParams.get('tenantId'));
+    const linked = await linkedRecords(patient);
+    const tenant = resolveTenantScope(linked.tenantIds, session, searchParams.get('tenantId'));
     if (!tenant.ok) return tenant.response;
 
-    const query: any = {
-      patient: { $in: linked.patientIds },
-      status: 'active',
-      isConfidential: { $ne: true },
-      ...tenant.filter,
-    };
-
-    if (categoryFilter) {
-      query.category = categoryFilter;
-    }
-
-    const [documents, total] = await Promise.all([
-      Document.find(query)
-        .select('documentCode title description category documentType filename size uploadDate')
-        .sort({ uploadDate: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      Document.countDocuments(query),
-    ]);
+    // Active, not confidential; list fields only (documentCode title description category
+    // documentType filename size uploadDate).
+    const { docs: documents, total } = await patientDocumentPage(
+      { patientIds: linked.patientIds, tenantIds: tenant.scope },
+      { skip, limit, category: categoryFilter }
+    );
 
     return NextResponse.json({
       success: true,

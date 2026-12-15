@@ -1,25 +1,25 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { Types } from 'mongoose';
+import { newId } from '@/lib/db/ids';
 
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Role', () => ({ default: {} }));
-vi.mock('@/models/User', () => ({ default: {} }));
+vi.mock('server-only', () => ({}));
+vi.mock('@/lib/data/users', () => ({ tenantStaffByRole: vi.fn() }));
 vi.mock('@/lib/notifications', () => ({ createNotification: vi.fn() }));
 vi.mock('@/lib/appointment-booking', () => ({ nextAppointmentCode: vi.fn() }));
-vi.mock('@/models/Tenant', () => ({ default: { find: vi.fn(), findById: vi.fn() } }));
+vi.mock('@/lib/data/tenants', () => ({ listActiveTenantZones: vi.fn(), getTenantZone: vi.fn() }));
 vi.mock('@/lib/settings', () => ({ preloadSettings: vi.fn() }));
 
-import Tenant from '@/models/Tenant';
+import { listActiveTenantZones, getTenantZone } from '@/lib/data/tenants';
 import { preloadSettings } from '@/lib/settings';
-import { forEachTenant, rotate, claimForSend, CLAIM_TTL_MS } from '@/lib/automations/shared';
+import { forEachTenant, rotate } from '@/lib/automations/shared';
 
-const tenants = (n: number) => Array.from({ length: n }, (_, i) => ({ _id: new Types.ObjectId(), name: `Clinic ${i}` }));
+const tenants = (n: number) =>
+  Array.from({ length: n }, (_, i) => ({ id: String(newId()), name: `Clinic ${i}`, displayName: null, timezone: null }));
 
 describe('forEachTenant', () => {
   beforeEach(() => vi.clearAllMocks());
 
   it('runs every clinic and keeps going past a failure', async () => {
-    vi.mocked(Tenant.find).mockReturnValue({ select: () => ({ lean: () => Promise.resolve(tenants(5)) }) } as any);
+    vi.mocked(listActiveTenantZones).mockResolvedValue(tenants(5));
     let calls = 0;
     const results = await forEachTenant(null, async () => {
       if (calls++ === 1) throw new Error('boom');
@@ -30,29 +30,29 @@ describe('forEachTenant', () => {
   });
 
   it('reports clinics it had no time to start as skipped', async () => {
-    vi.mocked(Tenant.find).mockReturnValue({ select: () => ({ lean: () => Promise.resolve(tenants(4)) }) } as any);
+    vi.mocked(listActiveTenantZones).mockResolvedValue(tenants(4));
     const results = await forEachTenant(null, async () => 'ok', { budgetMs: -1 });
     expect(results.every((r) => !r.success && r.error?.startsWith('Skipped'))).toBe(true);
   });
 
   it('with a setting, skips only clinics that switched it off', async () => {
     const [on, off, missingKey, noRecord] = tenants(4);
-    vi.mocked(Tenant.find).mockReturnValue({ select: () => ({ lean: () => Promise.resolve([on, off, missingKey, noRecord]) }) } as any);
+    vi.mocked(listActiveTenantZones).mockResolvedValue([on, off, missingKey, noRecord]);
     vi.mocked(preloadSettings).mockResolvedValue(new Map<string, any>([
-      [String(on._id), { automationSettings: { autoX: true } }],
-      [String(off._id), { automationSettings: { autoX: false } }],
-      [String(missingKey._id), { automationSettings: {} }],
+      [on.id, { automationSettings: { autoX: true } }],
+      [off.id, { automationSettings: { autoX: false } }],
+      [missingKey.id, { automationSettings: {} }],
     ]));
     const seen: string[] = [];
     await forEachTenant(null, async (t) => { seen.push(t.tenantId); }, { setting: 'autoX' });
     expect(preloadSettings).toHaveBeenCalledTimes(1);
-    expect(seen.sort()).toEqual([on, missingKey, noRecord].map((t) => String(t._id)).sort());
+    expect(seen.sort()).toEqual([on, missingKey, noRecord].map((t) => t.id).sort());
   });
 
   it('runs a single named clinic whatever its setting', async () => {
     const [one] = tenants(1);
-    vi.mocked(Tenant.findById).mockReturnValue({ select: () => ({ lean: () => Promise.resolve(one) }) } as any);
-    const results = await forEachTenant(String(one._id), async () => 'ok', { setting: 'autoX' });
+    vi.mocked(getTenantZone).mockResolvedValue(one);
+    const results = await forEachTenant(one.id, async () => 'ok', { setting: 'autoX' });
     expect(results).toHaveLength(1);
     expect(preloadSettings).not.toHaveBeenCalled();
   });
@@ -65,18 +65,3 @@ describe('rotate', () => {
   });
 });
 
-describe('claimForSend', () => {
-  it('claims only a record that is unsent and not freshly claimed by another run', async () => {
-    const updateOne = vi.fn().mockResolvedValue({ modifiedCount: 1 });
-    expect(await claimForSend({ updateOne }, { _id: 'a', reminderSentAt: { $exists: false } }, 'reminderClaimedAt')).toBe(true);
-    const [filter, update] = updateOne.mock.calls[0];
-    expect(filter.$and[0]).toEqual({ _id: 'a', reminderSentAt: { $exists: false } });
-    const stale = filter.$and[1].$or[2].reminderClaimedAt.$lt as Date;
-    expect(Date.now() - stale.getTime()).toBeGreaterThanOrEqual(CLAIM_TTL_MS - 1000);
-    expect(update.$set.reminderClaimedAt).toBeInstanceOf(Date);
-  });
-
-  it('reports a record someone else claimed', async () => {
-    expect(await claimForSend({ updateOne: vi.fn().mockResolvedValue({ modifiedCount: 0 }) }, { _id: 'a' }, 'c')).toBe(false);
-  });
-});

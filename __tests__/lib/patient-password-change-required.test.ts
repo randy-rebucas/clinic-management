@@ -2,14 +2,12 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 // Every record is active at session version 0 (the subject's tokens carry pv 0).
 vi.mock('@/lib/data/patient-auth', () => ({
   patientSessionState: vi.fn(async () => ({ active: true, sessionVersion: 0, revoked: [] })),
   getSignInPatient: vi.fn(),
 }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), info: vi.fn(), warn: vi.fn() } }));
-vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn(), find: vi.fn() } }));
 vi.mock('@/lib/data/emcr-accounts', () => ({
   emcrAccountSessionRow: vi.fn(),
   findEmcrAccount: vi.fn(),
@@ -18,7 +16,6 @@ vi.mock('@/lib/data/emcr-accounts', () => ({
 vi.mock('@/app/lib/refresh-tokens', () => ({ issueRefreshToken: vi.fn().mockResolvedValue('rt'), REFRESH_TOKEN_TTL_SECONDS: 60 }));
 
 import { decodeJwt } from 'jose';
-import Patient from '@/models/Patient';
 import { emcrAccountSessionRow, findEmcrAccount } from '@/lib/data/emcr-accounts';
 import { getSignInPatient } from '@/lib/data/patient-auth';
 import { issuePatientToken, verifyPatientSession } from '@/app/lib/dal';
@@ -33,17 +30,6 @@ const ACCOUNT_ID = '507f1f77bcf86cd799439044';
 const TENANT = '507f1f77bcf86cd799439011';
 const PHONE = '+639171234567';
 const subject = { _id: PATIENT_ID, patientCode: 'P-1', email: 'p@x.y', sessionVersion: 0 };
-
-/** A query chain: .select()/.limit() return it, .lean() and await give `value`. */
-function chain(value: unknown) {
-  const q: any = {
-    select: () => q,
-    limit: () => q,
-    lean: () => Promise.resolve(value),
-    then: (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) => Promise.resolve(value).then(resolve, reject),
-  };
-  return q;
-}
 
 const tempAccount = {
   _id: ACCOUNT_ID,
@@ -60,8 +46,6 @@ const bearer = (token: string, url = 'http://localhost/api/patients/me') =>
 
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.mocked(Patient.findById).mockImplementation((() =>
-    chain({ ...subject, active: true, phone: PHONE, firstName: 'Ana', lastName: 'Cruz' })) as any);
   vi.mocked(getSignInPatient).mockResolvedValue({ ...subject, active: true, phone: PHONE, firstName: 'Ana', lastName: 'Cruz' } as any);
   vi.mocked(findEmcrAccount).mockResolvedValue({ ...tempAccount, sessionVersion: 0 });
   vi.mocked(emcrAccountSessionRow).mockResolvedValue({

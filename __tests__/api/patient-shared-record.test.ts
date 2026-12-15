@@ -1,9 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { Types } from 'mongoose';
+import { newId } from '@/lib/db/ids';
 import { sharedSignInChanges } from '@/app/api/patients/_lib/shared-record';
 
-const A = new Types.ObjectId();
-const B = new Types.ObjectId();
+const A = newId();
+const B = newId();
 const before = { phone: '09171234567', email: 'ana@x.test', dateOfBirth: new Date('1990-05-01'), tenantIds: [A, B] };
 
 describe('sharedSignInChanges', () => {

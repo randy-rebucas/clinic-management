@@ -1,19 +1,15 @@
 // Daily Reports Generation Automation
 // Automatically generates and sends daily reports
 
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Appointment from '@/models/Appointment';
-import Visit from '@/models/Visit';
-import Invoice from '@/models/Invoice';
+import { dailyReportFigures } from '@/lib/data/automations';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { dayRangeInTz, dayRangeOffsetInTz, formatInTz, combineDateAndTimeInTz } from '@/lib/tz';
-import { Types } from 'mongoose';
 import { forEachTenant, getTenantTimezone, getTenantStaff, automationEnabled, type AutomationTenant } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface DailyReportOptions {
-  tenantId?: string | Types.ObjectId;
+  tenantId?: string | IdLike;
   /** Any instant inside the clinic-local day to report on. */
   date?: Date;
   /** Clinic-local calendar day "yyyy-MM-dd" (takes precedence over `date`). */
@@ -40,58 +36,23 @@ export async function generateDailyReport(options: DailyReportOptions = {}): Pro
   error?: string;
 }> {
   try {
-    await connectDB();
-
     if (!options.tenantId) {
       return { success: false, error: 'Tenant is required' };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
+    const tenantId = String(options.tenantId).toLowerCase();
     const tz = await getTenantTimezone(tenantId);
     const { start: dateStart, end: dateEnd } = await resolveDayRange(options, tz);
 
-    const tenantFilter = { tenantId };
-    const inDay = { $gte: dateStart, $lte: dateEnd };
+    const figures = await dailyReportFigures(tenantId, dateStart, dateEnd);
+    const newPatients = figures.newPatients;
+    const totalVisits = figures.visits;
+    const completedVisits = figures.closedVisits;
+    const newInvoices = figures.newInvoices;
+    const paidInvoices = figures.paidInvoices;
 
-    const [
-      newPatients,
-      appointmentsByStatus,
-      totalVisits,
-      completedVisits,
-      newInvoices,
-      paidInvoices,
-      outstandingBalance,
-      revenueByMethod,
-    ] = await Promise.all([
-      Patient.countDocuments({ tenantIds: tenantId, createdAt: inDay }),
-      Appointment.aggregate([
-        { $match: { ...tenantFilter, appointmentDate: inDay } },
-        { $group: { _id: '$status', count: { $sum: 1 } } },
-      ]),
-      Visit.countDocuments({ ...tenantFilter, date: inDay }),
-      Visit.countDocuments({ ...tenantFilter, date: inDay, status: 'closed' }),
-      Invoice.countDocuments({ ...tenantFilter, createdAt: inDay }),
-      Invoice.countDocuments({ ...tenantFilter, 'payments.date': inDay, status: 'paid' }),
-      Invoice.aggregate([
-        { $match: { ...tenantFilter, status: { $in: ['unpaid', 'partial'] } } },
-        { $group: { _id: null, total: { $sum: '$outstandingBalance' } } },
-      ]),
-      Invoice.aggregate([
-        { $match: { ...tenantFilter, 'payments.date': inDay } },
-        { $unwind: '$payments' },
-        { $match: { 'payments.date': inDay } },
-        { $group: { _id: '$payments.method', total: { $sum: '$payments.amount' } } },
-      ]),
-    ]);
-
-    const byStatus = appointmentsByStatus.reduce((acc: Record<string, number>, item: any) => {
-      acc[item._id || 'unknown'] = item.count;
-      return acc;
-    }, {});
+    const byStatus: Record<string, number> = figures.appointmentsByStatus;
     const totalAppointments = Object.values(byStatus).reduce((a: number, b: number) => a + b, 0);
-    const byMethod = revenueByMethod.reduce((acc: Record<string, number>, item: any) => {
-      acc[item._id || 'other'] = item.total || 0;
-      return acc;
-    }, {});
+    const byMethod: Record<string, number> = figures.revenueByMethod;
     // Revenue = payments received during the day (not invoice totals).
     const totalRevenue = Object.values(byMethod).reduce((a: number, b: number) => a + b, 0);
 
@@ -114,7 +75,7 @@ export async function generateDailyReport(options: DailyReportOptions = {}): Pro
           newInvoices,
           paidInvoices,
           totalRevenue,
-          outstandingBalance: outstandingBalance[0]?.total || 0,
+          outstandingBalance: figures.outstanding,
           revenueByMethod: byMethod,
         },
       },
@@ -140,14 +101,14 @@ async function sendTenantDailyReport(tenant: AutomationTenant, options: DailyRep
     return { success: true, sent: 0, errors: 0 };
   }
 
-  const reportResult = await generateDailyReport({ ...options, tenantId: tenant.tenantObjectId });
+  const reportResult = await generateDailyReport({ ...options, tenantId: tenant.tenantId });
   if (!reportResult.success || !reportResult.report) {
     return { success: false, sent: 0, errors: 0, error: reportResult.error || 'Failed to generate report' };
   }
 
   let recipients: string[] = options.recipients || [];
   if (recipients.length === 0) {
-    const users = await getTenantStaff(tenant.tenantObjectId, ['admin', 'accountant'], 'email');
+    const users = await getTenantStaff(tenant.tenantId, ['admin', 'accountant'], 'email');
     recipients = users.map((u: any) => u.email).filter(Boolean);
   }
   if (recipients.length === 0) {
@@ -179,7 +140,6 @@ async function sendTenantDailyReport(tenant: AutomationTenant, options: DailyRep
  */
 export async function sendDailyReport(options: DailyReportOptions = {}): Promise<SendResult & { tenants?: unknown[] }> {
   try {
-    await connectDB();
     const runs = await forEachTenant(options.tenantId, (t) => sendTenantDailyReport(t, options), { setting: 'autoDailyReports' });
     let sent = 0;
     let errors = 0;

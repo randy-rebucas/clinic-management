@@ -1,9 +1,8 @@
 import 'server-only';
 import type { NextRequest } from 'next/server';
-import { Types } from 'mongoose';
-import Medicine from '@/models/Medicine';
 import { createAuditLog } from '@/lib/audit';
-import { tenantFilter, type TenantSession } from '@/lib/api/tenant-session';
+import { type TenantSession } from '@/lib/api/tenant-session';
+import { medicineNamesById } from '@/lib/data/medicines';
 import { STOCK_CATEGORIES } from '@/lib/inventory';
 
 /**
@@ -43,10 +42,7 @@ const dateWords = (v: unknown) =>
   blank(v) ? null : new Date(v as string).toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' });
 
 async function medicineNames(tenantId: string, ids: unknown[]): Promise<Map<string, string>> {
-  const wanted = [...new Set(ids.filter((v) => !blank(v)).map(String))].filter((id) => Types.ObjectId.isValid(id));
-  if (!wanted.length) return new Map();
-  const rows = await Medicine.find(tenantFilter(tenantId, { _id: { $in: wanted } })).select('name').lean<{ _id: unknown; name: string }[]>();
-  return new Map(rows.map((r) => [String(r._id), r.name]));
+  return medicineNamesById(tenantId, ids.filter((v) => !blank(v)).map(String));
 }
 
 /**

@@ -1,10 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import bcrypt from 'bcryptjs';
-import connectDB from '@/lib/mongodb';
 import logger from '@/lib/logger';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import User from '@/models/User';
-import { tenantScope } from '@/models/staff-user-link';
+import { findTenantlessUserWithPassword, getRepRow, updateRep } from '@/lib/data/reps';
 import { sanitizeEmail } from '@/app/lib/security';
 import { applyAuthRateLimits, applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { isMedRepSelfSignupEnabled } from '@/lib/medrep-signup';
@@ -16,6 +13,7 @@ import {
   issueActivationToken,
   publicOrigin,
 } from '@/lib/medrep-app-signup';
+import { readJson } from '@/lib/api/validate';
 
 const INVALID = () => NextResponse.json({ success: false, error: 'Invalid email or password.' }, { status: 401 });
 const PASS_EXPIRED = () =>
@@ -26,8 +24,6 @@ const PASS_EXPIRED = () =>
 
 let dummyHash: string | null = null;
 const getDummyHash = () => (dummyHash ??= bcrypt.hashSync('timing-equalizer-not-a-password', 12));
-
-const REP_FIELDS = 'firstName lastName company email isActivated paymentStatus';
 
 /**
  * POST /api/medical-representatives/onboard/app/checkout
@@ -47,21 +43,20 @@ export async function POST(request: NextRequest) {
 
   let body: { email?: unknown; password?: unknown; activationToken?: unknown; returnUrl?: unknown };
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request body.' }, { status: 400 });
   }
 
   try {
-    await connectDB();
-    let rep;
+    let row;
     if (body.activationToken !== undefined) {
       const limited = await applyRateLimit(request, rateLimiters.auth);
       if (limited) return limited;
       const owner = await findRepByActivationToken(body.activationToken);
       if (!owner) return PASS_EXPIRED();
-      rep = await MedicalRepresentative.findById(owner._id).select(REP_FIELDS);
-      if (!rep) return PASS_EXPIRED();
+      row = await getRepRow(owner._id);
+      if (!row) return PASS_EXPIRED();
     } else {
       const email = typeof body.email === 'string' ? sanitizeEmail(body.email) : '';
       const password = typeof body.password === 'string' ? body.password : '';
@@ -70,12 +65,13 @@ export async function POST(request: NextRequest) {
       const limited = await applyAuthRateLimits(request, `medrep:${email}`);
       if (limited) return limited;
 
-      const user = await User.findOne({ email, ...tenantScope(null) }).select('+password medicalRepresentativeProfile');
+      const user = await findTenantlessUserWithPassword(email);
       const match = await bcrypt.compare(password, user?.password || getDummyHash());
       if (!user || !user.password || !match || !user.medicalRepresentativeProfile) return INVALID();
-      rep = await MedicalRepresentative.findById(user.medicalRepresentativeProfile).select(REP_FIELDS);
-      if (!rep) return INVALID();
+      row = await getRepRow(user.medicalRepresentativeProfile);
+      if (!row) return INVALID();
     }
+    const rep = { _id: row.id, firstName: row.firstName, lastName: row.lastName, company: row.company, email: row.email, isActivated: row.isActivated, paymentStatus: row.paymentStatus };
 
     if (rep.isActivated || rep.paymentStatus === 'completed') {
       return NextResponse.json({ success: false, error: 'Your account is already activated. Sign in.', code: 'ALREADY_ACTIVE' }, { status: 409 });
@@ -96,7 +92,7 @@ export async function POST(request: NextRequest) {
 
     const returnUrl = typeof body.returnUrl === 'string' ? body.returnUrl : null;
     const checkoutUrl = await createActivationCheckout({ rep, fee, origin: publicOrigin(request.nextUrl.origin), returnUrl });
-    await MedicalRepresentative.updateOne({ _id: rep._id }, { $set: { paymentAmount: fee } });
+    await updateRep(rep._id, { paymentAmount: fee });
     const pass = await issueActivationToken(rep._id);
     return NextResponse.json(
       {

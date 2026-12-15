@@ -1,5 +1,5 @@
 import mongoose, { Schema, Document, Types } from 'mongoose';
-import { nextSequence, formatCode } from '@/lib/counters';
+import { nextSequence, formatCode } from './counters';
 
 export type ReferralStatus = 'pending' | 'accepted' | 'completed' | 'declined' | 'cancelled';
 export type ReferralType = 'doctor_to_doctor' | 'patient_to_patient' | 'external';

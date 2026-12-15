@@ -1,21 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { recordPatientRefused } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Referral from '@/models/Referral';
+import { patientReferralPage } from '@/lib/data/patient-app-records';
+import { selectPaths } from '@/lib/data/patient-app';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
-import { parsePagination, resolveTenantFilter } from '../_lib/patient-scope';
+import { parsePagination, resolveTenantScope } from '../_lib/patient-scope';
+import { activeSessionPatient } from '../_lib/owned-record';
 import { linkedRecords } from '../_lib/linked-records';
 import { clinicNames } from '../_lib/clinic-names';
 import { dropFields, LOCKED_REFERRAL_DROP } from '../_lib/locked-list';
 import { requireActiveEmcr } from '@/lib/emcr/activation';
-import {
-  PATIENT_REFERRAL_FILTER,
-  PATIENT_REFERRAL_SELECT,
-  patientReferralPopulates,
-  toPatientReferral,
-} from './_lib/referral-view';
+import { PATIENT_REFERRAL_SELECT, toPatientReferral } from './_lib/referral-view';
 
 /**
  * GET /api/patients/me/referrals
@@ -28,32 +22,19 @@ export async function GET(request: NextRequest) {
   if (!session) return patientAuthError(request);
 
   try {
-    await connectDB();
-
-    const patient = await Patient.findById(session.patientId).select('active email tenantIds accountId').lean();
-    if (!patient) {
-      return NextResponse.json({ success: false, error: 'Patient not found.' }, { status: 404 });
-    }
-    if ((patient as any).active === false) {
-      await recordPatientRefused(patient as any, request, 'access');
-      return NextResponse.json({ success: false, error: 'Account is inactive.' }, { status: 403 });
-    }
+    const patient = await activeSessionPatient(request, session);
+    if (patient instanceof NextResponse) return patient;
 
     const searchParams = request.nextUrl.searchParams;
     const { page, limit, skip } = parsePagination(searchParams, { defaultLimit: 20, maxLimit: 50 });
 
-    const linked = await linkedRecords(patient as any);
-    const tenant = resolveTenantFilter(linked.tenantIds, session, searchParams.get('tenantId'));
+    const linked = await linkedRecords(patient);
+    const tenant = resolveTenantScope(linked.tenantIds, session, searchParams.get('tenantId'));
     if (!tenant.ok) return tenant.response;
 
-    const query = { patient: { $in: linked.patientIds }, ...tenant.filter, ...PATIENT_REFERRAL_FILTER };
-
-    let find = Referral.find(query).select(PATIENT_REFERRAL_SELECT);
-    for (const populate of patientReferralPopulates(linked.patientIds)) find = find.populate(populate);
-    const [rows, total] = await Promise.all([
-      find.sort({ referredDate: -1, _id: -1 }).skip(skip).limit(limit).lean<Record<string, any>[]>(),
-      Referral.countDocuments(query),
-    ]);
+    // Never patient-to-patient referrals; doctors and this person's appointment populated.
+    const { docs, total } = await patientReferralPage({ patientIds: linked.patientIds, tenantIds: tenant.scope }, { skip, limit });
+    const rows = docs.map((d) => selectPaths(d, PATIENT_REFERRAL_SELECT));
     const names = await clinicNames(rows.map((r) => r.tenantId));
 
     // Without an active eMCR year: who to and when, not why (locked-list.ts).

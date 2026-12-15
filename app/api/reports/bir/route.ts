@@ -1,28 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Invoice from '@/models/Invoice';
+import { birBookRows, type BirBookRow } from '@/lib/data/reports';
+import type { InvoiceTaxBreakdown } from '@/lib/db/schema';
 import { openReport } from '../_lib/report-range';
 
 const MAX_ROWS = 5000;
 
-interface Row {
-  _id: string;
-  serialNo: string;
-  issuedAt: string;
-  invoiceNumber: string;
-  status: string;
-  total: number;
-  taxBreakdown?: {
-    grossSales?: number;
-    vatableSales?: number;
-    vatAmount?: number;
-    vatExemptSales?: number;
-    zeroRatedSales?: number;
-    statutoryDiscount?: number;
-  };
-  discounts?: { type: string; amount?: number; idNumber?: string }[];
-  patient?: { firstName?: string; lastName?: string };
-}
+type Row = BirBookRow;
 
 /**
  * GET /api/reports/bir?period=|startDate=&endDate=
@@ -34,28 +17,10 @@ interface Row {
 export async function GET(request: NextRequest) {
   const open = await openReport(request, 'bir');
   if (open instanceof NextResponse) return open;
-  const { tenantObjectId, tz, start, end } = open;
+  const { tenantId, tz, start, end } = open;
 
   try {
-    await connectDB();
-    const rows = await Invoice.aggregate<Row>([
-      { $match: { tenantId: tenantObjectId, 'bir.serialNo': { $type: 'string' }, 'bir.issuedAt': { $gte: start, $lte: end } } },
-      { $sort: { 'bir.issuedAt': 1, _id: 1 } },
-      { $limit: MAX_ROWS + 1 },
-      { $lookup: { from: 'patients', localField: 'patient', foreignField: '_id', as: 'p', pipeline: [{ $match: { tenantIds: tenantObjectId } }, { $project: { firstName: 1, lastName: 1 } }] } },
-      {
-        $project: {
-          serialNo: '$bir.serialNo',
-          issuedAt: { $dateToString: { format: '%Y-%m-%d', date: '$bir.issuedAt', timezone: tz } },
-          invoiceNumber: 1,
-          status: 1,
-          total: { $ifNull: ['$total', 0] },
-          taxBreakdown: 1,
-          discounts: 1,
-          patient: { $first: '$p' },
-        },
-      },
-    ]);
+    const rows = await birBookRows(tenantId, tz, start, end, MAX_ROWS + 1);
 
     const truncated = rows.length > MAX_ROWS;
     const list = rows.slice(0, MAX_ROWS);
@@ -89,7 +54,7 @@ export async function GET(request: NextRequest) {
         totals.cancelled += 1;
         continue;
       }
-      const t = r.taxBreakdown ?? {};
+      const t: Partial<InvoiceTaxBreakdown> = r.taxBreakdown ?? {};
       const discount = (r.discounts ?? []).reduce((s, x) => s + (Number(x.amount) || 0), 0);
       const add = { gross: t.grossSales ?? r.total, vatable: t.vatableSales ?? 0, vat: t.vatAmount ?? 0, exempt: t.vatExemptSales ?? 0, zero: t.zeroRatedSales ?? 0, discount, net: r.total };
       for (const k of Object.keys(add) as (keyof typeof add)[]) {

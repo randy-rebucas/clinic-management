@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { recordPatientRefused } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
 import { requireActiveEmcr } from '@/lib/emcr/activation';
+import { activeSessionPatient } from '../_lib/owned-record';
 import { requestOrigin } from '@/lib/signed-link';
 import {
   createShareLink,
@@ -14,20 +12,7 @@ import {
   parseShareLinkInput,
   toShareLinkView,
 } from '@/lib/health-summary-share';
-
-type PatientLean = { _id: unknown; active?: boolean; email?: string; tenantIds?: unknown[] };
-
-/** 404 / 403 for a missing or inactive record, as the other /me routes answer. */
-async function refuseInactive(request: NextRequest, patientId: string): Promise<NextResponse | null> {
-  await connectDB();
-  const patient = await Patient.findById(patientId).select('active email tenantIds').lean<PatientLean | null>();
-  if (!patient) return NextResponse.json({ success: false, error: 'Patient not found.' }, { status: 404 });
-  if (patient.active === false) {
-    await recordPatientRefused(patient, request, 'access');
-    return NextResponse.json({ success: false, error: 'Account is inactive.' }, { status: 403 });
-  }
-  return null;
-}
+import { readJson } from '@/lib/api/validate';
 
 /**
  * GET /api/patients/me/share-links
@@ -40,8 +25,8 @@ export async function GET(request: NextRequest) {
   if (!session) return patientAuthError(request);
 
   try {
-    const refused = await refuseInactive(request, session.patientId);
-    if (refused) return refused;
+    const refused = await activeSessionPatient(request, session);
+    if (refused instanceof NextResponse) return refused;
     const now = new Date();
     const links = await listShareLinks(session.patientId, now);
     return NextResponse.json({
@@ -66,12 +51,12 @@ export async function POST(request: NextRequest) {
   const locked = await requireActiveEmcr(session, 'health_summary');
   if (locked) return locked;
 
-  const parsed = parseShareLinkInput(await request.json().catch(() => null));
+  const parsed = parseShareLinkInput(await readJson(request).catch(() => null));
   if (!parsed.ok) return NextResponse.json({ success: false, error: parsed.error }, { status: 400 });
 
   try {
-    const refused = await refuseInactive(request, session.patientId);
-    if (refused) return refused;
+    const refused = await activeSessionPatient(request, session);
+    if (refused instanceof NextResponse) return refused;
 
     const created = await createShareLink(session, parsed.value);
     if (!created.ok) {

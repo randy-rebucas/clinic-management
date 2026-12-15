@@ -2,25 +2,25 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createHmac } from 'crypto';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/middleware/rate-limit', () => ({
   consumeRateLimit: vi.fn().mockResolvedValue({ allowed: true, count: 1, limit: 120, retryAfter: 60, resetTime: 0 }),
 }));
-vi.mock('@/models/ApiKey', () => ({ default: { findOne: vi.fn(), updateOne: vi.fn().mockReturnValue({ catch: vi.fn() }) } }));
-vi.mock('@/models/Tenant', () => ({ default: { findById: vi.fn() } }));
+vi.mock('@/lib/data/developer', () => ({
+  findApiKeyByKeyId: vi.fn(),
+  tenantApiPlan: vi.fn(),
+  touchApiKey: vi.fn().mockResolvedValue(undefined),
+}));
 vi.mock('dns/promises', () => ({ lookup: vi.fn() }));
 
 import { NextRequest } from 'next/server';
 import { lookup } from 'dns/promises';
-import ApiKey from '@/models/ApiKey';
-import Tenant from '@/models/Tenant';
+import { findApiKeyByKeyId, tenantApiPlan } from '@/lib/data/developer';
 import { consumeRateLimit } from '@/lib/middleware/rate-limit';
 import { generateApiKey, parseApiKey, requireApiKey, isApiError } from '@/lib/api-keys';
 import { signPayload, checkWebhookUrl } from '@/lib/webhooks';
 import { serializeAppointment, serializePatient } from '@/lib/public-api';
 
 const TENANT = '507f1f77bcf86cd799439011';
-const lean = (v: unknown) => ({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(v) }) });
 
 function req(key?: string) {
   return new NextRequest('https://api.example.test/api/v1/patients', { headers: key ? { authorization: `Bearer ${key}` } : {} });
@@ -28,12 +28,21 @@ function req(key?: string) {
 
 function setup(opts: { scopes?: string[]; revoked?: boolean; plan?: string; expires?: number } = {}) {
   const { key, keyId, secretHash } = generateApiKey();
-  vi.mocked(ApiKey.findOne).mockReturnValue(
-    lean({ _id: 'k1', keyId, secretHash, tenantId: TENANT, scopes: opts.scopes ?? ['patients:read'], revokedAt: opts.revoked ? new Date() : undefined }) as any
-  );
-  vi.mocked(Tenant.findById).mockReturnValue(
-    lean({ status: 'active', subscription: { plan: opts.plan ?? 'professional', status: 'active', expiresAt: new Date(Date.now() + (opts.expires ?? 86_400_000)) } }) as any
-  );
+  vi.mocked(findApiKeyByKeyId).mockResolvedValue({
+    id: 'k1',
+    secretHash,
+    tenantId: TENANT,
+    scopes: (opts.scopes ?? ['patients:read']) as any,
+    revokedAt: opts.revoked ? new Date() : null,
+    lastUsedAt: null,
+  });
+  void keyId;
+  vi.mocked(tenantApiPlan).mockResolvedValue({
+    status: 'active',
+    plan: (opts.plan ?? 'professional') as any,
+    subscriptionStatus: 'active',
+    expiresAt: new Date(Date.now() + (opts.expires ?? 86_400_000)),
+  });
   return key;
 }
 

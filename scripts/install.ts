@@ -2,44 +2,11 @@ import { config } from 'dotenv';
 import { resolve } from 'path';
 import { execSync } from 'child_process';
 import { existsSync, readFileSync, writeFileSync } from 'fs';
-import mongoose from 'mongoose';
 import readline from 'readline';
 import { validateEnv } from '../lib/env-validation';
-import connectDB from '../lib/mongodb';
-import { registerAllModels } from '../models';
-import {
-  AuditLog,
-  Notification,
-  Queue,
-  Membership,
-  Referral,
-  Document,
-  Invoice,
-  Procedure,
-  Imaging,
-  LabResult,
-  Prescription,
-  Visit,
-  Appointment,
-  InventoryItem,
-  Medicine,
-  Service,
-  Room,
-  Patient,
-  MedicalRepresentative,
-  MedicalTechnologist,
-  Accountant,
-  Receptionist,
-  Nurse,
-  Doctor,
-  Admin,
-  Staff,
-  User,
-  Permission,
-  Role,
-  Settings,
-  Tenant,
-} from '../models';
+import { closeDb } from '../lib/db';
+import { pingDatabase, wipeAllTables } from '../lib/data/install-reset';
+import { ensureSettings, findSettings, type SettingsValues } from '../lib/data/settings';
 
 // Load environment variables
 config({ path: resolve(process.cwd(), '.env.local') });
@@ -50,8 +17,25 @@ const rl = readline.createInterface({
   output: process.stdout,
 });
 
+// Answers are queued as lines arrive, so piped input (all lines at once) works like typing.
+const lines: string[] = [];
+const waiting: ((line: string) => void)[] = [];
+let inputClosed = false;
+rl.on('line', (line) => {
+  const next = waiting.shift();
+  if (next) next(line);
+  else lines.push(line);
+});
+rl.on('close', () => {
+  inputClosed = true;
+  for (const next of waiting.splice(0)) next('');
+});
+
 function question(query: string): Promise<string> {
-  return new Promise((resolve) => rl.question(query, resolve));
+  process.stdout.write(query);
+  if (lines.length) return Promise.resolve(lines.shift()!);
+  if (inputClosed) return Promise.resolve('');
+  return new Promise((resolve) => waiting.push(resolve));
 }
 
 function log(message: string, type: 'info' | 'success' | 'error' | 'warning' = 'info') {
@@ -123,9 +107,9 @@ function createEnvFile(): boolean {
     log('Using .env.example as template', 'info');
   } else {
     // Create a basic template
-    template = `# MongoDB Connection
-MONGODB_URI=mongodb://localhost:27017/myclinicsoft
-# Or use MongoDB Atlas: mongodb+srv://username:password@cluster.mongodb.net/myclinicsoft
+    template = `# PostgreSQL Connection
+DATABASE_URL=postgres://clinic:clinic@127.0.0.1:5432/clinic_management
+# Or a hosted database, e.g. Neon: postgres://user:password@host/dbname?sslmode=require
 
 # Session Secret (generate with: openssl rand -base64 32)
 SESSION_SECRET=your-session-secret-here-minimum-32-characters-long
@@ -157,7 +141,7 @@ SESSION_SECRET=your-session-secret-here-minimum-32-characters-long
 
   writeFileSync(envLocalPath, template);
   log('.env.local file created', 'success');
-  log('Please edit .env.local and add your MongoDB connection string and SESSION_SECRET', 'warning');
+  log('Please edit .env.local and add your DATABASE_URL and SESSION_SECRET', 'warning');
   return true;
 }
 
@@ -171,9 +155,9 @@ async function validateEnvironment(): Promise<boolean> {
     return false;
   }
 
-  // Check MONGODB_URI
-  if (!process.env.MONGODB_URI) {
-    log('MONGODB_URI is not set in .env.local', 'error');
+  // Check DATABASE_URL
+  if (!process.env.DATABASE_URL) {
+    log('DATABASE_URL is not set in .env.local', 'error');
     return false;
   }
 
@@ -192,26 +176,28 @@ async function validateEnvironment(): Promise<boolean> {
   return true;
 }
 
-async function testMongoConnection(): Promise<boolean> {
+function databaseLabel(): string {
   try {
-    log('Testing MongoDB connection...', 'info');
-    const MONGODB_URI = process.env.MONGODB_URI;
-    if (!MONGODB_URI) {
-      log('MONGODB_URI is not set', 'error');
+    const url = new URL(process.env.DATABASE_URL ?? '');
+    return `${url.hostname}${url.port ? `:${url.port}` : ''}${url.pathname}`;
+  } catch {
+    return '(unparsable DATABASE_URL)';
+  }
+}
+
+async function testDatabaseConnection(): Promise<boolean> {
+  try {
+    log('Testing database connection...', 'info');
+    if (!process.env.DATABASE_URL) {
+      log('DATABASE_URL is not set', 'error');
       return false;
     }
-
-    await mongoose.connect(MONGODB_URI, {
-      bufferCommands: false,
-      serverSelectionTimeoutMS: 5000,
-    });
-    
-    log('MongoDB connection successful', 'success');
-    await mongoose.connection.close();
+    await pingDatabase();
+    log(`Database connection successful (${databaseLabel()})`, 'success');
     return true;
   } catch (error: any) {
-    log(`MongoDB connection failed: ${error.message}`, 'error');
-    log('Please check your MONGODB_URI in .env.local', 'warning');
+    log(`Database connection failed: ${error.message}`, 'error');
+    log('Please check your DATABASE_URL in .env.local', 'warning');
     return false;
   }
 }
@@ -255,98 +241,32 @@ async function createAdminUser(): Promise<boolean> {
 async function createBaseSettings(): Promise<boolean> {
   try {
     log('Creating base app settings...', 'info');
-    await connectDB();
-    registerAllModels();
-
     // Check if global settings already exist
-    const existingSettings = await Settings.findOne({
-      $or: [{ tenantId: { $exists: false } }, { tenantId: null }]
-    });
-
-    if (existingSettings) {
+    if (await findSettings(null)) {
       log('Base app settings already exist', 'info');
-      await mongoose.connection.close();
       return true;
     }
 
-    // Create default base settings
-    const defaultSettings = {
+    // Create default base settings: the column defaults (business hours, appointment, billing,
+    // queue and other sections) are the same values; only the timezone differs from them.
+    const defaultSettings: SettingsValues = {
       clinicName: 'MyClinicSoft',
-      clinicAddress: '',
-      clinicPhone: '',
-      clinicEmail: '',
-      clinicWebsite: '',
-      taxId: '',
-      licenseNumber: '',
-      businessHours: [
-        { day: 'monday', open: '09:00', close: '17:00', closed: false },
-        { day: 'tuesday', open: '09:00', close: '17:00', closed: false },
-        { day: 'wednesday', open: '09:00', close: '17:00', closed: false },
-        { day: 'thursday', open: '09:00', close: '17:00', closed: false },
-        { day: 'friday', open: '09:00', close: '17:00', closed: false },
-        { day: 'saturday', open: '09:00', close: '13:00', closed: false },
-        { day: 'sunday', open: '09:00', close: '13:00', closed: true },
-      ],
-      appointmentSettings: {
-        defaultDuration: 30,
-        reminderHoursBefore: [24, 2],
-        allowOnlineBooking: true,
-        requireConfirmation: false,
-        maxAdvanceBookingDays: 90,
-        minAdvanceBookingHours: 2,
-      },
-      communicationSettings: {
-        smsEnabled: true,
-        emailEnabled: false,
-        appointmentReminders: true,
-        labResultNotifications: true,
-        invoiceReminders: true,
-      },
-      billingSettings: {
-        currency: 'PHP',
-        taxRate: 0,
-        paymentTerms: 30,
-        lateFeePercentage: 0,
-        invoicePrefix: 'INV',
-        allowPartialPayments: true,
-      },
-      queueSettings: {
-        enableQueue: true,
-        autoAssignRooms: false,
-        estimatedWaitTimeMinutes: 15,
-        displayQueuePublicly: false,
-      },
       generalSettings: {
         timezone: 'UTC',
         dateFormat: 'MM/DD/YYYY',
-        timeFormat: '12h' as const,
+        timeFormat: '12h',
         itemsPerPage: 20,
         enableAuditLog: true,
         sessionTimeoutMinutes: 480, // 8 hours
       },
-      integrationSettings: {
-        twilioEnabled: false,
-        smtpEnabled: false,
-      },
-      displaySettings: {
-        theme: 'light' as const,
-        sidebarCollapsed: false,
-        showNotifications: true,
-      },
     };
 
-    await Settings.create(defaultSettings);
+    await ensureSettings(null, defaultSettings);
     log('Base app settings created successfully', 'success');
-    await mongoose.connection.close();
     return true;
   } catch (error: any) {
     log(`Failed to create base app settings: ${error.message}`, 'error');
     console.error(error);
-    try {
-      await mongoose.connection.close();
-    } catch (closeError) {
-      // Ignore close errors
-    }
     return false;
   }
 }
@@ -354,116 +274,57 @@ async function createBaseSettings(): Promise<boolean> {
 async function resetDatabase(): Promise<boolean> {
   try {
     log('Connecting to database...', 'info');
-    await connectDB();
-    registerAllModels();
-
-    if (mongoose.connection.readyState !== 1) {
-      log('Database not connected', 'error');
-      return false;
-    }
-
-    // .env.local can hold production credentials (vercel env pull): show what is about to be wiped.
-    log(`Database: ${mongoose.connection.host}/${mongoose.connection.name}`, 'warning');
-    log('\n⚠️  WARNING: This will delete ALL data from the database!', 'warning');
-    const confirm1 = await question('Type "RESET" to confirm: ');
-    if (confirm1 !== 'RESET') {
-      log('Reset cancelled', 'info');
-      return false;
-    }
-
-    const confirm2 = await question('Are you absolutely sure? This cannot be undone! (yes/no): ');
-    if (confirm2.toLowerCase() !== 'yes') {
-      log('Reset cancelled', 'info');
-      return false;
-    }
-
-    log('Resetting database (this may take a moment)...', 'info');
-    const deletionResults: { [key: string]: number } = {};
-
-    try {
-      // Delete in order: dependent models first, then base models
-      // Note: Tenant is deleted last as it's the base for multi-tenant architecture
-      const deletions = await Promise.all([
-        // Audit & Notifications
-        AuditLog.deleteMany({}).then(result => { deletionResults['auditlogs'] = result.deletedCount; }),
-        Notification.deleteMany({}).then(result => { deletionResults['notifications'] = result.deletedCount; }),
-        // Queue & Membership
-        Queue.deleteMany({}).then(result => { deletionResults['queues'] = result.deletedCount; }),
-        Membership.deleteMany({}).then(result => { deletionResults['memberships'] = result.deletedCount; }),
-        // Documents & Referrals
-        Referral.deleteMany({}).then(result => { deletionResults['referrals'] = result.deletedCount; }),
-        Document.deleteMany({}).then(result => { deletionResults['documents'] = result.deletedCount; }),
-        // Billing
-        Invoice.deleteMany({}).then(result => { deletionResults['invoices'] = result.deletedCount; }),
-        // Clinical records
-        Procedure.deleteMany({}).then(result => { deletionResults['procedures'] = result.deletedCount; }),
-        Imaging.deleteMany({}).then(result => { deletionResults['imaging'] = result.deletedCount; }),
-        LabResult.deleteMany({}).then(result => { deletionResults['labresults'] = result.deletedCount; }),
-        Prescription.deleteMany({}).then(result => { deletionResults['prescriptions'] = result.deletedCount; }),
-        Visit.deleteMany({}).then(result => { deletionResults['visits'] = result.deletedCount; }),
-        Appointment.deleteMany({}).then(result => { deletionResults['appointments'] = result.deletedCount; }),
-        // Inventory & Catalog
-        InventoryItem.deleteMany({}).then(result => { deletionResults['inventoryitems'] = result.deletedCount; }),
-        Medicine.deleteMany({}).then(result => { deletionResults['medicines'] = result.deletedCount; }),
-        Service.deleteMany({}).then(result => { deletionResults['services'] = result.deletedCount; }),
-        Room.deleteMany({}).then(result => { deletionResults['rooms'] = result.deletedCount; }),
-        // Patient
-        Patient.deleteMany({}).then(result => { deletionResults['patients'] = result.deletedCount; }),
-        // Profile models (these have post-save hooks that create Users)
-        MedicalRepresentative.deleteMany({}).then(result => { deletionResults['medicalrepresentatives'] = result.deletedCount; }),
-        Accountant.deleteMany({}).then(result => { deletionResults['accountants'] = result.deletedCount; }),
-        MedicalTechnologist.deleteMany({}).then(result => { deletionResults['medicaltechnologists'] = result.deletedCount; }),
-        Receptionist.deleteMany({}).then(result => { deletionResults['receptionists'] = result.deletedCount; }),
-        Nurse.deleteMany({}).then(result => { deletionResults['nurses'] = result.deletedCount; }),
-        Doctor.deleteMany({}).then(result => { deletionResults['doctors'] = result.deletedCount; }),
-        Admin.deleteMany({}).then(result => { deletionResults['admins'] = result.deletedCount; }),
-        Staff.deleteMany({}).then(result => { deletionResults['staff'] = result.deletedCount; }),
-        // Auth (delete users last since profiles reference them)
-        User.deleteMany({}).then(result => { deletionResults['users'] = result.deletedCount; }),
-        Permission.deleteMany({}).then(result => { deletionResults['permissions'] = result.deletedCount; }),
-        Role.deleteMany({}).then(result => { deletionResults['roles'] = result.deletedCount; }),
-        // Settings (optional - might want to keep)
-        Settings.deleteMany({}).then(result => { deletionResults['settings'] = result.deletedCount; }),
-        // Tenant (delete last as it's the base for multi-tenant architecture)
-        Tenant.deleteMany({}).then(result => { deletionResults['tenants'] = result.deletedCount; }),
-      ]);
-
-      await Promise.all(deletions);
-      const totalDeleted = Object.values(deletionResults).reduce((sum, count) => sum + count, 0);
-
-      log('Database reset complete', 'success');
-      log(`Total documents deleted: ${totalDeleted}`, 'info');
-      
-      console.log('\nDeletion Summary:');
-      Object.entries(deletionResults).forEach(([collection, count]) => {
-        if (count > 0) {
-          console.log(`  ${collection}: ${count} documents`);
-        }
-      });
-
-      await mongoose.connection.close();
-
-      // Automatically run seed data script
-      log('\nRunning seed data script to recreate base settings and sample data...', 'info');
-      try {
-        execSync('npm run seed', { stdio: 'inherit' });
-        log('Seed data created successfully', 'success');
-      } catch (error: any) {
-        log(`Failed to run seed data: ${error.message}`, 'warning');
-        log('You can run seed data manually later with: npm run seed', 'info');
-      }
-
-      return true;
-    } catch (error: any) {
-      log(`Error resetting database: ${error.message}`, 'error');
-      console.error(error);
-      await mongoose.connection.close();
-      return false;
-    }
+    await pingDatabase();
   } catch (error: any) {
     log(`Failed to connect to database: ${error.message}`, 'error');
     return false;
   }
+
+  // .env.local can hold production credentials (vercel env pull): show what is about to be wiped.
+  log(`Database: ${databaseLabel()}`, 'warning');
+  log('\n⚠️  WARNING: This will delete ALL data from the database!', 'warning');
+  const confirm1 = await question('Type "RESET" to confirm: ');
+  if (confirm1 !== 'RESET') {
+    log('Reset cancelled', 'info');
+    return false;
+  }
+
+  const confirm2 = await question('Are you absolutely sure? This cannot be undone! (yes/no): ');
+  if (confirm2.toLowerCase() !== 'yes') {
+    log('Reset cancelled', 'info');
+    return false;
+  }
+
+  log('Resetting database (this may take a moment)...', 'info');
+  try {
+    // Every table in one transaction; the specialty list and platform settings are kept.
+    const deletionResults = await wipeAllTables();
+    const totalDeleted = Object.values(deletionResults).reduce((sum, count) => sum + count, 0);
+
+    log('Database reset complete', 'success');
+    log(`Total rows deleted: ${totalDeleted}`, 'info');
+
+    console.log('\nDeletion Summary:');
+    Object.entries(deletionResults).forEach(([table, count]) => {
+      console.log(`  ${table}: ${count} rows`);
+    });
+  } catch (error: any) {
+    log(`Error resetting database: ${error.message}`, 'error');
+    console.error(error);
+    return false;
+  }
+
+  // Automatically run seed data script
+  log('\nRunning seed data script to recreate base settings and sample data...', 'info');
+  try {
+    execSync('npm run seed', { stdio: 'inherit' });
+    log('Seed data created successfully', 'success');
+  } catch (error: any) {
+    log(`Failed to run seed data: ${error.message}`, 'warning');
+    log('You can run seed data manually later with: npm run seed', 'info');
+  }
+
+  return true;
 }
 
 async function main() {
@@ -476,6 +337,7 @@ async function main() {
   if (resetOption) {
     const resetSuccess = await resetDatabase();
     rl.close();
+    await closeDb();
     process.exit(resetSuccess ? 0 : 1);
     return;
   }
@@ -509,7 +371,7 @@ async function main() {
   createEnvFile();
 
   // Check if user wants to continue
-  const continueSetup = await question('\nHave you updated .env.local with your MongoDB URI and SESSION_SECRET? (y/n): ');
+  const continueSetup = await question('\nHave you updated .env.local with your DATABASE_URL and SESSION_SECRET? (y/n): ');
   if (continueSetup.toLowerCase() !== 'y' && continueSetup.toLowerCase() !== 'yes') {
     log('Please update .env.local and run this script again', 'warning');
     rl.close();
@@ -528,10 +390,10 @@ async function main() {
     process.exit(1);
   }
 
-  // Step 5: Test MongoDB connection
-  log('\nStep 5: Testing MongoDB connection...', 'info');
-  if (!(await testMongoConnection())) {
-    log('Please check your MongoDB connection and run this script again', 'error');
+  // Step 5: Test database connection
+  log('\nStep 5: Testing database connection...', 'info');
+  if (!(await testDatabaseConnection())) {
+    log('Please check your database connection and run this script again', 'error');
     rl.close();
     process.exit(1);
   }
@@ -539,6 +401,8 @@ async function main() {
   // Step 6: Create base app settings
   log('\nStep 6: Creating base app settings...', 'info');
   await createBaseSettings();
+  // The seed, admin and tenant steps run as their own processes.
+  await closeDb();
 
   // Step 7: Run seed data (optional)
   log('\nStep 7: Database seeding (optional)...', 'info');

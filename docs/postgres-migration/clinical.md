@@ -101,7 +101,8 @@ General rules for every model here:
 - **Flattened:**
   - `request.*` → `request_*`, because `request.testType` and `request.urgency` are filtered, regex-searched, projected and aggregated.
   - `thirdPartyLab.*` → `third_party_*`, because the webhook filters on `externalRequestId`, `status` and `labCode`. Key mapping: `labName` → `thirdPartyLabName`, `labId` → `thirdPartyLabId`, `labCode` → `thirdPartyLabCode`, and the others become `thirdParty<Field>`.
-- **jsonb:** `results` and `referenceRanges` (Mixed) and `abnormalFlags` (a Map of String) are jsonb.
+- **json:** `results` (Mixed) is `json`, not `jsonb`: jsonb sorts the keys, and the order the lab entered is the order the values are shown in.
+- **jsonb:** `referenceRanges` (Mixed) and `abnormalFlags` (a Map of String) are jsonb; they are looked up by name.
 - **Child table:** `attachments[]` → `lab_result_attachments`, because it is pushed, looked up by `_id` with `$elemMatch`, and totalled for storage.
 - `orderCode` is shared by the tests of one order and keeps its partial non-unique index `(tenant_id, order_code)`. Tests keep their own unique `request_code`. Grouping logic: `scripts/migrate-lab-order-codes.ts`, which must have been run on prod before the copy, or orderCode will be null on old rows.
 

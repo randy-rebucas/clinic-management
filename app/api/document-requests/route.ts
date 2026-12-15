@@ -1,11 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import DocumentRequest, { DOCUMENT_REQUEST_KINDS } from '@/models/DocumentRequest';
-import Patient from '@/models/Patient';
-import '@/models/User';
-import '@/models/Visit';
+import { DOCUMENT_REQUEST_KINDS } from '@/lib/domain/DocumentRequest';
+import { listDocumentRequests, pendingDocumentRequestCount, type DocumentRequestKind, type DocumentRequestStatus } from '@/lib/data/document-requests';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { KIND_LABELS, PURPOSE_LABELS, patientRequestStatus } from '@/lib/document-requests';
 import { missingAbstractFields } from '@/lib/clinical-abstract';
 import logger from '@/lib/logger';
@@ -33,32 +30,14 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    await connectDB();
     const [rows, pending] = await Promise.all([
-      DocumentRequest.find({ tenantId: ctx.tenantObjectId, status, ...(kind ? { kind } : {}) })
-        .populate({ path: 'decidedBy', select: 'name' })
-        .populate({ path: 'abstractAuthor', select: 'name' })
-        .populate({
-          path: 'visit',
-          select: 'visitCode date status provider treatmentPlan.followUp.instructions',
-          match: { tenantId: ctx.tenantObjectId },
-          populate: { path: 'provider', select: 'name' },
-        })
-        .sort({ createdAt: status === 'pending' ? 1 : -1 })
-        .limit(200)
-        .lean<any[]>(),
-      DocumentRequest.countDocuments({ tenantId: ctx.tenantObjectId, status: 'pending' }),
+      listDocumentRequests(ctx.tenantId, { status: status as DocumentRequestStatus, kind: (kind || undefined) as DocumentRequestKind | undefined, limit: 200 }),
+      pendingDocumentRequestCount(ctx.tenantId),
     ]);
-    const patients = rows.length
-      ? await Patient.find(patientTenantFilter(ctx.tenantId, { _id: { $in: rows.map((r) => r.patient) } }))
-          .select('firstName lastName patientCode dateOfBirth')
-          .lean<any[]>()
-      : [];
-    const byId = new Map(patients.map((p) => [String(p._id), p]));
 
     const now = new Date();
     const requests = rows.map((r) => {
-      const p = byId.get(String(r.patient));
+      const p = r.patient;
       const v = r.visit;
       return {
         id: String(r._id),
@@ -79,8 +58,8 @@ export async function GET(request: NextRequest) {
               visitCode: v.visitCode,
               date: v.date,
               status: v.status,
-              provider: v.provider?.name ?? null,
-              hasRecommendations: !!v.treatmentPlan?.followUp?.instructions,
+              provider: v.provider ?? null,
+              hasRecommendations: !!v.followUpInstructions,
             }
           : null,
         // clinical_abstract: whether it's written yet, and by whom.

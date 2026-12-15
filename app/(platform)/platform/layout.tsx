@@ -1,8 +1,7 @@
 import type { Metadata } from 'next';
 import PlatformNav from '@/components/platform/PlatformNav';
 import { verifyPlatformSession } from '@/lib/platform-auth';
-import connectDB from '@/lib/mongodb';
-import SupportRequest from '@/models/SupportRequest';
+import { waitingSupportRequestCount } from '@/lib/data/support';
 import { supportWaitingCount } from '@/lib/support-chat';
 
 export const metadata: Metadata = {
@@ -19,11 +18,7 @@ export default async function PlatformLayout({ children }: { children: React.Rea
   const session = await verifyPlatformSession();
   if (!session) return <div className="min-h-screen bg-gray-50">{children}</div>;
 
-  await connectDB();
-  const [waiting, chatWaiting] = await Promise.all([
-    SupportRequest.countDocuments({ status: { $in: ['open', 'in-progress'] }, lastReplyBy: { $ne: 'platform' } }),
-    supportWaitingCount(),
-  ]);
+  const [waiting, chatWaiting] = await Promise.all([waitingSupportRequestCount(), supportWaitingCount()]);
 
   return (
     <div className="min-h-screen bg-gray-50">

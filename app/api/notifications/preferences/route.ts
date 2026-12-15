@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import NotificationPreference from '@/models/NotificationPreference';
+import { getNotificationPreferences, saveNotificationPreferences, type StoredPreferences } from '@/lib/data/notifications';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { MAX_PAUSE_MS, TIME_OF_DAY, isValidTimezone, type QuietHours } from '@/lib/notification-policy';
 import { requireNotificationScope, isNotificationScopeError } from '../_lib/scope';
@@ -34,9 +32,7 @@ const preferencesSchema = z
   })
   .refine((body) => body.pausedUntil !== undefined || body.quietHours !== undefined, 'Nothing to update');
 
-type StoredPreferences = { pausedUntil?: Date | null; quietHours?: QuietHours } | null;
-
-const view = (row: StoredPreferences) => ({
+const view = (row: StoredPreferences | null) => ({
   pausedUntil: row?.pausedUntil ? row.pausedUntil.toISOString() : null,
   quietHours: row?.quietHours ?? DEFAULT_QUIET_HOURS,
 });
@@ -47,10 +43,7 @@ export async function GET() {
   if (isNotificationScopeError(scope)) return scope;
 
   try {
-    await connectDB();
-    const row = await NotificationPreference.findOne({ userId: new Types.ObjectId(scope.session.userId) })
-      .select('pausedUntil quietHours')
-      .lean<StoredPreferences>();
+    const row = await getNotificationPreferences(scope.session.userId);
     return NextResponse.json({ success: true, data: view(row) });
   } catch (error) {
     console.error('Error fetching notification preferences:', error);
@@ -68,17 +61,10 @@ export async function PUT(request: NextRequest) {
   const { pausedUntil, quietHours } = parsed.data;
 
   try {
-    await connectDB();
-    const row = await NotificationPreference.findOneAndUpdate(
-      { userId: new Types.ObjectId(scope.session.userId) },
-      {
-        $set: {
-          ...(pausedUntil !== undefined ? { pausedUntil: pausedUntil ? new Date(pausedUntil) : null } : {}),
-          ...(quietHours ? { quietHours } : {}),
-        },
-      },
-      { upsert: true, new: true }
-    ).lean<StoredPreferences>();
+    const row = await saveNotificationPreferences(scope.session.userId, {
+      ...(pausedUntil !== undefined ? { pausedUntil: pausedUntil ? new Date(pausedUntil) : null } : {}),
+      ...(quietHours ? { quietHours } : {}),
+    });
     return NextResponse.json({ success: true, data: view(row) });
   } catch (error) {
     console.error('Error saving notification preferences:', error);

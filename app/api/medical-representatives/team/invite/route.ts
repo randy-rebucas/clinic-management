@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import RepTeam from '@/models/RepTeam';
+import { clearTeamInvite, joinInvitedTeam, teamName } from '@/lib/data/reps';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { teamCoverage } from '@/lib/rep-billing';
 import { requireRepSession, isRepSessionError } from '../../_lib/rep-session';
@@ -26,13 +25,13 @@ export async function POST(request: NextRequest) {
     if (!teamId) return teamError(404, 'You have no pending invite.', 'NO_INVITE');
 
     if (!parsed.data.accept) {
-      await MedicalRepresentative.updateOne({ _id: me._id }, { $unset: { teamInvite: 1 } });
+      await clearTeamInvite(me._id);
       return NextResponse.json({ success: true, message: 'Invite declined' });
     }
 
-    const team = await RepTeam.findById(teamId).select('name').lean<any>();
-    if (!team) {
-      await MedicalRepresentative.updateOne({ _id: me._id }, { $unset: { teamInvite: 1 } });
+    const name = await teamName(teamId);
+    if (name === null) {
+      await clearTeamInvite(me._id);
       return teamError(404, 'That team no longer exists.', 'NO_INVITE');
     }
     if (me.teamId) return teamError(409, 'You are already on a team. Leave it first.', 'ALREADY_ON_TEAM');
@@ -42,12 +41,8 @@ export async function POST(request: NextRequest) {
       return teamError(409, 'The team has no free seat. Ask your manager to add one.', 'TEAM_FULL');
     }
 
-    const res = await MedicalRepresentative.updateOne(
-      { _id: me._id, 'teamInvite.teamId': teamId, teamId: { $exists: false } },
-      { $set: { teamId }, $unset: { teamInvite: 1 } }
-    );
-    if (!res.modifiedCount) return teamError(409, 'The invite changed. Reload and try again.', 'INVITE_CHANGED');
-    return NextResponse.json({ success: true, data: { id: String(teamId), name: team.name, role: 'member' } });
+    if (!(await joinInvitedTeam(me._id, teamId))) return teamError(409, 'The invite changed. Reload and try again.', 'INVITE_CHANGED');
+    return NextResponse.json({ success: true, data: { id: teamId, name, role: 'member' } });
   } catch (error) {
     console.error('Answer rep team invite error:', error);
     return NextResponse.json({ success: false, error: 'Internal server error' }, { status: 500 });

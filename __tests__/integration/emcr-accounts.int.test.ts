@@ -142,7 +142,7 @@ describe('passwords and sessions', () => {
     const later = new Date(Date.now() + 86_400_000);
     await db().insert(healthSummaryShareLinks).values([
       { tokenHash: 'live', patientId: holder, accountId: account._id, expiresAt: later },
-      { tokenHash: 'expired', patientId: holder, accountId: account._id, expiresAt: new Date(Date.now() - 1000) },
+      { tokenHash: 'expired', patientId: holder, accountId: account._id, expiresAt: new Date(Date.now() - 60_000) },
       { tokenHash: 'other', patientId: holder, accountId: other._id, expiresAt: later },
     ]);
     expect(await bumpEmcrAccountSessionVersion(account._id)).toBe(1);

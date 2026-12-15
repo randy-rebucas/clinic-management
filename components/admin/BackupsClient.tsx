@@ -337,7 +337,7 @@ function Figures({ summary, now }: { summary: BackupSummary; now: number }) {
           </div>
           <p className={`mt-2 text-sm ${near ? 'font-medium text-amber-800' : 'text-gray-500'}`}>
             {near
-              ? 'Close to the limit: soon the clinic will need database-level backups (Atlas snapshots or scripts/backup)'
+              ? 'Close to the limit: soon the clinic will need database-level backups (the database host’s snapshots)'
               : 'An in-app backup can hold up to this much'}
           </p>
         </section>

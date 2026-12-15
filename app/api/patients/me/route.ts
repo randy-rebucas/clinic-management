@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { recordPatientRefused } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { patientProfile, updatePatientSelf } from '@/lib/data/patient-app-account';
+import { selectPaths } from '@/lib/data/patient-app';
 import logger from '@/lib/logger';
 import { z } from 'zod';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
+import { readJson } from '@/lib/api/validate';
 
 const optionalText = (max: number) => z.string().trim().max(max).optional();
 
@@ -78,16 +79,12 @@ function validationMessage(issue: { code: string; path: PropertyKey[]; message: 
   return `${label}: ${issue.message}`;
 }
 
-/** Flatten parsed input into dotted $set paths so untouched sub-fields are preserved. */
-function toSetPaths(input: Record<string, Record<string, string | undefined> | undefined>) {
-  const set: Record<string, string> = {};
-  for (const [group, fields] of Object.entries(input)) {
-    if (!fields) continue;
-    for (const [key, value] of Object.entries(fields)) {
-      if (value !== undefined) set[`${group}.${key}`] = value;
-    }
-  }
-  return set;
+/** The profile as the app reads it: the allowlisted fields, with Mongoose's array defaults. */
+function profileFields(doc: Record<string, unknown>) {
+  const out = selectPaths(doc, PATIENT_PROFILE_FIELDS);
+  out.allergies = out.allergies ?? [];
+  out.preExistingConditions = out.preExistingConditions ?? [];
+  return out;
 }
 
 /**
@@ -104,50 +101,31 @@ export async function GET(request: NextRequest) {
   const withPhoto = (request.nextUrl.searchParams.get('include') ?? '').split(',').map((v) => v.trim()).includes('photo');
 
   try {
-    await connectDB();
+    const profile = await patientProfile(session.patientId, withPhoto);
 
-    // Profile fields plus what this handler needs internally (never sent): active, tenantIds
-    // for the refusal audit, and the password hash only to derive `hasPassword`.
-    const [patientWithPw, photoOnFile] = await Promise.all([
-      Patient.findById(session.patientId)
-        .select(`${PATIENT_PROFILE_FIELDS} active tenantIds +password${withPhoto ? ' +profileImage' : ''}`)
-        .lean(),
-      // Without the picture, only whether there is one (the document is not sent back).
-      withPhoto ? null : Patient.exists({ _id: session.patientId, profileImage: { $exists: true, $nin: [null, ''] } }),
-    ]);
-
-    if (!patientWithPw) {
+    if (!profile) {
       return NextResponse.json(
         { success: false, error: 'Patient not found.' },
         { status: 404 }
       );
     }
 
-    if ((patientWithPw as any).active === false) {
-      await recordPatientRefused(patientWithPw as any, request, 'access');
+    if (!profile.active) {
+      await recordPatientRefused({ _id: profile.doc._id, email: profile.doc.email as string | undefined, tenantIds: profile.tenantIds }, request, 'access');
       return NextResponse.json(
         { success: false, error: 'Account is inactive. Please contact the clinic.' },
         { status: 403 }
       );
     }
 
-    // Strip the internals before sending — only a boolean flag for the password
-    const {
-      password: _pw,
-      active: _active,
-      tenantIds: _tenantIds,
-      profileImage: _profileImage,
-      ...safePatient
-    } = patientWithPw as any;
-
     return NextResponse.json({
       success: true,
       data: {
-        ...safePatient,
+        ...profileFields(profile.doc),
         // Always present, so the app can tell "no picture" from an older server (field missing).
-        hasProfileImage: withPhoto ? !!_profileImage : !!photoOnFile,
-        ...(withPhoto ? { profileImage: _profileImage || null } : {}),
-        hasPassword: !!_pw,
+        hasProfileImage: profile.hasProfileImage,
+        ...(withPhoto ? { profileImage: profile.profileImage || null } : {}),
+        hasPassword: profile.hasPassword,
       },
     });
   } catch (error: any) {
@@ -169,11 +147,9 @@ export async function PATCH(request: NextRequest) {
   if (!session) return patientAuthError(request);
 
   try {
-    await connectDB();
-
     let body: Record<string, any>;
     try {
-      body = await request.json();
+      body = await readJson(request);
     } catch {
       return NextResponse.json(
         { success: false, error: 'Invalid request format' },
@@ -201,28 +177,25 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
-    const updates = toSetPaths(parsed.data);
-    if (Object.keys(updates).length === 0) {
+    const hasUpdate = Object.values(parsed.data).some(
+      (group) => group && Object.values(group).some((value) => value !== undefined)
+    );
+    if (!hasUpdate) {
       return NextResponse.json(
         { success: false, error: 'No valid fields to update' },
         { status: 400 }
       );
     }
 
-    const patient = await Patient.findByIdAndUpdate(
-      session.patientId,
-      { $set: updates },
-      { new: true, runValidators: true }
-    )
-      .select(PATIENT_PROFILE_FIELDS)
-      .lean();
+    const updated = await updatePatientSelf(session.patientId, parsed.data);
 
-    if (!patient) {
+    if (!updated) {
       return NextResponse.json(
         { success: false, error: 'Patient not found.' },
         { status: 404 }
       );
     }
+    const patient = profileFields(updated);
 
     logger.info('Patient updated own profile', { patientId: session.patientId });
 
@@ -233,15 +206,6 @@ export async function PATCH(request: NextRequest) {
     });
   } catch (error: any) {
     logger.error('Error updating patient profile', error as Error);
-    if (error.name === 'ValidationError') {
-      const messages = Object.values(error.errors ?? {})
-        .map((e: any) => e.message)
-        .join(', ');
-      return NextResponse.json(
-        { success: false, error: messages || 'Validation error' },
-        { status: 400 }
-      );
-    }
     return NextResponse.json(
       { success: false, error: 'Failed to update profile' },
       { status: 500 }

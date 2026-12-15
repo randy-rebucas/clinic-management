@@ -3,13 +3,26 @@ import { createHmac } from 'crypto';
 
 vi.mock('server-only', () => ({}));
 
-import { verifyWebhookSignature } from '@/lib/lab-integration';
+import { handleLabResultWebhook, verifyWebhookSignature } from '@/lib/lab-integration';
 
 const SECRET = 'lab-secret';
 const BODY = '{"requestId":"R1","results":{"k":"3.2"}}';
 const sign = (data: string) => `sha256=${createHmac('sha256', SECRET).update(data).digest('hex')}`;
 const now = 1_800_000_000_000;
 const ts = String(now / 1000);
+
+describe('a partner result\'s abnormal flags', () => {
+  const read = (abnormalFlags: unknown) => handleLabResultWebhook({} as any, { requestId: 'R1', results: { wbc: 7 }, abnormalFlags });
+
+  it('takes a map of text, and an empty list or nothing as no flags', async () => {
+    expect((await read({ wbc: 'high' }))?.abnormalFlags).toEqual({ wbc: 'high' });
+    for (const none of [undefined, null, []]) expect(await read(none)).toMatchObject({ abnormalFlags: undefined });
+  });
+
+  it('refuses anything else', async () => {
+    for (const bad of ['high', 3, ['high'], { wbc: 1 }, { wbc: { flag: 'high' } }]) expect(await read(bad)).toBeNull();
+  });
+});
 
 describe('lab webhook signature', () => {
   afterEach(() => vi.unstubAllEnvs());

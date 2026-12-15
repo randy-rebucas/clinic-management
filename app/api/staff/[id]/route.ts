@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
+import { FOREIGN_KEY_VIOLATION, pgError } from '@/lib/db/errors';
 import { deleteStaffProfile, getStaffProfile, staffProfileKey, updateStaffProfile, type StaffProfile } from '@/lib/data/staff';
 import { findAccountByEmail, findTenantAccount, updateTenantAccount } from '@/lib/data/users';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
@@ -240,7 +241,15 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
       );
     }
 
-    await deleteStaffProfile(tenantId, staffType, id, user?.id ?? null);
+    try {
+      await deleteStaffProfile(tenantId, staffType, id, user?.id ?? null);
+    } catch (error) {
+      if (pgError(error)?.code !== FOREIGN_KEY_VIOLATION) throw error;
+      return NextResponse.json(
+        { success: false, error: `${name} is named on records here. Mark them inactive and close their sign-in instead.` },
+        { status: 409 }
+      );
+    }
     if (user) await revokeUserSessions(user.id);
 
     await createAuditLog({

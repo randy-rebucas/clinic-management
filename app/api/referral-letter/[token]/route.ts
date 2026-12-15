@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Referral from '@/models/Referral';
 import { getSettings } from '@/lib/settings';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { issueSeal } from '@/lib/document-seal';
 import { loadSigner } from '@/lib/doctor-signature';
 import { htmlToPdf, pdfFilename, pdfHeaders } from '@/lib/pdf';
-import { populateReferralForLetter, referralLetterHtml, referralLetterUnavailable } from '@/lib/referral-letter';
+import { getReferralForLetter, referralOwner } from '@/lib/data/referrals';
+import { referralLetterHtml, referralLetterUnavailable } from '@/lib/referral-letter';
 import { readReferralLetterLinkToken } from '@/lib/referral-letter-link';
 import { createAuditLog } from '@/lib/audit';
 import { consumeRateLimit, getClientIp } from '@/lib/middleware/rate-limit';
@@ -33,12 +32,11 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   }
 
   try {
-    await connectDB();
-    const found = await Referral.findById(id).select('tenantId patient').lean<{ tenantId?: unknown; patient?: unknown } | null>();
-    const tenantId = found?.tenantId ? String(found.tenantId) : null;
+    const found = await referralOwner(id);
+    const tenantId = found?.tenantId ?? null;
     if (!tenantId) return NextResponse.json({ success: false, error: 'Referral letter not available.' }, { status: 404 });
 
-    const referral = await populateReferralForLetter(Referral.findOne({ _id: id, tenantId: found!.tenantId }), found!.tenantId);
+    const referral = await getReferralForLetter(tenantId, id);
     // Checked again here: the referral may have been cancelled since the link was made.
     if (!referral || referralLetterUnavailable(referral)) {
       return NextResponse.json({ success: false, error: 'Referral letter not available.' }, { status: 404 });
@@ -66,7 +64,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       action: 'download',
       resource: 'referral',
       resourceId: id,
-      dataSubject: found!.patient ? String(found!.patient) : undefined,
+      dataSubject: found!.patientId,
       isSensitive: true,
       description: `Patient downloaded referral letter ${referral.referralCode} (copy #${seal.printNumber})`,
       ipAddress: getClientIp(request.headers),

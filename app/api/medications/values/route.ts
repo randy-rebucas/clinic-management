@@ -1,9 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
-import Medicine from '@/models/Medicine';
+import { medicineNamed, recentVisitMedicines } from '@/lib/data/medicines';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
-import { escapeRegex } from '@/lib/utils';
 
 const FIELDS = ['dosage', 'frequency', 'duration', 'instructions'] as const;
 type Field = (typeof FIELDS)[number];
@@ -23,25 +20,12 @@ export async function GET(request: NextRequest) {
   if (isTenantSessionError(ctx)) return ctx;
 
   try {
-    await connectDB();
     const name = (request.nextUrl.searchParams.get('name') || '').trim().slice(0, 100);
     const nameKey = name.toLowerCase();
 
     const [rows, medicine] = await Promise.all([
-      Visit.aggregate([
-        { $match: { tenantId: ctx.tenantObjectId, 'treatmentPlan.medications.0': { $exists: true } } },
-        { $sort: { date: -1 } },
-        { $limit: 1000 },
-        { $unwind: '$treatmentPlan.medications' },
-        { $limit: RECENT_MEDICATIONS },
-        { $replaceRoot: { newRoot: '$treatmentPlan.medications' } },
-        { $project: { _id: 0, name: 1, dosage: 1, frequency: 1, duration: 1, instructions: 1 } },
-      ]),
-      name
-        ? Medicine.findOne({ tenantId: ctx.tenantObjectId, active: true, name: new RegExp(`^${escapeRegex(name)}$`, 'i') })
-            .select('standardDosage standardFrequency duration')
-            .lean<{ standardDosage?: string; standardFrequency?: string; duration?: string } | null>()
-        : null,
+      recentVisitMedicines(ctx.tenantId, RECENT_MEDICATIONS),
+      name ? medicineNamed(ctx.tenantId, name, { activeOnly: true }) : null,
     ]);
 
     const data = {} as MedicineValues;

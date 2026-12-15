@@ -1,16 +1,21 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
-import { Types } from 'mongoose';
 import { createAuditLog } from '@/lib/audit';
-import DocumentRequest, { DOCUMENT_REQUEST_KINDS, DOCUMENT_REQUEST_PURPOSES } from '@/models/DocumentRequest';
-import Visit from '@/models/Visit';
+import { DOCUMENT_REQUEST_KINDS, DOCUMENT_REQUEST_PURPOSES } from '@/lib/domain/DocumentRequest';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 import { requireActiveEmcr } from '@/lib/emcr/activation';
 import { getTenantContext } from '@/lib/tenant';
 import { getClientIp } from '@/lib/middleware/rate-limit';
-import { formatCode, maxCodeSeed, nextSequence } from '@/lib/counters';
+import {
+  DocumentRequestPendingError,
+  certifiableVisit,
+  createPatientDocumentRequest,
+  patientDocumentRequests,
+  pendingDocumentRequestExists,
+} from '@/lib/data/patient-app-schedule';
+import type { DocumentRequestKind } from '@/lib/data/document-requests';
 import {
   DOCUMENT_AVAILABLE_DAYS,
   KIND_CODE_PREFIX,
@@ -19,12 +24,10 @@ import {
   PURPOSE_LABELS,
   toPatientDocumentRequest,
 } from '@/lib/document-requests';
-import { memberTenantIds, resolveTenantFilter } from '../_lib/patient-scope';
+import { memberTenantIds, resolveTenantScope } from '../_lib/patient-scope';
 import { recordAtClinic } from '../_lib/linked-records';
 import { clinicNames } from '../_lib/clinic-names';
 import { signedInPatient } from './_lib/request-scope';
-
-const VISIT_POPULATE = { path: 'visit', select: 'visitCode date' } as const;
 
 /**
  * GET /api/patients/me/document-requests?tenantId&kind
@@ -38,22 +41,20 @@ export async function GET(request: NextRequest) {
   if (locked) return locked;
 
   try {
-    const me = await signedInPatient(request, session.patientId);
+    const me = await signedInPatient(request, session);
     if (me instanceof NextResponse) return me;
     const params = request.nextUrl.searchParams;
-    const tenant = resolveTenantFilter(me.linked.tenantIds, session, params.get('tenantId'));
+    const tenant = resolveTenantScope(me.linked.tenantIds, session, params.get('tenantId'));
     if (!tenant.ok) return tenant.response;
     const kind = params.get('kind');
     if (kind && !(DOCUMENT_REQUEST_KINDS as readonly string[]).includes(kind)) {
       return NextResponse.json({ success: false, error: 'Invalid kind' }, { status: 400 });
     }
 
-    const rows = await DocumentRequest.find({ patient: { $in: me.linked.patientIds }, ...tenant.filter, ...(kind ? { kind } : {}) })
-      .select('-decidedBy -downloadCount -lastDownloadedAt -cutoff')
-      .populate(VISIT_POPULATE)
-      .sort({ createdAt: -1 })
-      .limit(50)
-      .lean<Record<string, any>[]>();
+    const rows = await patientDocumentRequests(
+      { patientIds: me.linked.patientIds, tenantIds: tenant.scope },
+      (kind as DocumentRequestKind) || undefined
+    );
     const names = await clinicNames(rows.map((r) => r.tenantId));
 
     return NextResponse.json({
@@ -131,66 +132,53 @@ export async function POST(request: NextRequest) {
     if (isValidationError(parsed)) return parsed;
     const body = parsed.data;
 
-    const me = await signedInPatient(request, session.patientId);
+    const me = await signedInPatient(request, session);
     if (me instanceof NextResponse) return me;
-    const clinics = memberTenantIds(me.linked.tenantIds, session).map(String);
+    const clinics = memberTenantIds(me.linked.tenantIds, session);
     const ctx = await getTenantContext();
 
-    let tenantId: Types.ObjectId;
-    let patientId: Types.ObjectId | null;
-    let visit: { _id: Types.ObjectId; visitCode?: string; date?: Date } | null = null;
+    let tenantId: string;
+    let patientId: string | null;
+    let visit: { _id: string; visitCode?: string; date?: Date } | null = null;
 
     if (body.kind === 'medical_certificate') {
       // One of this person's own visits that the clinic has written up (not a draft or cancelled).
-      visit = await Visit.findOne({
-        _id: new Types.ObjectId(body.visitId),
-        patient: { $in: me.linked.patientIds },
-        tenantId: { $in: clinics.map((id) => new Types.ObjectId(id)) },
-        status: { $in: ['open', 'closed'] },
-      })
-        .select('tenantId patient visitCode date')
-        .lean<{ _id: Types.ObjectId; tenantId: Types.ObjectId; patient: Types.ObjectId; visitCode?: string; date?: Date } | null>();
-      if (!visit) return visitNotFound();
-      tenantId = (visit as any).tenantId;
-      patientId = (visit as any).patient;
-      if (ctx.tenantId && ctx.tenantId !== String(tenantId)) return visitNotFound();
+      const found = await certifiableVisit(body.visitId!, me.linked.patientIds, clinics);
+      if (!found) return visitNotFound();
+      const { tenantId: visitClinic, patient: visitPatient, ...header } = found;
+      visit = header;
+      tenantId = visitClinic;
+      patientId = visitPatient;
+      if (ctx.tenantId && ctx.tenantId.toLowerCase() !== tenantId) return visitNotFound();
     } else {
-      const wanted = body.tenantId ?? (clinics.length === 1 ? clinics[0] : null);
+      const wanted = body.tenantId?.toLowerCase() ?? (clinics.length === 1 ? clinics[0] : null);
       if (!wanted) {
         return NextResponse.json({ success: false, code: 'CHOOSE_CLINIC', error: 'Choose the clinic to ask.' }, { status: 400 });
       }
-      if (!clinics.includes(wanted) || (ctx.tenantId && ctx.tenantId !== wanted)) return clinicNotFound();
-      tenantId = new Types.ObjectId(wanted);
+      if (!clinics.includes(wanted) || (ctx.tenantId && ctx.tenantId.toLowerCase() !== wanted)) return clinicNotFound();
+      tenantId = wanted;
       // Each clinic keeps its own record of this person; the request is made on that one.
       patientId = recordAtClinic(me.linked, tenantId);
       if (!patientId) return clinicNotFound();
     }
 
     const already = 'You already have a request like this waiting at the clinic. Cancel it first to change it.';
-    if (await DocumentRequest.exists({ tenantId, patient: patientId, kind: body.kind, status: 'pending' })) {
+    if (await pendingDocumentRequestExists(tenantId, patientId, body.kind)) {
       return conflict('ALREADY_PENDING', already);
     }
 
-    const prefix = KIND_CODE_PREFIX[body.kind];
-    const seq = await nextSequence(
-      tenantId,
-      `document_request:${body.kind}`,
-      maxCodeSeed(DocumentRequest, 'requestCode', { tenantId, kind: body.kind })
-    );
     let created;
     try {
-      created = await DocumentRequest.create({
-        tenantId,
-        patient: patientId,
+      created = await createPatientDocumentRequest(tenantId, patientId, {
         kind: body.kind,
-        requestCode: formatCode(prefix, seq),
+        prefix: KIND_CODE_PREFIX[body.kind],
         purpose: body.purpose,
         purposeNote: body.purposeNote || undefined,
-        ...(visit ? { visit: visit._id } : body.kind === 'medical_records' ? { periodFrom: body.periodFrom, periodTo: body.periodTo } : {}),
+        ...(visit ? { visitId: visit._id } : body.kind === 'medical_records' ? { periodFrom: body.periodFrom, periodTo: body.periodTo } : {}),
       });
-    } catch (err: any) {
+    } catch (err) {
       // Two taps at once: the partial unique index keeps one pending request per kind and clinic.
-      if (err?.code === 11000) return conflict('ALREADY_PENDING', already);
+      if (err instanceof DocumentRequestPendingError) return conflict('ALREADY_PENDING', already);
       throw err;
     }
 
@@ -231,7 +219,7 @@ export async function POST(request: NextRequest) {
       }
     });
 
-    const view = { ...created.toObject(), ...(visit ? { visit } : {}) };
+    const view = { ...created, ...(visit ? { visit } : {}) };
     return NextResponse.json(
       { success: true, data: { request: toPatientDocumentRequest(view, await clinicNames([tenantId])) } },
       { status: 201 }

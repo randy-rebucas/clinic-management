@@ -1,18 +1,19 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 
 vi.mock('server-only', () => ({}));
 vi.mock('next/server', async (importOriginal) => ({
   ...(await importOriginal<typeof import('next/server')>()),
   after: vi.fn(),
 }));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), warn: vi.fn(), info: vi.fn() } }));
-vi.mock('@/models/Appointment', () => ({ default: { find: vi.fn(), countDocuments: vi.fn(), create: vi.fn() } }));
-vi.mock('@/models/Patient', () => ({ default: { findOne: vi.fn(), findById: vi.fn() } }));
-vi.mock('@/models/Doctor', () => ({ default: { find: vi.fn(), findOne: vi.fn() } }));
-vi.mock('@/models/Tenant', () => ({ default: {} }));
+vi.mock('@/lib/data/patient-auth', () => ({ getSignInPatient: vi.fn() }));
+vi.mock('@/lib/data/patient-app-schedule', () => ({
+  activeDoctorById: vi.fn(),
+  bookableDoctors: vi.fn(async () => []),
+  bookingDoc: vi.fn(async () => ({})),
+  countPendingAppointmentsOf: vi.fn(),
+}));
 vi.mock('@/lib/data/appointments', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/data/appointments')>()),
   countPendingOnlineRequests: vi.fn(),
@@ -66,9 +67,8 @@ vi.mock('@/app/api/patients/appointments/_lib/booking', () => ({
   toPatientBooking: vi.fn(() => ({})),
 }));
 
-import Appointment from '@/models/Appointment';
-import Patient from '@/models/Patient';
-import Doctor from '@/models/Doctor';
+import { getSignInPatient } from '@/lib/data/patient-auth';
+import { activeDoctorById, countPendingAppointmentsOf } from '@/lib/data/patient-app-schedule';
 import { applyRateLimit } from '@/lib/middleware/rate-limit';
 import { turnstileRejection } from '@/lib/turnstile';
 import { resolvePublicTenant } from '@/lib/public-tenant';
@@ -81,11 +81,10 @@ import { getDoctorHours, listDoctorSummaries } from '@/lib/data/doctors';
 import { GET, POST } from '@/app/api/appointments/public/route';
 import { POST as portalPost } from '@/app/api/patients/appointments/route';
 
-const TENANT = new Types.ObjectId('507f1f77bcf86cd799439055');
+const TENANT = '507f1f77bcf86cd799439055';
 const DOCTOR_ID = '507f1f77bcf86cd799439011';
-const PATIENT_ID = new Types.ObjectId('507f1f77bcf86cd799439022');
+const PATIENT_ID = '507f1f77bcf86cd799439022';
 
-const lean = (value: unknown) => ({ select: () => ({ lean: async () => value }) });
 const post = (url: string, body: unknown) =>
   new NextRequest(`http://localhost${url}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
@@ -103,15 +102,14 @@ const book = (changes: Record<string, unknown>) => POST(post('/api/appointments/
 describe('appointment form hardening', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(resolvePublicTenant).mockResolvedValue(TENANT);
+    vi.mocked(resolvePublicTenant).mockResolvedValue(TENANT as any); // the public route still types it as an ObjectId
     vi.mocked(applyRateLimit).mockResolvedValue(null);
     vi.mocked(turnstileRejection).mockResolvedValue(null);
     vi.mocked(getDoctorHours).mockResolvedValue({ id: DOCTOR_ID, status: 'active', firstName: 'Jo', lastName: 'Cruz', schedule: [], availabilityOverrides: [] } as any);
     vi.mocked(clinicPatientByEmailAndPhone).mockResolvedValue({ id: String(PATIENT_ID), firstName: 'Ana', lastName: 'Reyes', phone: '+639171234567' });
     vi.mocked(countPendingOnlineRequests).mockResolvedValue(0);
     vi.mocked(createAppointment).mockResolvedValue({ id: 'a'.repeat(24), appointmentCode: 'APT-000001', status: 'pending' } as any);
-    vi.mocked(Appointment.countDocuments).mockResolvedValue(0 as any);
-    vi.mocked(Appointment.create).mockResolvedValue({ appointmentCode: 'APT-000001', status: 'pending' } as any);
+    vi.mocked(countPendingAppointmentsOf).mockResolvedValue(0);
   });
 
   describe('public booking', () => {
@@ -190,26 +188,28 @@ describe('appointment form hardening', () => {
       portalPost(post('/api/patients/appointments', { doctorId: DOCTOR_ID, appointmentDate: '2030-03-04', appointmentTime: '09:00' }));
 
     beforeEach(() => {
-      vi.mocked(verifyPatientAuth).mockResolvedValue({ patientId: String(PATIENT_ID) } as any);
-      // The portal route still reads Mongo (it moves with the patient app).
-      vi.mocked(Doctor.findOne).mockReturnValue(lean({ _id: DOCTOR_ID, tenantId: TENANT, firstName: 'Jo', lastName: 'Cruz' }) as any);
-      vi.mocked(Patient.findById).mockReturnValue(lean({ _id: PATIENT_ID, tenantIds: [TENANT] }) as any);
+      vi.mocked(verifyPatientAuth).mockResolvedValue({ patientId: PATIENT_ID } as any);
+      vi.mocked(activeDoctorById).mockResolvedValue({ _id: DOCTOR_ID, tenantId: TENANT, firstName: 'Jo', lastName: 'Cruz' } as any);
+      vi.mocked(getSignInPatient).mockResolvedValue({ _id: PATIENT_ID, tenantIds: [TENANT] } as any);
       vi.mocked(linkedRecords).mockResolvedValue({ tenantIds: [TENANT] } as any);
-      vi.mocked(recordAtClinic).mockReturnValue(PATIENT_ID as any);
+      vi.mocked(recordAtClinic).mockReturnValue(PATIENT_ID);
       vi.mocked(checkPatientSlot).mockResolvedValue({ tz: 'Asia/Manila', rules: { slotMinutes: 30 } } as any);
     });
 
     it('stops one account holding more than the pending limit', async () => {
-      vi.mocked(Appointment.countDocuments).mockResolvedValue(3 as any);
+      vi.mocked(countPendingAppointmentsOf).mockResolvedValue(3);
       expect((await portal()).status).toBe(429);
-      expect(Appointment.countDocuments).toHaveBeenCalledWith({ tenantId: TENANT, patient: PATIENT_ID, status: 'pending' });
-      expect(Appointment.create).not.toHaveBeenCalled();
+      expect(countPendingAppointmentsOf).toHaveBeenCalledWith(TENANT, PATIENT_ID);
+      expect(createAppointment).not.toHaveBeenCalled();
     });
 
     it('lets a request through under the limit', async () => {
-      vi.mocked(Appointment.countDocuments).mockResolvedValue(2 as any);
-      vi.mocked(Appointment.create).mockResolvedValue({ populate: vi.fn() } as any);
+      vi.mocked(countPendingAppointmentsOf).mockResolvedValue(2);
       expect((await portal()).status).toBe(201);
+      expect(vi.mocked(createAppointment).mock.calls[0]).toEqual([
+        TENANT,
+        expect.objectContaining({ patientId: PATIENT_ID, doctorId: DOCTOR_ID, status: 'pending', duration: 30, modality: 'in-person' }),
+      ]);
     });
   });
 });

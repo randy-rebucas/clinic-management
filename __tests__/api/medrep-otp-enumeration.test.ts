@@ -2,9 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
-vi.mock('@/models/User', () => ({ default: { findById: vi.fn() } }));
 vi.mock('@/app/lib/dal', () => ({ issuePending2faToken: vi.fn() }));
 vi.mock('@/lib/middleware/rate-limit', () => ({
   applyRateLimit: vi.fn().mockResolvedValue(null),

@@ -23,7 +23,7 @@ export interface Transform {
    */
   skip?(doc: Doc): boolean;
   /** Optional: runs once before any map(), to load lookups from Mongo (e.g. which ids are doctors). */
-  prepare?(mongo: import('mongodb').Db): Promise<void>;
+  prepare?(mongo: import('mongoose').mongo.Db): Promise<void>;
   map(doc: Doc): Out;
 }
 

@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { logPrinted } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import LabResult from '@/models/LabResult';
+import { getLab } from '@/lib/data/lab-results';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { getSettings } from '@/lib/settings';
-import { issueSeal, tenantScopedQuery, IssuedSeal } from '@/lib/document-seal';
+import { issueSeal, IssuedSeal } from '@/lib/document-seal';
 import { liveOrderTests } from '@/lib/lab-orders';
 import {
   escapeHtml as e,
@@ -29,16 +28,14 @@ export async function GET(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
 
-    const query = tenantScopedQuery(id, tenantId);
-    const labResult = query
-      ? await LabResult.findOne(query)
-          .populate({ path: 'patient', select: 'firstName lastName patientCode email phone dateOfBirth sex', match: { tenantIds: query.tenantId } })
-          .populate({ path: 'visit', select: 'visitCode date visitType diagnoses chiefComplaint soapNotes', match: { tenantId: query.tenantId } })
-          .populate('orderedBy', 'name email')
-      : null;
+    const labResult: any = await getLab(tenantId, id, {
+      populate: {
+        patientFields: ['firstName', 'lastName', 'patientCode', 'email', 'phone', 'dateOfBirth', 'sex'],
+        visitFields: ['visitCode', 'date', 'visitType', 'diagnoses', 'chiefComplaint', 'soapNotes'],
+      },
+    });
 
     if (!labResult) {
       return NextResponse.json(
@@ -56,7 +53,7 @@ export async function GET(
       );
     }
     // Tests placed together print on one form for the whole order.
-    (labResult as any).orderTests = await liveOrderTests(labResult, tenantId);
+    labResult.orderTests = await liveOrderTests(labResult, tenantId);
 
     const [settings, tz, seal] = await Promise.all([
       getSettings(tenantId),

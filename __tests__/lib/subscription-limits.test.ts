@@ -1,12 +1,9 @@
 vi.mock('server-only', () => ({}));
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { newId } from '@/lib/db/ids';
 import { checkSubscriptionLimit } from '@/lib/subscription-limits';
-import { Types } from 'mongoose';
 
 // Mock dependencies
-vi.mock('@/lib/mongodb', () => ({
-  default: vi.fn(),
-}));
 
 vi.mock('@/lib/subscription', () => ({
   checkSubscriptionStatus: vi.fn(),
@@ -24,14 +21,9 @@ vi.mock('@/lib/data/doctors', () => ({
   countActiveDoctors: vi.fn(),
 }));
 
-vi.mock('@/models/Appointment', () => ({
-  default: {
-    countDocuments: vi.fn(),
-  },
-}));
 
 describe('Subscription Limits', () => {
-  const tenantId = new Types.ObjectId();
+  const tenantId = newId();
 
   beforeEach(() => {
     vi.clearAllMocks();

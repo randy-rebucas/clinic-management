@@ -1,12 +1,15 @@
 import { NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 
 /**
  * Query-input and clinic-scope helpers shared by the patient `/api/patients/me/*` routes and the
- * patient booking routes (`/api/patients/appointments`). Pure functions: no DB access.
+ * patient booking routes (`/api/patients/appointments`). Pure functions: no DB access. Ids are
+ * lowercase 24-hex strings (Postgres ids).
  */
 
 type SessionLike = { tid?: string | null } | null | undefined;
+
+const HEX_ID = /^[0-9a-fA-F]{24}$/;
+const ids = (values: unknown[] | null | undefined): string[] => (values ?? []).filter(Boolean).map((v) => String(v).toLowerCase());
 
 /**
  * The clinic a patient session is bound to, when it is bound to one (a token signed in through a
@@ -14,75 +17,62 @@ type SessionLike = { tid?: string | null } | null | undefined;
  */
 export function sessionTenantId(session: SessionLike): string | undefined {
   const tid: unknown = session?.tid;
-  return typeof tid === 'string' && Types.ObjectId.isValid(tid) ? tid : undefined;
+  return typeof tid === 'string' && HEX_ID.test(tid) ? tid.toLowerCase() : undefined;
 }
 
 /**
  * The clinics this session may see records of: the patient's clinics, narrowed to the session's
- * clinic when the session carries one. Values are the patient's own stored ids (ObjectIds in
- * production), so they drop straight into a Mongo filter.
+ * clinic when the session carries one.
  *
  * Returns `null` when nothing restricts the query (a legacy patient with no clinic list and a
  * clinic-agnostic session). An empty array means "no clinic in scope": match nothing.
  */
-export function scopedTenantIds(patientTenantIds: unknown[] | null | undefined, session: SessionLike): unknown[] | null {
-  const ids = patientTenantIds ?? [];
+export function scopedTenantIds(patientTenantIds: unknown[] | null | undefined, session: SessionLike): string[] | null {
+  const own = ids(patientTenantIds);
   const tid = sessionTenantId(session);
-  if (!tid) return ids.length > 0 ? ids : null;
-  if (ids.length === 0) return [new Types.ObjectId(tid)];
-  return ids.filter((id) => String(id) === tid);
+  if (!tid) return own.length > 0 ? own : null;
+  if (own.length === 0) return [tid];
+  return own.filter((id) => id === tid);
 }
 
 /**
  * Strict variant for writes (booking, cancelling): only clinics the patient is registered at,
  * narrowed to the session's clinic when it carries one. Never unrestricted; may be empty.
  */
-export function memberTenantIds(patientTenantIds: unknown[] | null | undefined, session: SessionLike): unknown[] {
-  const ids = patientTenantIds ?? [];
+export function memberTenantIds(patientTenantIds: unknown[] | null | undefined, session: SessionLike): string[] {
+  const own = ids(patientTenantIds);
   const tid = sessionTenantId(session);
-  return tid ? ids.filter((id) => String(id) === tid) : ids;
+  return tid ? own.filter((id) => id === tid) : own;
 }
 
-/** `{ tenantId: { $in } }` for the session's clinic scope, or `{}` when unrestricted. */
-export function tenantScopeFilter(patientTenantIds: unknown[] | null | undefined, session: SessionLike): Record<string, unknown> {
-  const scope = scopedTenantIds(patientTenantIds, session);
-  return scope === null ? {} : { tenantId: { $in: scope } };
-}
-
-export type TenantFilterResult =
-  | { ok: true; filter: Record<string, unknown>; scope: unknown[] | null }
-  | { ok: false; response: NextResponse };
+export type TenantScopeResult = { ok: true; scope: string[] | null } | { ok: false; response: NextResponse };
 
 /**
- * Tenant filter for a list route, honouring an optional `tenantId` query param:
+ * Clinic scope for a list route, honouring an optional `tenantId` query param:
  * - malformed `tenantId` → 400
  * - `tenantId` outside the session's clinic scope → 403 (never silently widened or emptied)
- * - otherwise the param narrows the scope to that clinic; without it the whole scope applies.
+ * - otherwise the param narrows the scope to that clinic; without it the whole scope applies
+ *   (`null`: unrestricted).
  */
-export function resolveTenantFilter(
+export function resolveTenantScope(
   patientTenantIds: unknown[] | null | undefined,
   session: SessionLike,
   requested: string | null | undefined
-): TenantFilterResult {
+): TenantScopeResult {
   const scope = scopedTenantIds(patientTenantIds, session);
   const param = requested?.trim();
-  if (!param) {
-    return { ok: true, filter: scope === null ? {} : { tenantId: { $in: scope } }, scope };
-  }
-  if (!Types.ObjectId.isValid(param) || !/^[0-9a-fA-F]{24}$/.test(param)) {
+  if (!param) return { ok: true, scope };
+  if (!HEX_ID.test(param)) {
     return { ok: false, response: NextResponse.json({ success: false, error: 'Invalid tenantId.' }, { status: 400 }) };
   }
-  if (scope === null) {
-    return { ok: true, filter: { tenantId: new Types.ObjectId(param) }, scope: [new Types.ObjectId(param)] };
-  }
-  const match = scope.find((id) => String(id) === param);
-  if (match === undefined) {
+  const id = param.toLowerCase();
+  if (scope !== null && !scope.includes(id)) {
     return {
       ok: false,
       response: NextResponse.json({ success: false, error: 'Not available for this clinic.' }, { status: 403 }),
     };
   }
-  return { ok: true, filter: { tenantId: match }, scope: [match] };
+  return { ok: true, scope: [id] };
 }
 
 const MAX_PAGE = 10_000;

@@ -1,8 +1,5 @@
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
-import Role from '@/models/Role';
-import User from '@/models/User';
+import { getTenantZone, listActiveTenantZones, type TenantZoneRow } from '@/lib/data/tenants';
+import { tenantStaffByRole } from '@/lib/data/users';
 import { resolveTimezone, formatInTz } from '@/lib/tz';
 import { nextAppointmentCode as bookingNextAppointmentCode } from '@/lib/appointment-booking';
 import { createNotification, type CreateNotificationOptions } from '@/lib/notifications';
@@ -15,41 +12,32 @@ export const BATCH_LIMIT = 500;
 
 export interface AutomationTenant {
   tenantId: string;
-  tenantObjectId: Types.ObjectId;
   name: string;
   timezone: string;
 }
 
-function toAutomationTenant(t: any): AutomationTenant {
+function toAutomationTenant(t: TenantZoneRow): AutomationTenant {
   return {
-    tenantId: String(t._id),
-    tenantObjectId: new Types.ObjectId(String(t._id)),
+    tenantId: t.id,
     name: t.displayName || t.name || '',
-    timezone: resolveTimezone(t.settings?.timezone),
+    timezone: resolveTimezone(t.timezone),
   };
 }
 
 export async function getActiveTenants(): Promise<AutomationTenant[]> {
-  await connectDB();
-  const tenants = await Tenant.find({ status: 'active' })
-    .select('_id name displayName settings.timezone')
-    .lean();
-  return (tenants as any[]).map(toAutomationTenant);
+  return (await listActiveTenantZones()).map(toAutomationTenant);
 }
 
 export async function getAutomationTenant(
-  tenantId: string | Types.ObjectId
+  tenantId: string | { toString(): string }
 ): Promise<AutomationTenant | null> {
-  if (!tenantId || !Types.ObjectId.isValid(String(tenantId))) return null;
-  await connectDB();
-  const tenant = await Tenant.findById(String(tenantId))
-    .select('_id name displayName settings.timezone')
-    .lean();
+  if (!tenantId) return null;
+  const tenant = await getTenantZone(String(tenantId));
   return tenant ? toAutomationTenant(tenant) : null;
 }
 
 /** Clinic timezone for a tenant (Tenant.settings.timezone, fallback Asia/Manila). */
-export async function getTenantTimezone(tenantId?: string | Types.ObjectId | null): Promise<string> {
+export async function getTenantTimezone(tenantId?: string | { toString(): string } | null): Promise<string> {
   if (!tenantId) return resolveTimezone(null);
   const tenant = await getAutomationTenant(tenantId);
   return tenant?.timezone ?? resolveTimezone(null);
@@ -89,7 +77,7 @@ async function withAutomationOn(tenants: AutomationTenant[], setting: string): P
  * With `setting`, an all-tenant run skips clinics that have that automation switched off.
  */
 export async function forEachTenant<T>(
-  tenantId: string | Types.ObjectId | null | undefined,
+  tenantId: string | { toString(): string } | null | undefined,
   fn: (tenant: AutomationTenant) => Promise<T>,
   options: { budgetMs?: number; concurrency?: number; setting?: string } = {}
 ): Promise<TenantRunResult<T>[]> {
@@ -135,41 +123,6 @@ export function rotate<T>(items: T[], offset: number): T[] {
   return [...items.slice(k), ...items.slice(0, k)];
 }
 
-/** A claim older than this is treated as abandoned (the run that took it died mid-send). */
-export const CLAIM_TTL_MS = 15 * 60 * 1000;
-
-/**
- * Claim one record before sending to it, so overlapping runs (a rerun, a manual trigger, two
- * cron invocations) can't both send. `filter` must also say "not sent yet". Returns false when
- * the record is already sent or another run holds a fresh claim.
- */
-export async function claimForSend(
-  model: { updateOne: (filter: any, update: any) => Promise<{ modifiedCount: number }> },
-  filter: Record<string, unknown>,
-  claimField: string
-): Promise<boolean> {
-  const now = new Date();
-  const res = await model.updateOne(
-    {
-      $and: [
-        filter,
-        { $or: [{ [claimField]: { $exists: false } }, { [claimField]: null }, { [claimField]: { $lt: new Date(now.getTime() - CLAIM_TTL_MS) } }] },
-      ],
-    },
-    { $set: { [claimField]: now } }
-  );
-  return res.modifiedCount === 1;
-}
-
-/** Give a claimed record back (the send failed) so the next run can try again. */
-export async function releaseClaim(
-  model: { updateOne: (filter: any, update: any) => Promise<unknown> },
-  filter: Record<string, unknown>,
-  claimField: string
-): Promise<void> {
-  await model.updateOne(filter, { $unset: { [claimField]: '' } });
-}
-
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -180,7 +133,7 @@ export function delivered(result: { success: boolean; skipped?: boolean } | null
 }
 
 /** Allocate the next APT-xxxxxx appointment code; one source of truth with the booking API. */
-export async function nextAppointmentCode(tenantId: string | Types.ObjectId): Promise<string> {
+export async function nextAppointmentCode(tenantId: string | { toString(): string }): Promise<string> {
   return bookingNextAppointmentCode(tenantId);
 }
 
@@ -190,30 +143,17 @@ export function automationEnabled(settings: any, key: string): boolean {
 }
 
 /**
- * Active staff users of a tenant holding one of the given role names.
- * User.role is an ObjectId, so roles are resolved by name first (tenant roles or global ones).
+ * Active staff users of a tenant holding one of the given role names (the clinic's role or a
+ * system one), as { _id, name, email }. `_select` is kept for the old call sites; every field is
+ * always returned.
  */
 export async function getTenantStaff(
-  tenantId: string | Types.ObjectId,
+  tenantId: string | { toString(): string },
   roleNames: string[],
-  select = '_id name email'
-): Promise<any[]> {
-  const tid = new Types.ObjectId(String(tenantId));
-  const roles = await Role.find({
-    name: { $in: roleNames },
-    $or: [{ tenantId: tid }, { tenantId: { $exists: false } }, { tenantId: null }],
-  })
-    .select('_id')
-    .lean();
-  if (!roles.length) return [];
-  return User.find({
-    tenantId: tid,
-    status: 'active',
-    role: { $in: (roles as any[]).map((r) => r._id) },
-  })
-    .select(select)
-    .limit(200)
-    .lean();
+  _select = '_id name email'
+): Promise<{ _id: string; name: string; email: string }[]> {
+  void _select;
+  return tenantStaffByRole(String(tenantId), roleNames);
 }
 
 /** In-app notification that never throws (a failed notification must not undo a send). */

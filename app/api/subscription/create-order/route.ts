@@ -5,9 +5,8 @@ import { createCheckoutSession, isPayMongoConfigured } from '@/lib/paymongo';
 import { getPlanPricing } from '@/lib/platform-config';
 import { randomBytes } from 'crypto';
 import { PAID_PLANS, isPaidPlan, planPrice, planLabel } from '@/lib/subscription-period';
-import connectDB from '@/lib/mongodb';
-import SubscriptionOrder from '@/models/SubscriptionOrder';
-import { Types } from 'mongoose';
+import { createSubscriptionOrder } from '@/lib/data/subscriptions';
+import { readJson } from '@/lib/api/validate';
 
 /** The site this request came from, so PayMongo sends the payer back to the same clinic host. */
 function appOrigin(request: NextRequest): string {
@@ -40,7 +39,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const body = await request.json().catch(() => ({}));
+    const body = await readJson(request).catch(() => ({}));
     const planName = typeof body?.plan === 'string' ? body.plan.toLowerCase() : '';
     const billingCycle: 'monthly' | 'yearly' = body?.billingCycle === 'yearly' ? 'yearly' : 'monthly';
 
@@ -67,8 +66,7 @@ export async function POST(request: NextRequest) {
       // Enough to apply the payment even if this order record has lapsed by the time it's paid.
       metadata: { purpose: 'subscription', orderId, tenantId: String(tenantId), plan: planName, billingCycle, amount: String(amount) },
     });
-    await connectDB();
-    await SubscriptionOrder.create({ orderId, tenantId: new Types.ObjectId(tenantId), plan: planName, billingCycle, amount, currency, provider: 'paymongo', gatewayId: checkout.id });
+    await createSubscriptionOrder({ orderId, tenantId: String(tenantId), plan: planName, billingCycle, amount, currency, provider: 'paymongo', gatewayId: checkout.id });
     return NextResponse.json({ success: true, orderId, approvalUrl: checkout.checkoutUrl, plan: planName, billingCycle, amount, currency, gateway: 'paymongo' });
   } catch (error: any) {
     console.error('Error creating subscription order:', error);

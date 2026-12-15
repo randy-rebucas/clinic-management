@@ -1,7 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import MobileDevice from '@/models/MobileDevice';
+import { deviceDoc, registerPatientDevice, revokePatientDevice } from '@/lib/data/devices';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
 import { jsonObject } from '@/lib/api/validate';
@@ -43,43 +41,10 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-    const patientId = new Types.ObjectId(session.patientId);
-    const now = new Date();
-
-    // One account per device / push token: revoke anyone else's registration of either.
-    const sameDevice: Record<string, unknown>[] = [{ deviceId }];
-    if (pushToken) sameDevice.push({ pushToken });
-    await MobileDevice.updateMany(
-      { patientId: { $ne: patientId }, revokedAt: null, $or: sameDevice },
-      { $set: { revokedAt: now, pushToken: null } }
+    // One account per device / push token: anyone else's registration of either is revoked.
+    const device = deviceDoc(
+      await registerPatientDevice(session.patientId, { deviceId, platform, pushToken, appVersion, tenantId: session.tid ?? null })
     );
-    // The same push token under an older deviceId of this patient (reinstall): avoid double pushes.
-    if (pushToken) {
-      await MobileDevice.updateMany(
-        { patientId, deviceId: { $ne: deviceId }, pushToken, revokedAt: null },
-        { $set: { revokedAt: now, pushToken: null } }
-      );
-    }
-
-    const device = await MobileDevice.findOneAndUpdate(
-      { patientId, deviceId },
-      {
-        $set: {
-          platform,
-          pushToken,
-          appVersion,
-          lastSeenAt: now,
-          revokedAt: null,
-          tenantId: session.tid ? new Types.ObjectId(session.tid) : null,
-        },
-        $setOnInsert: {
-          patientId,
-          deviceId,
-        },
-      },
-      { upsert: true, new: true, runValidators: true }
-    ).lean();
 
     logger.info('Patient mobile device registered', { patientId: session.patientId, deviceId, platform });
 
@@ -106,14 +71,7 @@ export async function DELETE(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
-    const result = await MobileDevice.updateOne(
-      { patientId: new Types.ObjectId(session.patientId), deviceId },
-      { $set: { revokedAt: new Date(), pushToken: null } }
-    );
-
-    if (result.matchedCount === 0) {
+    if (!(await revokePatientDevice(session.patientId, deviceId))) {
       return NextResponse.json({ success: false, error: 'Device not found' }, { status: 404 });
     }
 

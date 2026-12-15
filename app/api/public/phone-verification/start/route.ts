@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
 import logger from '@/lib/logger';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { parseBody, isValidationError } from '@/lib/api/validate';
@@ -45,7 +44,6 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
     const parsed = await parseBody(request, schema);
     if (isValidationError(parsed)) return parsed;
     const { purpose, turnstileToken } = parsed.data;

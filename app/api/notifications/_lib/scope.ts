@@ -1,50 +1,36 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { verifySession, type SessionPayload } from '@/app/lib/dal';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
+import { isHexId } from '@/lib/db/ids';
+import type { NotificationOwner } from '@/lib/data/notifications';
 
 export type NotificationScope = {
   session: SessionPayload;
-  /** Filter restricting notifications to the caller's own, in the caller's clinic. */
-  ownFilter: Record<string, unknown>;
-  tenantObjectId?: Types.ObjectId;
+  /** The caller's own notifications, in the caller's clinic (expired ones are always left out). */
+  owner: NotificationOwner;
 };
 
-/** Not yet expired: no expiresAt, or one in the future. The TTL index deletes expired ones lazily. */
-const notExpired = () => ({ expiresAt: { $not: { $lte: new Date() } } });
-
 /**
- * Resolve the caller and the filter for their own notifications. Clinic users are scoped to
- * their tenant; medical representatives have no tenant, so they only see their own
- * tenant-less notifications. Expired notifications are excluded everywhere.
+ * Resolve the caller and whose notifications they see. Clinic users are scoped to their
+ * tenant; medical representatives have no tenant, so they only see their own tenant-less
+ * notifications.
  */
 export async function requireNotificationScope(): Promise<NotificationScope | NextResponse> {
   const session = await verifySession();
   if (session?.role === 'medical-representative' && !session.tenantId) {
-    if (!Types.ObjectId.isValid(session.userId)) {
+    if (!isHexId(session.userId)) {
       return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
     }
-    return {
-      session,
-      ownFilter: {
-        user: new Types.ObjectId(session.userId),
-        $or: [{ tenantId: { $exists: false } }, { tenantId: null }],
-        ...notExpired(),
-      },
-    };
+    return { session, owner: { userId: session.userId, tenantId: null } };
   }
 
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  if (!Types.ObjectId.isValid(ctx.session.userId)) {
+  if (!isHexId(ctx.session.userId)) {
     return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
   }
-  return {
-    session: ctx.session,
-    tenantObjectId: ctx.tenantObjectId,
-    ownFilter: { user: new Types.ObjectId(ctx.session.userId), tenantId: ctx.tenantObjectId, ...notExpired() },
-  };
+  return { session: ctx.session, owner: { userId: ctx.session.userId, tenantId: ctx.tenantId } };
 }
 
 export function isNotificationScopeError(value: NotificationScope | NextResponse): value is NextResponse {

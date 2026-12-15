@@ -79,14 +79,11 @@ describe('Health Check API', () => {
 Tests use Vitest's mocking capabilities:
 
 ```typescript
-vi.mock('@/lib/mongodb', () => ({
-  default: vi.fn(),
-}));
 ```
 
 ## Test Data
 
-- Never connect to a real database: mock `@/lib/mongodb` and the models a test touches
+- Never connect to a real database in unit tests: mock the `@/lib/data/*` modules a test touches (integration tests in `__tests__/integration` run against the Postgres test database)
   (`vitest.config.ts` points MONGODB_URI at an unreachable address as a safeguard)
 - Clean up test data after each test
 - Use factories for test data generation

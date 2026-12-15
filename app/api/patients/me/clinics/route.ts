@@ -1,15 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import { recordPatientRefused } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Tenant from '@/models/Tenant';
-import Visit from '@/models/Visit';
+import { patientClinicRows, patientCodes } from '@/lib/data/patient-app-account';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
 import { scopedTenantIds } from '../_lib/patient-scope';
 import { linkedRecords, recordAtClinic } from '../_lib/linked-records';
-import { PATIENT_VISIT_VISIBLE } from '../_lib/visit-fields';
+import { activeSessionPatient } from '../_lib/owned-record';
 
 /**
  * GET /api/patients/me/clinics
@@ -23,47 +18,28 @@ export async function GET(request: NextRequest) {
   if (!session) return patientAuthError(request);
 
   try {
-    await connectDB();
+    const patient = await activeSessionPatient(request, session);
+    if (patient instanceof NextResponse) return patient;
 
-    const patient = await Patient.findById(session.patientId).select('active email tenantIds accountId').lean();
-    if (!patient) {
-      return NextResponse.json({ success: false, error: 'Patient not found.' }, { status: 404 });
-    }
-    if ((patient as any).active === false) {
-      await recordPatientRefused(patient as any, request, 'access');
-      return NextResponse.json({ success: false, error: 'Account is inactive.' }, { status: 403 });
-    }
-
-    const linked = await linkedRecords(patient as any);
-    const scope = (scopedTenantIds(linked.tenantIds, session) ?? []).map((id) => new Types.ObjectId(String(id)));
+    const linked = await linkedRecords(patient);
+    const scope = scopedTenantIds(linked.tenantIds, session) ?? [];
     if (!scope.length) return NextResponse.json({ success: true, data: [] });
 
-    const [tenants, lastVisits, codes] = await Promise.all([
-      Tenant.find({ _id: { $in: scope }, status: { $ne: 'inactive' } })
-        .select('name displayName subdomain address phone settings.logo')
-        .lean<Record<string, any>[]>(),
-      Visit.aggregate<{ _id: Types.ObjectId; lastVisitAt: Date }>([
-        { $match: { patient: { $in: linked.patientIds }, tenantId: { $in: scope }, ...PATIENT_VISIT_VISIBLE } },
-        { $group: { _id: '$tenantId', lastVisitAt: { $max: '$date' } } },
-      ]),
-      Patient.find({ _id: { $in: linked.patientIds } }).select('patientCode').lean<{ _id: Types.ObjectId; patientCode?: string }[]>(),
-    ]);
-
-    const lastVisitBy = new Map(lastVisits.map((v) => [String(v._id), v.lastVisitAt]));
-    const codeBy = new Map(codes.map((p) => [String(p._id), p.patientCode ?? null]));
+    // Clinics that closed their account are left out; the last visit leaves drafts out.
+    const [tenants, codeBy] = await Promise.all([patientClinicRows(linked.patientIds, scope), patientCodes(linked.patientIds)]);
 
     const data = tenants
       .map((t) => {
-        const recordId = recordAtClinic(linked, t._id);
+        const recordId = recordAtClinic(linked, t.tenantId);
         return {
-          tenantId: String(t._id),
-          name: t.displayName || t.name,
-          subdomain: t.subdomain ?? null,
-          logo: t.settings?.logo ?? null,
-          address: t.address ?? null,
-          phone: t.phone ?? null,
-          patientCode: recordId ? codeBy.get(String(recordId)) ?? null : null,
-          lastVisitAt: lastVisitBy.get(String(t._id)) ?? null,
+          tenantId: t.tenantId,
+          name: t.name,
+          subdomain: t.subdomain,
+          logo: t.logo,
+          address: t.address,
+          phone: t.phone,
+          patientCode: recordId ? codeBy.get(recordId) ?? null : null,
+          lastVisitAt: t.lastVisitAt,
         };
       })
       // Most recently visited first; never-visited clinics last, by name.

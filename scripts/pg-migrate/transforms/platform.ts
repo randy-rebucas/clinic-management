@@ -2,6 +2,7 @@ import {
   auditLogArchives,
   auditLogs,
   backupRecords,
+  counters,
   idempotencyKeys,
   otpChallenges,
   platformNonces,
@@ -11,7 +12,7 @@ import {
   webhookEndpoints,
 } from '../../../lib/db/schema';
 import {
-  bool, date, docId, int, json, jsonOrNull, oid, stamps, str, strArray, type Doc, type Transform,
+  bool, date, docId, int, json, jsonOrNull, oid, RejectDoc, stamps, str, strArray, type Doc, type Transform,
 } from '../lib';
 
 /**
@@ -239,7 +240,43 @@ export const webhookDeliveryTransform: Transform = {
   },
 };
 
+/**
+ * Sequence counters. Copied as they are (the key names match lib/db/counters callers), so
+ * every number carries on from where Mongo stopped. This matters most for the counters with
+ * no seed from existing rows: `hmo-batch`, `platform-sales-invoice:<prefix>` and a BIR range
+ * with an empty prefix would otherwise start again and collide with numbers already issued.
+ * A counter of a clinic that no longer exists is skipped (the tenant FK would reject it).
+ */
+const liveTenants = new Set<string>();
+export const counterTransform: Transform = {
+  collection: 'counters',
+  tables: [counters],
+  async prepare(mongo) {
+    liveTenants.clear();
+    for await (const t of mongo.collection('tenants').find({}, { projection: { _id: 1 } })) {
+      const id = oid(t._id);
+      if (id) liveTenants.add(id);
+    }
+  },
+  skip(d) {
+    const t = oid(d.tenantId);
+    return t != null && !liveTenants.has(t);
+  },
+  map(d) {
+    const key = str(d.key);
+    if (!key) throw new RejectDoc('counter without a key');
+    return [[counters, {
+      id: docId(d),
+      tenantId: oid(d.tenantId),
+      key,
+      seq: Math.max(0, Math.trunc(int(d.seq) ?? 0)),
+      ...stamps(d),
+    }]];
+  },
+};
+
 export const platformTransforms: Transform[] = [
+  counterTransform,
   platformSettingTransform,
   platformNonceTransform,
   idempotencyKeyTransform,

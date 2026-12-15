@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import WebhookEndpoint, { WEBHOOK_EVENTS } from '@/models/WebhookEndpoint';
+import { WEBHOOK_EVENTS } from '@/lib/domain/WebhookEndpoint';
+import { countWebhookEndpoints, createWebhookEndpoint } from '@/lib/data/developer';
 import { isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { requireDeveloperAdmin } from '@/lib/api/developer-session';
@@ -26,14 +26,13 @@ export async function POST(request: NextRequest) {
   const urlError = await checkWebhookUrl(parsed.data.url);
   if (urlError) return NextResponse.json({ success: false, error: urlError }, { status: 400 });
 
-  await connectDB();
-  if ((await WebhookEndpoint.countDocuments({ tenantId: ctx.tenantObjectId })) >= MAX_ENDPOINTS) {
+  if ((await countWebhookEndpoints(ctx.tenantId)) >= MAX_ENDPOINTS) {
     return NextResponse.json({ success: false, error: `A clinic can have ${MAX_ENDPOINTS} webhook endpoints.` }, { status: 409 });
   }
 
   const secret = generateWebhookSecret();
-  const doc = await WebhookEndpoint.create({
-    tenantId: ctx.tenantObjectId,
+  const doc = await createWebhookEndpoint({
+    tenantId: ctx.tenantId,
     url: parsed.data.url,
     description: parsed.data.description,
     events: [...new Set(parsed.data.events)],
@@ -49,9 +48,9 @@ export async function POST(request: NextRequest) {
     tenantId: ctx.tenantId,
     action: 'create',
     resource: 'settings',
-    resourceId: String(doc._id),
+    resourceId: doc.id,
     description: `Added webhook endpoint ${parsed.data.url} for ${doc.events.join(', ')}`,
   });
 
-  return NextResponse.json({ success: true, data: { id: String(doc._id), secret } }, { status: 201 });
+  return NextResponse.json({ success: true, data: { id: doc.id, secret } }, { status: 201 });
 }

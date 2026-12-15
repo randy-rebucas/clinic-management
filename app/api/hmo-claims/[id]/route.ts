@@ -1,15 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import HmoClaimBatch from '@/models/HmoClaimBatch';
-import Hmo from '@/models/Hmo';
-import User from '@/models/User';
+import { getHmoRow } from '@/lib/data/payers';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId, zShortText } from '@/lib/api/validate';
 import { createAuditLog } from '@/lib/audit';
-import { addClaims, claimInvoiceStates, closeBatch, discardDraft, recordRemittance, removeClaim, submitBatch } from '@/lib/hmo-claims';
+import { addClaims, claimInvoiceStates, closeBatch, discardDraft, getBatch, recordRemittance, removeClaim, submitBatch } from '@/lib/data/hmo-claims';
 
 /**
  * GET: one transmittal with its claims, payments received and the HMO's terms, and each claim's
@@ -24,17 +20,25 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   if (!isValidId(id)) return notFound('Transmittal');
 
   try {
-    await connectDB();
-    const batch = await HmoClaimBatch.findOne({ _id: new Types.ObjectId(id), tenantId: ctx.tenantObjectId })
-      .populate({ path: 'remittances.recordedBy', select: 'name', model: User })
-      .populate({ path: 'createdBy', select: 'name', model: User })
-      .lean<any>();
+    const batch = await getBatch(ctx.tenantId, id);
     if (!batch) return notFound('Transmittal');
-    const hmo = await Hmo.findOne({ _id: batch.hmo, tenantId: ctx.tenantObjectId })
-      .select('name email phone contactName paymentTermsDays withholdingServicesRate withholdingProfessionalRate')
-      .lean<{ withholdingServicesRate: number; withholdingProfessionalRate: number } | null>();
+    const payer = await getHmoRow(ctx.tenantId, batch.hmo);
+    const hmo = payer
+      ? Object.fromEntries(
+          Object.entries({
+            _id: payer.id,
+            name: payer.name,
+            email: payer.email,
+            phone: payer.phone,
+            contactName: payer.contactName,
+            paymentTermsDays: payer.paymentTermsDays,
+            withholdingServicesRate: payer.withholdingServicesRate,
+            withholdingProfessionalRate: payer.withholdingProfessionalRate,
+          }).filter(([, v]) => v !== null && v !== undefined)
+        )
+      : null;
     // The withholding to expect is worked out from the HMO's rates today, not when it was sent.
-    const invoices = await claimInvoiceStates(ctx.tenantObjectId, batch.claims, hmo);
+    const invoices = await claimInvoiceStates(ctx.tenantId, batch.claims, payer);
     return NextResponse.json({ success: true, data: { ...batch, hmo, invoices } });
   } catch (error) {
     console.error('Error loading transmittal:', error);
@@ -82,7 +86,6 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
   const body = parsed.data;
 
   try {
-    await connectDB();
     const audit = (description: string) =>
       createAuditLog({
         userId: ctx.session.userId,

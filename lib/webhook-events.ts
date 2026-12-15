@@ -1,7 +1,5 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import WebhookEndpoint from '@/models/WebhookEndpoint';
+import { hasWebhookEndpoint } from '@/lib/data/developer';
 import { emitWebhookEvent } from '@/lib/webhooks';
 import { serializeAppointment, serializeInvoice, serializePatient } from '@/lib/public-api';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
@@ -14,8 +12,7 @@ import { getTenantTimezone } from '@/lib/clinic-timezone';
 
 async function wants(tenantId: unknown, event: string): Promise<boolean> {
   if (!tenantId) return false;
-  await connectDB();
-  return !!(await WebhookEndpoint.exists({ tenantId: new Types.ObjectId(String(tenantId)), enabled: true, events: event }));
+  return hasWebhookEndpoint(String(tenantId), event);
 }
 
 export async function onPatientCreated(patient: Record<string, any>) {

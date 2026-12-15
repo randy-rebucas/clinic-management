@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import PaymentAccount from '@/models/PaymentAccount';
+import { touchWebhook } from '@/lib/data/payment-accounts';
 import { adapterFor } from '@/lib/payments/registry';
 import { loadCredentials } from '@/lib/payments/accounts';
 import { accountForWebhook, applyAccountEvent } from '@/lib/payments/invoice-pay';
@@ -22,7 +22,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (!event) return NextResponse.json({ error: 'Invalid signature' }, { status: 401 });
 
   try {
-    await PaymentAccount.updateOne({ _id: account._id }, { $set: { lastWebhookAt: new Date() } });
+    await touchWebhook(account._id);
     const r = await applyAccountEvent(account, event);
     if (!r.ok) {
       console.error(`Payment account ${account._id}: notice not applied: ${r.error}`);

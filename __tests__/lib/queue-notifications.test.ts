@@ -1,37 +1,34 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { Types } from 'mongoose';
 
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Queue', () => ({ default: { findOne: vi.fn(), find: vi.fn() } }));
-vi.mock('@/models/Patient', () => ({ default: { findOne: vi.fn() } }));
+vi.mock('server-only', () => ({}));
+vi.mock('@/lib/data/queue', () => ({ getQueueRow: vi.fn(), listQueue: vi.fn(async () => []), claimPositionNotice: vi.fn() }));
+vi.mock('@/lib/data/patients', () => ({ patientContacts: vi.fn() }));
 vi.mock('@/lib/sms', () => ({ sendSMS: vi.fn(async () => undefined) }));
 vi.mock('@/lib/push-notifications', () => ({ sendPushToPatientDevices: vi.fn(async () => undefined) }));
 vi.mock('@/lib/settings', () => ({ getSettings: vi.fn(async () => ({ clinicName: 'Test Clinic' })) }));
 vi.mock('@/lib/queue-position', () => ({ ordinal: vi.fn(), queuePosition: vi.fn(async () => 2) }));
 vi.mock('@/lib/queue-wait', () => ({ refreshQueueWaits: vi.fn(async () => undefined) }));
 
-import Queue from '@/models/Queue';
-import Patient from '@/models/Patient';
+import { getQueueRow } from '@/lib/data/queue';
+import { patientContacts } from '@/lib/data/patients';
 import { sendSMS } from '@/lib/sms';
 import { sendPushToPatientDevices } from '@/lib/push-notifications';
 import { refreshQueueWaits } from '@/lib/queue-wait';
 import { notifyQueuePatient, notifyQueuePositions } from '@/lib/automations/queue-notifications';
 
-const tenantId = new Types.ObjectId();
-const queueId = new Types.ObjectId();
+const tenantId = '507f1f77bcf86cd7994390cc';
+const queueId = '507f1f77bcf86cd7994390dd';
 
 function held(entry: Record<string, unknown>, phone: string | null = '+639170000000') {
-  vi.mocked(Queue.findOne).mockReturnValue({ lean: async () => ({ _id: queueId, patient: new Types.ObjectId(), ...entry }) } as never);
-  vi.mocked(Patient.findOne).mockReturnValue({ select: () => ({ lean: async () => ({ firstName: 'Ana', phone }) }) } as never);
-  const line: any = { select: () => line, sort: () => line, limit: () => line, lean: async () => [] };
-  vi.mocked(Queue.find).mockReturnValue(line);
+  vi.mocked(getQueueRow).mockResolvedValue({ id: queueId, patientId: '507f1f77bcf86cd7994390aa', doctorId: null, priority: 0, queuedAt: new Date(), estimatedWaitTime: null, ...entry } as never);
+  vi.mocked(patientContacts).mockResolvedValue([{ _id: '507f1f77bcf86cd7994390aa', firstName: 'Ana', phone }] as never);
 }
 
 describe('saving new wait estimates', () => {
   beforeEach(() => {
     vi.mocked(sendSMS).mockClear();
     vi.mocked(refreshQueueWaits).mockClear();
-    vi.mocked(Queue.findOne).mockClear();
+    vi.mocked(getQueueRow).mockClear();
   });
 
   it('refreshes once per change, before reading the figure it quotes', async () => {
@@ -40,19 +37,19 @@ describe('saving new wait estimates', () => {
     await notifyQueuePatient({ queueId, tenantId, newStatus: 'waiting' });
 
     expect(refreshQueueWaits).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(refreshQueueWaits).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(Queue.findOne).mock.invocationCallOrder[0]);
+    expect(vi.mocked(refreshQueueWaits).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(getQueueRow).mock.invocationCallOrder[0]);
     expect(vi.mocked(sendSMS).mock.calls[0][0].message).toContain('~25 min');
   });
 
   it.each(['completed', 'cancelled', 'no-show'])('reads no patient for %s, which sends no message', async (newStatus) => {
     held({ status: newStatus });
-    vi.mocked(Patient.findOne).mockClear();
+    vi.mocked(patientContacts).mockClear();
 
     await notifyQueuePatient({ queueId, tenantId, newStatus });
 
     expect(refreshQueueWaits).toHaveBeenCalledTimes(1);
-    expect(Queue.findOne).not.toHaveBeenCalled();
-    expect(Patient.findOne).not.toHaveBeenCalled();
+    expect(getQueueRow).not.toHaveBeenCalled();
+    expect(patientContacts).not.toHaveBeenCalled();
   });
 
   it('refreshes for changes that only move the line', async () => {

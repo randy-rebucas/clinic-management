@@ -2,100 +2,90 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/app/api/medical-representatives/_lib/rep-session', () => ({
   requireRepSession: vi.fn(),
   isRepSessionError: () => false,
-  repProfileFilter: vi.fn(() => ({})),
 }));
-const chain = (value: unknown) => {
-  const q: any = { select: () => q, sort: () => q, skip: () => q, limit: () => q, lean: async () => value };
-  return q;
-};
 vi.mock('@/lib/data/settings', () => ({ listRepBookableSettings: vi.fn() }));
-vi.mock('@/models/Tenant', () => ({ default: { find: vi.fn(), countDocuments: vi.fn() } }));
-vi.mock('@/models/MedicalRepresentative', () => ({ default: { findOne: vi.fn() } }));
-vi.mock('@/models/RepAccessRequest', () => ({ default: { find: vi.fn() } }));
-vi.mock('@/models/MedicalRepresentativeVisit', () => ({ default: { aggregate: vi.fn() } }));
+vi.mock('@/lib/data/rep-field', () => ({
+  repTenantIdsOf: vi.fn(),
+  activeClinicsPage: vi.fn(),
+  clinicVisitHistory: vi.fn(),
+  pendingAccessClinicIds: vi.fn(),
+}));
 
-import { Types } from 'mongoose';
 import { requireRepSession } from '@/app/api/medical-representatives/_lib/rep-session';
 import { listRepBookableSettings } from '@/lib/data/settings';
-import Tenant from '@/models/Tenant';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import Visit from '@/models/MedicalRepresentativeVisit';
+import { activeClinicsPage, clinicVisitHistory, pendingAccessClinicIds, repTenantIdsOf } from '@/lib/data/rep-field';
 import { GET } from '@/app/api/medical-representatives/clinics/route';
 
-const USER = new Types.ObjectId('507f1f77bcf86cd7994390aa');
-const A = new Types.ObjectId('507f1f77bcf86cd7994390a1');
-const B = new Types.ObjectId('507f1f77bcf86cd7994390b2');
+const OWNER = { userId: '507f1f77bcf86cd7994390aa', tenantId: null };
+const A = '507f1f77bcf86cd7994390a1';
+const B = '507f1f77bcf86cd7994390b2';
+const history = (rows: [string, { lastDone: string | null; nextOpen: string | null; nextBooked: string | null }][]) =>
+  vi.mocked(clinicVisitHistory).mockResolvedValue(new Map(rows));
 
-describe('GET /api/medical-representatives/clinics visit history', () => {
+describe('GET /api/medical-representatives/clinics', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-11-13T02:00:00.000Z')); // Fri 13 Nov, 10:00 Manila
-    vi.mocked(requireRepSession).mockResolvedValue({ userObjectId: USER, ownerFilter: { userId: USER } } as any);
-    vi.mocked(MedicalRepresentative.findOne).mockReturnValue(chain({ tenantIds: [A] }) as any);
+    vi.mocked(requireRepSession).mockResolvedValue({ owner: OWNER } as any);
+    vi.mocked(repTenantIdsOf).mockResolvedValue([A]);
     vi.mocked(listRepBookableSettings).mockResolvedValue([
-      { tenantId: String(A), clinicAddress: null, repVisitSettings: { enabled: true } },
-      { tenantId: String(B), clinicAddress: null, repVisitSettings: { enabled: true, openToAllReps: true } },
+      { tenantId: A, clinicAddress: null, repVisitSettings: { enabled: true } },
+      { tenantId: B, clinicAddress: null, repVisitSettings: { enabled: true, openToAllReps: true } },
     ]);
-    vi.mocked(Tenant.find).mockReturnValue(chain([{ _id: A, name: 'Alpha Clinic' }, { _id: B, name: 'Beta Clinic' }]) as any);
-    vi.mocked(Tenant.countDocuments).mockResolvedValue(2 as any);
+    vi.mocked(activeClinicsPage).mockResolvedValue({
+      rows: [
+        { id: A, name: 'Alpha Clinic', displayName: null, address: { city: 'Cebu' } },
+        { id: B, name: 'Beta Clinic', displayName: null, address: null },
+      ],
+      total: 2,
+    });
+    vi.mocked(pendingAccessClinicIds).mockResolvedValue(new Set());
   });
   afterEach(() => vi.useRealTimers());
 
   it('adds lastVisit and nextVisit per clinic, null where the rep has none', async () => {
-    vi.mocked(Visit.aggregate).mockResolvedValue([{ _id: A, lastDone: '2026-10-02', nextOpen: '2026-11-18 09:30' }] as any);
-
+    history([[A, { lastDone: '2026-10-02', nextOpen: '2026-11-18 09:30', nextBooked: null }]]);
     const { data } = await (await GET(new NextRequest('http://x/api/medical-representatives/clinics'))).json();
-
-    expect(data[0]).toMatchObject({ name: 'Alpha Clinic', lastVisit: '2026-10-02', nextVisit: { date: '2026-11-18', time: '09:30' } });
-    expect(data[1]).toMatchObject({ name: 'Beta Clinic', lastVisit: null, nextVisit: null, nextBooking: null });
+    expect(data[0]).toMatchObject({ name: 'Alpha Clinic', city: 'Cebu', linked: true, access: 'linked', lastVisit: '2026-10-02', nextVisit: { date: '2026-11-18', time: '09:30' } });
+    expect(data[1]).toMatchObject({ name: 'Beta Clinic', access: 'open', lastVisit: null, nextVisit: null, nextBooking: null });
   });
 
-  it('looks only at the rep’s own completed and open visits with the listed clinics, bookings or linked log entries', async () => {
-    vi.mocked(Visit.aggregate).mockResolvedValue([] as any);
+  it('asks for the rep’s history with the listed clinics from today (Manila)', async () => {
+    history([]);
     await GET(new NextRequest('http://x/api/medical-representatives/clinics'));
-
-    const [match, group] = vi.mocked(Visit.aggregate).mock.calls[0][0] as any[];
-    expect(match.$match.userId).toBe(USER);
-    expect(match.$match.status.$in).toEqual(['completed', 'requested', 'scheduled']);
-    expect(match.$match.$or.map((o: any) => Object.keys(o)[0])).toEqual(['clinicId', 'linkedClinicId']);
-    expect(match.$match.$or[0].clinicId.$in.map(String)).toEqual([String(A), String(B)]);
-    // "Next" starts today (Manila), not at this instant.
-    const nextCond = group.$group.nextOpen.$min.$cond[0].$and[1].$gte;
-    expect(nextCond[1]).toEqual(new Date('2026-11-13T00:00:00.000Z'));
+    const [owner, ids, today] = vi.mocked(clinicVisitHistory).mock.calls[0];
+    expect(owner).toBe(OWNER);
+    expect(ids).toEqual([A, B]);
+    expect(today).toEqual(new Date('2026-11-13T00:00:00.000Z'));
   });
 
   it('adds nextBooking from bookings only, so a linked log entry doesn’t look like a duplicate booking', async () => {
-    vi.mocked(Visit.aggregate).mockResolvedValue([
-      { _id: A, lastDone: null, nextOpen: '2026-11-14 08:00', nextBooked: '2026-11-18 09:30' },
-      { _id: B, lastDone: null, nextOpen: '2026-11-15 10:00', nextBooked: null },
-    ] as any);
-
+    history([
+      [A, { lastDone: null, nextOpen: '2026-11-14 08:00', nextBooked: '2026-11-18 09:30' }],
+      [B, { lastDone: null, nextOpen: '2026-11-15 10:00', nextBooked: null }],
+    ]);
     const { data } = await (await GET(new NextRequest('http://x/api/medical-representatives/clinics'))).json();
-
     expect(data[0]).toMatchObject({ nextVisit: { date: '2026-11-14', time: '08:00' }, nextBooking: { date: '2026-11-18', time: '09:30' } });
     expect(data[1]).toMatchObject({ nextVisit: { date: '2026-11-15', time: '10:00' }, nextBooking: null });
   });
 
-  it('nextBooking counts only documents booked with the clinic (clinicId set), open and from today on', async () => {
-    vi.mocked(Visit.aggregate).mockResolvedValue([] as any);
-    await GET(new NextRequest('http://x/api/medical-representatives/clinics'));
-
-    const [, group] = vi.mocked(Visit.aggregate).mock.calls[0][0] as any[];
-    const [isBooking, isOpen, fromToday] = group.$group.nextBooked.$min.$cond[0].$and;
-    expect(isBooking).toEqual({ $eq: [{ $type: '$clinicId' }, 'objectId'] });
-    expect(isOpen).toEqual({ $ne: ['$status', 'completed'] });
-    expect(fromToday.$gte[1]).toEqual(new Date('2026-11-13T00:00:00.000Z'));
+  it('scope=all marks clinics with a pending request', async () => {
+    history([]);
+    vi.mocked(listRepBookableSettings).mockResolvedValue([{ tenantId: B, clinicAddress: null, repVisitSettings: { enabled: true } }]);
+    vi.mocked(activeClinicsPage).mockResolvedValue({ rows: [{ id: B, name: 'Beta Clinic', displayName: null, address: null }], total: 1 });
+    vi.mocked(pendingAccessClinicIds).mockResolvedValue(new Set([B]));
+    const { data } = await (await GET(new NextRequest('http://x/api/medical-representatives/clinics?scope=all'))).json();
+    expect(data[0]).toMatchObject({ access: 'requested', canBook: false, hours: [] });
+    expect(pendingAccessClinicIds).toHaveBeenCalledWith(OWNER.userId, [B]);
   });
 
   it('skips the history query when no clinic matches', async () => {
-    vi.mocked(Tenant.find).mockReturnValue(chain([]) as any);
-    vi.mocked(Tenant.countDocuments).mockResolvedValue(0 as any);
+    vi.mocked(activeClinicsPage).mockResolvedValue({ rows: [], total: 0 });
     await GET(new NextRequest('http://x/api/medical-representatives/clinics?search=zzz'));
-    expect(Visit.aggregate).not.toHaveBeenCalled();
+    expect(clinicVisitHistory).not.toHaveBeenCalled();
   });
 });

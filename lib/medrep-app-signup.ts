@@ -2,7 +2,6 @@ import 'server-only';
 import { randomBytes, randomInt } from 'crypto';
 import bcrypt from 'bcryptjs';
 import { NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
 import logger from '@/lib/logger';
 import { escapeHtml, isEmailConfigured, sendEmail } from '@/lib/email';
 import { otpAvailable, startOtp } from '@/lib/otp';
@@ -10,8 +9,7 @@ import { isMedRepSelfSignupEnabled } from '@/lib/medrep-signup';
 import { hashInviteToken, isInviteTokenFormat } from '@/lib/user-invite';
 import { createCheckoutSession, isPayMongoConfigured } from '@/lib/paymongo';
 import { getPlatformFees } from '@/lib/platform-config';
-import RepAppSignup, { type IRepAppSignup } from '@/models/RepAppSignup';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { findAppSignupByHash, repByActivationTokenHash, setActivationToken, updateRep, type AppSignup } from '@/lib/data/reps';
 import { isAllowedAppReturnUrl } from '@/lib/rep-app-return-url';
 
 /**
@@ -72,11 +70,9 @@ export async function newEmailCode(): Promise<{ code: string; hash: string; expi
 }
 
 /** The live signup for this id, or null when it is unknown or has lapsed. */
-export async function findAppSignup(signupId: unknown, withCodeHash = false): Promise<IRepAppSignup | null> {
+export async function findAppSignup(signupId: unknown, withCodeHash = false): Promise<(AppSignup & { emailCodeHash?: string }) | null> {
   if (!isInviteTokenFormat(signupId)) return null;
-  await connectDB();
-  const query = RepAppSignup.findOne({ tokenHash: hashInviteToken(signupId), expiresAt: { $gt: new Date() } });
-  return withCodeHash ? query.select('+emailCodeHash') : query;
+  return findAppSignupByHash(hashInviteToken(signupId), withCodeHash);
 }
 
 /** Email the 6-digit code. In development without Resend the code goes to the server log instead. */
@@ -156,7 +152,7 @@ export async function createActivationCheckout(options: {
   });
   // Kept so /onboard/app/activation can ask PayMongo directly when the webhook is late or can't
   // reach us (always the case in local development).
-  await MedicalRepresentative.updateOne({ _id: rep._id }, { $set: { activationCheckoutId: checkout.id } });
+  await updateRep(String(rep._id), { activationCheckoutId: checkout.id });
   return checkout.checkoutUrl;
 }
 
@@ -181,21 +177,17 @@ export const ACTIVATION_TOKEN_TTL_MS = 2 * 60 * 60 * 1000;
  * replaces the old one.
  */
 export async function issueActivationToken(repId: unknown): Promise<{ token: string; expiresAt: Date }> {
-  await connectDB();
   const { id: token, hash } = newSignupId();
   const expiresAt = new Date(Date.now() + ACTIVATION_TOKEN_TTL_MS);
-  await MedicalRepresentative.updateOne({ _id: repId }, { $set: { activationTokenHash: hash, activationTokenExpiresAt: expiresAt } });
+  await setActivationToken(String(repId), hash, expiresAt);
   return { token, expiresAt };
 }
 
 /** The rep this pass belongs to, while it lasts. */
 export async function findRepByActivationToken(token: unknown) {
   if (!isInviteTokenFormat(token)) return null;
-  await connectDB();
-  return MedicalRepresentative.findOne({
-    activationTokenHash: hashInviteToken(token),
-    activationTokenExpiresAt: { $gt: new Date() },
-  });
+  const row = await repByActivationTokenHash(hashInviteToken(token));
+  return row ? { ...row, _id: row.id } : null;
 }
 
 export { REP_APP_SCHEME, isAllowedAppReturnUrl } from '@/lib/rep-app-return-url';

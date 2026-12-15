@@ -1,20 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { getSettings } from '@/lib/settings';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Appointment from '@/models/Appointment';
-import Visit from '@/models/Visit';
-import Invoice from '@/models/Invoice';
-import Doctor from '@/models/Doctor';
-import User from '@/models/User';
 import { getPermissionChecker } from '@/app/lib/auth-helpers';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
+import { countClinicPatients } from '@/lib/data/patients';
 import {
-  requireTenantSession,
-  isTenantSessionError,
-  tenantFilter as buildTenantFilter,
-  patientTenantFilter,
-} from '@/lib/api/tenant-session';
+  activeDoctorCount,
+  appointmentCount,
+  appointmentStatusMix,
+  dashboardAppointments,
+  dashboardTrend,
+  doctorProfileOf,
+  invoiceDashboardFigures,
+  invoiceStatusSummary,
+  providerVisits,
+  visitCount,
+  type WorkScope,
+} from '@/lib/data/reports';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { dayRangeInTz, dayRangeOffsetInTz, formatInTz } from '@/lib/tz';
 import { periodRange } from '../../_lib/report-range';
@@ -25,7 +26,6 @@ export async function GET(request: NextRequest) {
   const { session, tenantId } = ctx;
 
   try {
-    await connectDB();
     const searchParams = request.nextUrl.searchParams;
     const period = searchParams.get('period') || 'today'; // today, week, month
     const tz = await getTenantTimezone(tenantId);
@@ -74,62 +74,39 @@ export async function GET(request: NextRequest) {
       },
     };
 
-    const tenantFilter = buildTenantFilter(tenantId);
-    const periodInvoiceMatch = { ...tenantFilter, createdAt: { $gte: dateRange.start, $lte: dateRange.end } };
-
-    const promises: Promise<any>[] = [];
+    const promises: Promise<Record<string, number>>[] = [];
 
     if (canViewPatients) {
-      promises.push(Patient.countDocuments(patientTenantFilter(tenantId)).then(count => ({ totalPatients: count })));
+      promises.push(countClinicPatients(tenantId).then((count) => ({ totalPatients: count })));
     }
 
     if (canViewDoctors) {
-      promises.push(Doctor.countDocuments({ ...tenantFilter, status: 'active' }).then(count => ({ totalDoctors: count })));
+      promises.push(activeDoctorCount(tenantId).then((count) => ({ totalDoctors: count })));
     }
 
     if (canViewAppointments) {
       promises.push(
-        Appointment.countDocuments({
-          ...tenantFilter,
-          appointmentDate: { $gte: todayStart, $lte: todayEnd },
-          status: { $in: ['scheduled', 'confirmed'] },
-        }).then(count => ({ todayAppointments: count })),
-        Appointment.countDocuments({
-          ...tenantFilter,
-          appointmentDate: { $gte: dateRange.start, $lte: dateRange.end },
-        }).then(count => ({ periodAppointments: count }))
+        appointmentCount(tenantId, { start: todayStart, end: todayEnd, statuses: ['scheduled', 'confirmed'] }).then((count) => ({ todayAppointments: count })),
+        appointmentCount(tenantId, { start: dateRange.start, end: dateRange.end }).then((count) => ({ periodAppointments: count }))
       );
     }
 
     if (canViewVisits) {
-      promises.push(
-        Visit.countDocuments({
-          ...tenantFilter,
-          date: { $gte: dateRange.start, $lte: dateRange.end },
-          status: { $ne: 'cancelled' },
-        }).then(count => ({ periodVisits: count }))
-      );
+      promises.push(visitCount(tenantId, dateRange.start, dateRange.end).then((count) => ({ periodVisits: count })));
     }
 
     let paymentMethodBreakdown: Record<string, number> = {};
 
     if (canViewInvoices) {
       promises.push(
-        Invoice.aggregate([
-          { $match: periodInvoiceMatch },
-          { $group: { _id: null, revenue: { $sum: { $ifNull: ['$totalPaid', 0] } }, billed: { $sum: { $ifNull: ['$total', 0] } } } },
-        ]).then(rows => ({ periodRevenue: rows[0]?.revenue || 0, periodBilled: rows[0]?.billed || 0 })),
-        Invoice.aggregate([
-          { $match: { ...tenantFilter, status: { $in: ['unpaid', 'partial'] } } },
-          { $group: { _id: null, outstanding: { $sum: { $ifNull: ['$outstandingBalance', 0] } }, count: { $sum: 1 } } },
-        ]).then(rows => ({ totalOutstanding: rows[0]?.outstanding || 0, outstandingInvoiceCount: rows[0]?.count || 0 })),
-        Invoice.aggregate([
-          { $match: periodInvoiceMatch },
-          { $unwind: '$payments' },
-          { $group: { _id: { $ifNull: ['$payments.method', 'unknown'] }, amount: { $sum: { $ifNull: ['$payments.amount', 0] } } } },
-        ]).then(rows => {
-          paymentMethodBreakdown = Object.fromEntries(rows.map((row: any) => [row._id, row.amount]));
-          return {};
+        invoiceDashboardFigures(tenantId, dateRange.start, dateRange.end).then((m) => {
+          paymentMethodBreakdown = m.paymentsByMethod;
+          return {
+            periodRevenue: m.revenue,
+            periodBilled: m.billed,
+            totalOutstanding: m.outstanding,
+            outstandingInvoiceCount: m.outstandingCount,
+          };
         })
       );
     }
@@ -149,38 +126,25 @@ export async function GET(request: NextRequest) {
     overview.totalOutstanding = parseFloat((overview.totalOutstanding || 0).toFixed(2));
     overview.outstandingInvoiceCount = overview.outstandingInvoiceCount || 0;
 
-    const patientPopulateOptions = {
-      path: 'patient',
-      select: 'firstName lastName',
-      match: patientTenantFilter(tenantId),
-    };
+    const name = (p: { firstName?: string | null; lastName?: string | null } | null, fallback: string, prefix = '') =>
+      p ? `${prefix}${p.firstName} ${p.lastName}` : fallback;
 
     if (canViewAppointments) {
-      const doctorPopulateOptions = {
-        path: 'doctor',
-        select: 'firstName lastName',
-        match: buildTenantFilter(tenantId),
-      };
-
       const nextWeek = dayRangeOffsetInTz(7, now, tz).end;
-      const upcomingAppointments = await Appointment.find({
-        ...tenantFilter,
-        appointmentDate: { $gt: todayEnd, $lte: nextWeek },
-        status: { $in: ['scheduled', 'confirmed'] },
-      })
-        .populate(patientPopulateOptions)
-        .populate(doctorPopulateOptions)
-        .sort({ appointmentDate: 1, appointmentTime: 1 })
-        .limit(10)
-        .lean();
+      const upcomingAppointments = await dashboardAppointments(tenantId, {
+        after: todayEnd,
+        until: nextWeek,
+        statuses: ['scheduled', 'confirmed'],
+        limit: 10,
+      });
 
-      data.upcomingAppointments = upcomingAppointments.map((apt: any) => ({
+      data.upcomingAppointments = upcomingAppointments.map((apt) => ({
         _id: apt._id,
         appointmentCode: apt.appointmentCode,
-        patient: apt.patient ? `${apt.patient.firstName} ${apt.patient.lastName}` : 'Unknown',
-        doctor: apt.doctor ? `Dr. ${apt.doctor.firstName} ${apt.doctor.lastName}` : 'TBD',
-        date: apt.appointmentDate,
-        time: apt.appointmentTime,
+        patient: name(apt.patient, 'Unknown'),
+        doctor: name(apt.doctor, 'TBD', 'Dr. '),
+        date: apt.date,
+        time: apt.time,
         status: apt.status,
       }));
     } else {
@@ -189,29 +153,14 @@ export async function GET(request: NextRequest) {
 
     data.paymentMethodBreakdown = paymentMethodBreakdown;
 
-    let doctorProfileId: Types.ObjectId | null = null;
-    if (session.role === 'doctor') {
-      const user = await User.findOne(buildTenantFilter(tenantId, { _id: session.userId }))
-        .select('doctorProfile')
-        .lean();
-      doctorProfileId = (user as any)?.doctorProfile ?? null;
-    }
+    const doctorProfileId = session.role === 'doctor' ? await doctorProfileOf(tenantId, session.userId) : null;
 
     if (session.role === 'doctor') {
       if (doctorProfileId) {
-        const myVisits = await Visit.find({
-          ...tenantFilter,
-          provider: session.userId,
-          date: { $gte: dateRange.start, $lte: dateRange.end },
-        })
-          .populate(patientPopulateOptions)
-          .sort({ date: -1 })
-          .limit(5)
-          .lean();
-
-        data.myVisits = myVisits.map((visit: any) => ({
+        const myVisits = await providerVisits(tenantId, session.userId, dateRange.start, dateRange.end, 5);
+        data.myVisits = myVisits.map((visit) => ({
           _id: visit._id,
-          patient: visit.patient ? `${visit.patient.firstName} ${visit.patient.lastName}` : 'Unknown',
+          patient: name(visit.patient, 'Unknown'),
           date: visit.date,
           diagnosis: visit.diagnosis || 'N/A',
         }));
@@ -222,21 +171,11 @@ export async function GET(request: NextRequest) {
     }
 
     if (session.role === 'accountant') {
-      const rows = await Invoice.aggregate([
-        { $match: periodInvoiceMatch },
-        {
-          $group: {
-            _id: '$status',
-            count: { $sum: 1 },
-            totalPaid: { $sum: { $ifNull: ['$totalPaid', 0] } },
-            outstanding: { $sum: { $ifNull: ['$outstandingBalance', 0] } },
-          },
-        },
-      ]);
-      const byStatus = (status: string) => rows.find((r: any) => r._id === status);
+      const rows = await invoiceStatusSummary(tenantId, dateRange.start, dateRange.end);
+      const byStatus = (status: string) => rows.find((r) => r.status === status);
 
       data.financialSummary = {
-        totalInvoices: rows.reduce((sum: number, r: any) => sum + r.count, 0),
+        totalInvoices: rows.reduce((sum, r) => sum + r.count, 0),
         paidInvoices: byStatus('paid')?.count || 0,
         unpaidInvoices: byStatus('unpaid')?.count || 0,
         partialInvoices: byStatus('partial')?.count || 0,
@@ -250,12 +189,7 @@ export async function GET(request: NextRequest) {
     // ---------------------------------------------------------------------
     const isDoctor = session.role === 'doctor';
     // A doctor's charts are their own work; everyone else sees the clinic.
-    const apptScope: Record<string, unknown> = isDoctor
-      ? doctorProfileId
-        ? { $or: [{ doctor: doctorProfileId }, { provider: new Types.ObjectId(session.userId) }] }
-        : { _id: null }
-      : {};
-    const visitScope: Record<string, unknown> = isDoctor ? { provider: new Types.ObjectId(session.userId) } : {};
+    const scope: WorkScope = isDoctor ? { kind: 'doctor', userId: session.userId, doctorProfileId } : { kind: 'clinic' };
 
     // "Today" charts look back 14 days so there is a shape to read; week/month show the whole period.
     const trendWindow = period === 'today'
@@ -266,48 +200,19 @@ export async function GET(request: NextRequest) {
       const key = formatInTz(new Date(t), 'yyyy-MM-dd', tz);
       if (dayKeys[dayKeys.length - 1] !== key) dayKeys.push(key);
     }
-    const byDay = (field: string) => ({ $dateToString: { format: '%Y-%m-%d', date: field, timezone: tz } });
-    const toMap = (rows: { _id: string; v: number }[]) => new Map(rows.map((r) => [r._id, r.v]));
-
-    const [apptRows, visitRows, collectedRows, billedRows, statusRows] = await Promise.all([
-      canViewAppointments
-        ? Appointment.aggregate([
-            { $match: { ...tenantFilter, ...apptScope, appointmentDate: { $gte: trendWindow.start, $lte: trendWindow.end }, status: { $ne: 'cancelled' } } },
-            { $group: { _id: byDay('$appointmentDate'), v: { $sum: 1 } } },
-          ])
-        : [],
-      canViewVisits
-        ? Visit.aggregate([
-            { $match: { ...tenantFilter, ...visitScope, date: { $gte: trendWindow.start, $lte: trendWindow.end }, status: { $ne: 'cancelled' } } },
-            { $group: { _id: byDay('$date'), v: { $sum: 1 } } },
-          ])
-        : [],
-      canViewInvoices && !isDoctor
-        ? Invoice.aggregate([
-            { $match: { ...tenantFilter, 'payments.date': { $gte: trendWindow.start, $lte: trendWindow.end } } },
-            { $unwind: '$payments' },
-            { $match: { 'payments.date': { $gte: trendWindow.start, $lte: trendWindow.end } } },
-            { $group: { _id: byDay('$payments.date'), v: { $sum: { $ifNull: ['$payments.amount', 0] } } } },
-          ])
-        : [],
-      canViewInvoices && !isDoctor
-        ? Invoice.aggregate([
-            { $match: { ...tenantFilter, createdAt: { $gte: trendWindow.start, $lte: trendWindow.end } } },
-            { $group: { _id: byDay('$createdAt'), v: { $sum: { $ifNull: ['$total', 0] } } } },
-          ])
-        : [],
-      canViewAppointments
-        ? Appointment.aggregate([
-            { $match: { ...tenantFilter, ...apptScope, appointmentDate: { $gte: dateRange.start, $lte: dateRange.end } } },
-            { $group: { _id: '$status', v: { $sum: 1 } } },
-          ])
-        : [],
+    const [trend, statusMix] = await Promise.all([
+      dashboardTrend(tenantId, tz, trendWindow.start, trendWindow.end, {
+        scope,
+        appointments: canViewAppointments,
+        visits: canViewVisits,
+        money: canViewInvoices && !isDoctor,
+      }),
+      canViewAppointments ? appointmentStatusMix(tenantId, dateRange.start, dateRange.end, scope) : Promise.resolve({} as Record<string, number>),
     ]);
-
-    const appts = toMap(apptRows);
-    const visits = toMap(visitRows);
-    const collected = toMap(collectedRows);
-    const billed = toMap(billedRows);
+    const appts = trend.appointments;
+    const visits = trend.visits;
+    const collected = trend.collected;
+    const billed = trend.billed;
     const todayKey = formatInTz(now, 'yyyy-MM-dd', tz);
     data.trend = {
       today: todayKey,
@@ -319,7 +224,7 @@ export async function GET(request: NextRequest) {
         billed: Math.round((billed.get(date) || 0) * 100) / 100,
       })),
     };
-    data.statusMix = Object.fromEntries(statusRows.map((r: { _id: string; v: number }) => [r._id || 'unknown', r.v]));
+    data.statusMix = Object.fromEntries(Object.entries(statusMix).map(([k, v]) => [k || 'unknown', v]));
 
     if (canViewAppointments) {
       const settings = await getSettings(tenantId).catch(() => null);
@@ -327,31 +232,21 @@ export async function GET(request: NextRequest) {
       const hours = (settings as any)?.businessHours?.find((h: any) => h.day === weekday);
       const defaultDuration = (settings as any)?.appointmentSettings?.defaultDuration || 30;
 
-      const schedule = await Appointment.find({
-        ...tenantFilter,
-        ...apptScope,
-        appointmentDate: { $gte: todayStart, $lte: todayEnd },
-      })
-        .select('appointmentTime duration status patient doctor')
-        .populate(patientPopulateOptions)
-        .populate({ path: 'doctor', select: 'firstName lastName', match: buildTenantFilter(tenantId) })
-        .sort({ appointmentTime: 1 })
-        .limit(200)
-        .lean();
+      const schedule = await dashboardAppointments(tenantId, { from: todayStart, until: todayEnd, scope, limit: 200 });
 
       data.todaySchedule = {
         open: hours && !hours.closed ? hours.open : null,
         close: hours && !hours.closed ? hours.close : null,
         closedToday: Boolean(hours?.closed),
         now: formatInTz(now, 'HH:mm', tz),
-        appointments: schedule.map((apt: any) => ({
+        appointments: schedule.map((apt) => ({
           _id: apt._id,
-          time: apt.appointmentTime,
+          time: apt.time,
           duration: apt.duration || defaultDuration,
           status: apt.status,
-          patient: apt.patient ? `${apt.patient.firstName} ${apt.patient.lastName}` : 'Unknown',
-          doctorId: apt.doctor?._id ? String(apt.doctor._id) : null,
-          doctor: apt.doctor ? `Dr. ${apt.doctor.firstName} ${apt.doctor.lastName}` : 'Unassigned',
+          patient: name(apt.patient, 'Unknown'),
+          doctorId: apt.doctor?._id ?? null,
+          doctor: name(apt.doctor, 'Unassigned', 'Dr. '),
         })),
       };
     }

@@ -1,15 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import { MedicalRepresentative, User } from '@/models';
-import ClinicSponsorship from '@/models/ClinicSponsorship';
-import RepAccessRequest from '@/models/RepAccessRequest';
+import {
+  approvePendingAccessRequests,
+  createRep,
+  findRepByEmail,
+  getClinicRep,
+  linkRepToClinic,
+  listClinicReps,
+  sponsoringRepId,
+  userEmailTaken,
+} from '@/lib/data/reps';
+import { pgError, UNIQUE_VIOLATION } from '@/lib/db/errors';
 import { notifyRepAddedByClinic } from '@/lib/rep-access';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
-import { sanitizeSearch } from '@/lib/utils';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zEmail } from '@/lib/api/validate';
-import { HIDDEN_REP_FIELDS, repForClinic } from './_lib/shared-rep';
+import { repForClinic } from './_lib/shared-rep';
 
 const REP_STATUSES = ['active', 'inactive', 'on-leave'] as const;
 
@@ -39,9 +45,7 @@ export async function GET(request: NextRequest) {
   try {
     const ctx = await requireTenantSession();
     if (isTenantSessionError(ctx)) return ctx;
-    const { tenantObjectId } = ctx;
-
-    await connectDB();
+    const { tenantId } = ctx;
 
     const { searchParams } = new URL(request.url);
     const status = searchParams.get('status');
@@ -51,39 +55,24 @@ export async function GET(request: NextRequest) {
     const limit = Math.min(500, Math.max(1, parseInt(searchParams.get('limit') || '50') || 50));
     const skip = (page - 1) * limit;
 
-    // Reps can work with several clinics; membership is the `tenantIds` array.
-    const query: Record<string, unknown> = { tenantIds: tenantObjectId };
-    if (status && (REP_STATUSES as readonly string[]).includes(status)) query.status = status;
-    if (company) query.company = { $regex: sanitizeSearch(company), $options: 'i' };
-    if (search) {
-      const safeSearch = sanitizeSearch(search);
-      query.$or = [
-        { firstName: { $regex: safeSearch, $options: 'i' } },
-        { lastName: { $regex: safeSearch, $options: 'i' } },
-        { email: { $regex: safeSearch, $options: 'i' } },
-        { company: { $regex: safeSearch, $options: 'i' } },
-      ];
-    }
-
-    const [representatives, total] = await Promise.all([
-      MedicalRepresentative.find(query)
-        .select(HIDDEN_REP_FIELDS)
-        .populate('userId', 'name email status')
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      MedicalRepresentative.countDocuments(query),
+    // Reps can work with several clinics; membership is rep_tenants.
+    const [{ docs: representatives, total }, sponsorId] = await Promise.all([
+      listClinicReps(tenantId, {
+        status: status && (REP_STATUSES as readonly string[]).includes(status) ? status : undefined,
+        company: company || undefined,
+        search: search || undefined,
+        skip,
+        limit,
+      }),
+      // The rep (if any) paying for this clinic's plan, to badge on the list.
+      sponsoringRepId(tenantId),
     ]);
-    // The rep (if any) paying for this clinic's plan, to badge on the list.
-    const sponsorRow = await ClinicSponsorship.findOne({ tenantId: tenantObjectId, status: 'accepted' }).select('repId').lean<{ repId: unknown } | null>();
-    const sponsorId = sponsorRow ? String(sponsorRow.repId) : null;
 
     return NextResponse.json({
       success: true,
       data: representatives.map((rep) => ({
-        ...repForClinic(rep as Record<string, unknown>, tenantObjectId),
-        sponsoring: sponsorId !== null && String((rep as { _id: unknown })._id) === sponsorId,
+        ...repForClinic(rep, tenantId),
+        sponsoring: sponsorId !== null && rep._id === sponsorId,
       })),
       pagination: {
         page,
@@ -103,13 +92,11 @@ export async function POST(request: NextRequest) {
   try {
     const ctx = await requireTenantSession();
     if (isTenantSessionError(ctx)) return ctx;
-    const { session, tenantObjectId } = ctx;
+    const { session, tenantId } = ctx;
 
     if (!isAdmin(session)) {
       return refuseAccess(session, 'Admin access required', 'medical-representatives');
     }
-
-    await connectDB();
 
     const parsed = await parseBody(request, createRepSchema);
     if (isValidationError(parsed)) return parsed;
@@ -117,70 +104,57 @@ export async function POST(request: NextRequest) {
 
     // A rep who already has an account (another clinic added them, or they signed up) is linked to
     // this clinic instead of refused. Their profile is theirs: the typed details don't replace it.
-    const existingRep = await MedicalRepresentative.findOne({ email }).select('_id tenantIds').lean<{ _id: unknown; tenantIds?: unknown[] } | null>();
+    const existingRep = await findRepByEmail(email);
     if (existingRep) {
-      if ((existingRep.tenantIds ?? []).some((t) => String(t) === String(tenantObjectId))) {
+      if (existingRep.tenantIds.includes(tenantId.toLowerCase())) {
         return NextResponse.json({ success: false, error: 'This representative is already on your list.' }, { status: 400 });
       }
-      const linked = await MedicalRepresentative.findOneAndUpdate(
-        { _id: existingRep._id },
-        { $addToSet: { tenantIds: tenantObjectId } },
-        { new: true }
-      )
-        .select(HIDDEN_REP_FIELDS)
-        .populate('userId', 'name email status')
-        .lean<Record<string, unknown>>();
+      await linkRepToClinic(existingRep.id, tenantId);
+      const linked = await getClinicRep(tenantId, existingRep.id);
       // Any access request they had pending with this clinic is answered by this.
-      await RepAccessRequest.updateMany(
-        { tenantId: tenantObjectId, medicalRepresentativeId: existingRep._id, status: 'pending' },
-        { $set: { status: 'approved', respondedAt: new Date(), respondedBy: session.userId } }
-      );
-      await notifyRepAddedByClinic(existingRep._id, tenantObjectId);
+      await approvePendingAccessRequests(tenantId, existingRep.id, session.userId);
+      await notifyRepAddedByClinic(existingRep.id, tenantId);
       return NextResponse.json({
         success: true,
         linked: true,
-        data: linked ? repForClinic(linked, tenantObjectId) : null,
+        data: linked ? repForClinic(linked, tenantId) : null,
         message: 'This rep already has a MyClinicSoft account, so they were added to your list. They’ve been told.',
       });
     }
 
-    // The model's post-save hook links any existing User with this email; refuse rather than
+    // Creating a rep links any existing tenant-less user with this email; refuse rather than
     // attach a clinic staff account to a rep profile.
-    const existingUser = await User.findOne({ email }).select('_id').lean();
-    if (existingUser) {
+    if (await userEmailTaken(email)) {
       return NextResponse.json({ success: false, error: 'A user with this email already exists' }, { status: 400 });
     }
 
     // Reps stay inactive until their activation payment completes (PayMongo checkout, applied in lib/paymongo-apply).
-    const representative = await MedicalRepresentative.create({
+    // (`notes` was never a field of the rep model, so it was always dropped.)
+    void notes;
+    const { row } = await createRep({
       firstName,
       lastName,
       email,
-      phone,
+      phone: phone ?? '',
       company: company || '',
       territory: territory || '',
       products: products || [],
-      notes,
       status: 'inactive',
       isActivated: false,
       paymentStatus: 'pending',
-      tenantIds: [tenantObjectId],
+      tenantIds: [tenantId],
     });
-
-    await representative.populate('userId', 'name email status');
+    const representative = await getClinicRep(tenantId, row.id);
 
     return NextResponse.json({
       success: true,
-      data: repForClinic(representative.toObject(), tenantObjectId),
+      data: representative ? repForClinic(representative, tenantId) : null,
       message: 'Medical representative created successfully',
     }, { status: 201 });
   } catch (error: any) {
     console.error('Error creating medical representative:', error);
-    if (error.code === 11000) {
+    if (pgError(error)?.code === UNIQUE_VIOLATION) {
       return NextResponse.json({ success: false, error: 'Medical representative with this email already exists' }, { status: 400 });
-    }
-    if (error.name === 'ValidationError') {
-      return NextResponse.json({ success: false, error: 'Invalid medical representative data' }, { status: 400 });
     }
     return NextResponse.json({ success: false, error: 'Failed to create medical representative' }, { status: 500 });
   }

@@ -1,6 +1,6 @@
 import 'server-only';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { isHexId } from '@/lib/db/ids';
+import { getSignInPatient } from '@/lib/data/patient-auth';
 import { buildHealthSummary, type HealthSummary } from '@/lib/patient-health-summary';
 import { generateHealthSummaryHTML } from '@/lib/health-summary-document';
 import { htmlToPdf, pdfFilename } from '@/lib/pdf';
@@ -18,13 +18,8 @@ export async function renderHealthSummaryPdf(
   patientId: string,
   tid: string | undefined
 ): Promise<{ pdf: Uint8Array; summary: HealthSummary; filename: string } | null> {
-  await connectDB();
-  const patient = await Patient.findById(patientId).select('active tenantIds accountId').lean<{
-    _id: unknown;
-    active?: boolean;
-    tenantIds?: unknown[];
-    accountId?: unknown;
-  } | null>();
+  const id = String(patientId).toLowerCase();
+  const patient = isHexId(id) ? await getSignInPatient(id) : null;
   if (!patient || patient.active === false) return null;
 
   const linked = await linkedRecords(patient);

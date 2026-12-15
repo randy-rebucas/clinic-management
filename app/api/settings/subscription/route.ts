@@ -1,6 +1,5 @@
 import { NextResponse } from 'next/server';
-import Tenant from '@/models/Tenant';
-import connectDB from '@/lib/mongodb';
+import { getTenantSubscription } from '@/lib/data/subscriptions';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 
 export async function GET() {
@@ -8,13 +7,9 @@ export async function GET() {
     const ctx = await requireTenantSession();
     if (isTenantSessionError(ctx)) return ctx;
 
-    await connectDB();
+    const tenant = await getTenantSubscription(ctx.tenantId);
 
-    const tenant = await Tenant.findById(ctx.tenantObjectId)
-      .select('subscription.plan subscription.status subscription.billingCycle subscription.expiresAt subscription.renewalAt')
-      .lean<any>();
-
-    if (!tenant) {
+    if (!tenant.found) {
       return NextResponse.json(
         { success: false, error: 'Tenant not found', message: 'Tenant not found' },
         { status: 404 }
@@ -24,7 +19,7 @@ export async function GET() {
     return NextResponse.json({
       success: true,
       data: {
-        subscription: tenant.subscription || null,
+        subscription: tenant.subscription ? pickPlan(tenant.subscription) : null,
       },
     });
   } catch (error) {
@@ -34,4 +29,10 @@ export async function GET() {
       { status: 500 }
     );
   }
+}
+
+/** The fields this route always returned (the payment history and sponsor stay out). */
+function pickPlan(sub: NonNullable<Awaited<ReturnType<typeof getTenantSubscription>>['subscription']>) {
+  const { plan, status, billingCycle, expiresAt, renewalAt } = sub;
+  return Object.fromEntries(Object.entries({ plan, status, billingCycle, expiresAt, renewalAt }).filter(([, v]) => v !== undefined));
 }

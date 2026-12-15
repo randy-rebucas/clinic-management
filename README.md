@@ -1,6 +1,6 @@
 # MyClinicSoft
 
-A comprehensive, modern clinic management application built with Next.js 16 and MongoDB. Features a complete patient management system, appointment scheduling, billing, prescriptions, lab results, and more.
+A comprehensive, modern clinic management application built with Next.js 16 and PostgreSQL. Features a complete patient management system, appointment scheduling, billing, prescriptions, lab results, and more.
 
 ## Features
 
@@ -39,7 +39,7 @@ A comprehensive, modern clinic management application built with Next.js 16 and 
 
 - **Framework**: Next.js 16 (App Router)
 - **Language**: TypeScript
-- **Database**: MongoDB with Mongoose
+- **Database**: PostgreSQL (Neon in production) with Drizzle ORM
 - **Styling**: Tailwind CSS
 - **UI**: Modern, responsive design with sidebar navigation
 - **Authentication**: JWT-based session management
@@ -93,7 +93,7 @@ The application features a modern sidebar navigation layout with:
 ### Prerequisites
 
 - Node.js 20.9 or higher
-- MongoDB (local or MongoDB Atlas)
+- PostgreSQL (local Docker via `pnpm db:pg:up`, or a hosted database such as Neon)
 
 ### Installation
 
@@ -110,7 +110,8 @@ This script will:
 - ✅ Install dependencies
 - ✅ Create `.env.local` file from template
 - ✅ Validate environment variables
-- ✅ Test MongoDB connection
+- ✅ Test the database connection (`DATABASE_URL`)
+- ✅ Create the base app settings
 - ✅ Optionally seed the database with sample data
 - ✅ Optionally create an admin user
 
@@ -128,12 +129,12 @@ This script will:
 
 3. Set up environment variables:
    - Copy `.env.example` to `.env.local` (or the install script will create it)
-   - Update `MONGODB_URI` with your MongoDB connection string
+   - Set `DATABASE_URL` to your PostgreSQL connection string, then create the tables with `pnpm db:migrate`
    - Add `SESSION_SECRET` (generate with: `openssl rand -base64 32`)
    ```bash
    cp .env.example .env.local
    ```
-   Then edit `.env.local` and add your MongoDB connection string and session secret.
+   Then edit `.env.local` and add your PostgreSQL connection string and session secret.
    
    > **Note**: According to [Next.js environment variables documentation](https://nextjs.org/docs/app/guides/environment-variables), `.env.local` is loaded after `.env` and takes precedence. It's also ignored by git, so your secrets stay safe.
 
@@ -170,7 +171,7 @@ This project uses Next.js environment variables. According to the [Next.js docum
 
 ### Required Environment Variables
 
-- `MONGODB_URI` - Your MongoDB connection string (required)
+- `DATABASE_URL` - Your PostgreSQL connection string, `postgres://…` (required)
 - `SESSION_SECRET` - Secret key for encrypting session tokens (required)
   - Generate a secure random string: `openssl rand -base64 32`
   - Or use any long random string for development
@@ -218,23 +219,17 @@ dropped and Session Replay is not enabled. Browser events are posted to the same
 - Email requires `RESEND_API_KEY` and `EMAIL_FROM`. Without them, no email is sent.
 - Cloudinary is used for document storage and image management. Without it, document uploads may be limited.
 
-## MongoDB Setup
+## Database Setup
 
-### Option 1: MongoDB Atlas (Cloud)
+### Production: Neon
 
-1. Create a free account at [MongoDB Atlas](https://www.mongodb.com/cloud/atlas)
-2. Create a new cluster
-3. Get your connection string
-4. Update `MONGODB_URI` in `.env.local`:
-   ```
-   MONGODB_URI=mongodb+srv://username:password@cluster.mongodb.net/myclinicsoft?retryWrites=true&w=majority
-   ```
+Create a Neon project and set `DATABASE_URL` to its *pooled* connection string (`postgres://<user>:<password>@<endpoint>-pooler.<region>.aws.neon.tech/<db>?sslmode=require`). Apply the schema with `pnpm db:migrate`.
 
-### Option 2: Local MongoDB (Docker, recommended for development)
+### Local: PostgreSQL in Docker (recommended for development)
 
-`pnpm db:local:up` starts MongoDB 8.0 in Docker, and `pnpm db:local:refresh` loads an anonymized copy of a production backup. Point `.env.local` at it:
+`pnpm db:pg:up` starts PostgreSQL 17 in Docker, and `pnpm db:local:refresh` loads an anonymized copy of production into it. Point `.env.local` at it:
 ```
-MONGODB_URI=mongodb://127.0.0.1:27017/clinic-management
+DATABASE_URL=postgres://clinic:clinic@127.0.0.1:5432/clinic_management
 ```
 Keep production settings in `.env.prod.local` and run scripts against production with `pnpm prod <script>`. See [docs/LOCAL_DEV_DATABASE.md](docs/LOCAL_DEV_DATABASE.md).
 
@@ -251,7 +246,7 @@ Login is per clinic: sign in at `http://<subdomain>.localhost:3000/login`. Plain
 | `kristoperce-eugenio` | `admin1@kristoperce-eugenio.dev` |
 | `dr-barrantes-havilah-polymedic` | `admin1@dr-barrantes-havilah-polymedic.dev` |
 
-The list comes from the latest backup and can change after `pnpm db:local:refresh`.
+The list comes from production's accounts and can change after `pnpm db:local:refresh`.
 
 ## Project Structure
 
@@ -316,7 +311,8 @@ myclinicsoft/
 │   ├── permissions.ts          # Permission system
 │   ├── encryption.ts           # Data encryption
 │   └── middleware/             # Custom middleware
-├── models/                     # Mongoose models
+├── lib/db/schema/              # Drizzle tables (lib/data/* holds the queries)
+├── models/                     # Old Mongoose models, kept only for the pre-cutover Mongo scripts
 │   ├── Appointment.ts
 │   ├── AuditLog.ts
 │   ├── Doctor.ts
@@ -466,7 +462,7 @@ myclinicsoft/
 
 ## Data Models
 
-The application uses MongoDB with Mongoose for data modeling. Key models include:
+The application stores its data in PostgreSQL. Tables are defined with Drizzle in `lib/db/schema/`, and every query lives in `lib/data/<domain>.ts`. The main records are:
 
 - **Patient** - Patient demographics, medical history, and records
 - **User** - User accounts with role-based access control
@@ -486,7 +482,7 @@ The application uses MongoDB with Mongoose for data modeling. Key models include
 - **Room** - Clinic room management
 - **Service** - Clinic services and pricing
 
-All models include proper relationships, indexes, and validation.
+Relationships are enforced with foreign keys; indexes and check constraints are part of the schema (`drizzle/` holds the migrations).
 
 ## Documentation
 
@@ -559,7 +555,7 @@ See `lib/permissions.ts` for implementation details.
 ## Extending the Application
 
 To add a new resource/module:
-1. Create a Mongoose model in `models/`
+1. Add the table in `lib/db/schema/`, generate a migration with `pnpm db:generate`, and put its queries in `lib/data/`
 2. Add API handlers in `app/api/[resource]/`
 3. Add UI in `components/` and `app/[resource]/`
 4. Update docs if needed
@@ -622,7 +618,7 @@ This application is designed for production use, following modern best practices
 - Global error boundaries in React for client-side error capture.
 
 ### Performance & Scalability
-- MongoDB indexes are used for frequently queried fields (see `models/`).
+- Postgres indexes cover the frequent queries (declared next to each table in `lib/db/schema/`).
 - Caching and CDN recommended for static assets (`public/`).
 - Rate limiting and request validation on APIs to prevent abuse.
 
@@ -633,7 +629,7 @@ This application is designed for production use, following modern best practices
 
 ### Documentation & Operations
 - Operational docs are listed under [Documentation](#documentation).
-- Backups use MongoDB Atlas Cloud Backup; see [docs/BACKUP_RESTORE.md](docs/BACKUP_RESTORE.md) for setup, the restore drill and the incident procedure.
+- Backups: Neon point-in-time restore plus `pnpm db:backup` dumps; see [docs/BACKUP_RESTORE.md](docs/BACKUP_RESTORE.md).
 - Health checks and resource monitoring should be set up in production.
 
 ### User Experience
@@ -645,9 +641,9 @@ The app is deployed on Vercel; `vercel.json` is the live configuration.
 
 - **Plan:** Vercel Pro (or higher) is required. Several crons run every 5 to 30 minutes, which the Hobby plan (once a day per cron) rejects.
 - **Crons:** schedules in `vercel.json` are in UTC, chosen for clinic hours in Asia/Manila. Vercel sends `Authorization: Bearer $CRON_SECRET`; `proxy.ts` refuses cron calls without it.
-- **Environment:** set every variable in `.env.example`. In production the app refuses to start without `MONGODB_URI`, `SESSION_SECRET`, `CRON_SECRET` and `ENCRYPTION_KEY` (`lib/env-validation.ts`). Set `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` so rate limits are shared across instances.
-- **Migrations:** scripts under `scripts/migrate-*.ts` dry-run by default; run them with `--apply` against production before deploying code that depends on them. Each one prints the database it connects to.
+- **Environment:** set every variable in `.env.example`. In production the app refuses to start without `DATABASE_URL`, `SESSION_SECRET`, `CRON_SECRET` and `ENCRYPTION_KEY` (`lib/env-validation.ts`). Set `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` so rate limits are shared across instances.
+- **Migrations:** schema changes ship as Drizzle migrations in `drizzle/`; run `pnpm prod db:migrate` before deploying code that needs them. The `scripts/migrate-*.ts` data fixes target the old MongoDB and only matter before the cutover copy.
 - **Health:** `/api/health` checks the database and returns 503 when it is not ready.
-- **Backups:** MongoDB Atlas Cloud Backup; see [docs/BACKUP_RESTORE.md](docs/BACKUP_RESTORE.md).
+- **Backups:** Neon point-in-time restore plus `pnpm db:backup`; see [docs/BACKUP_RESTORE.md](docs/BACKUP_RESTORE.md).
 
 For more details, see the [copilot-instructions](.github/copilot-instructions.md) and feature-specific guides in `docs/`.

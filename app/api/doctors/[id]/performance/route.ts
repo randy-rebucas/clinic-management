@@ -1,12 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
 import { getDoctor, setDoctorPerformanceMetrics } from '@/lib/data/doctors';
-import Appointment from '@/models/Appointment';
+import { doctorAppointmentStatusCounts } from '@/lib/data/doctor-stats';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import {
   requireTenantSession,
   isTenantSessionError,
-  tenantFilter,
   isValidId,
   notFound,
 } from '@/lib/api/tenant-session';
@@ -25,8 +23,6 @@ export async function GET(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
-
     const { id } = await params;
     if (!isValidId(id)) return notFound('Doctor');
     const searchParams = request.nextUrl.searchParams;
@@ -44,21 +40,10 @@ export async function GET(
       return notFound('Doctor');
     }
 
-    const appointmentMatch: Record<string, unknown> = tenantFilter(tenantId, { doctor: doctor._id });
-    if (start || end) {
-      appointmentMatch.appointmentDate = {
-        ...(start ? { $gte: start } : {}),
-        ...(end ? { $lte: end } : {}),
-      };
-    }
+    const byStatus = await doctorAppointmentStatusCounts(tenantId, String(doctor._id), { start, end });
+    const countOf = (status: string) => byStatus[status] || 0;
 
-    const rows = await Appointment.aggregate([
-      { $match: appointmentMatch },
-      { $group: { _id: '$status', count: { $sum: 1 } } },
-    ]);
-    const countOf = (status: string) => rows.find((r: any) => r._id === status)?.count || 0;
-
-    const totalAppointments = rows.reduce((sum: number, r: any) => sum + r.count, 0);
+    const totalAppointments = Object.values(byStatus).reduce((sum, n) => sum + n, 0);
     const completedAppointments = countOf('completed');
     const cancelledAppointments = countOf('cancelled');
     const noShowAppointments = countOf('no-show');

@@ -1,11 +1,9 @@
 import 'server-only';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
-import LabResult from '@/models/LabResult';
-import Prescription from '@/models/Prescription';
-import { CLINICAL_ABSTRACT_FIELDS, type ClinicalAbstract, type ClinicalAbstractField } from '@/models/DocumentRequest';
+import { labFields, patientLabs } from '@/lib/data/lab-results';
+import { patientVisits } from '@/lib/data/visits';
+import { patientPrescriptions } from '@/lib/data/prescriptions';
+import { CLINICAL_ABSTRACT_FIELDS, type ClinicalAbstract, type ClinicalAbstractField } from '@/lib/domain/DocumentRequest';
 import type { IssuedSeal } from '@/lib/document-seal';
 import type { Signer } from '@/lib/doctor-signature';
 import { escapeHtml as e, protectionHead, sealedDocumentParts, watermarkOverlay } from '@/lib/document-protection';
@@ -62,24 +60,18 @@ export async function draftAbstractFromChart(
   r: { tenantId: unknown; patient: unknown },
   tz: string
 ): Promise<ClinicalAbstract> {
-  await connectDB();
-  const scope = { tenantId: new Types.ObjectId(String(r.tenantId)), patient: new Types.ObjectId(String(r.patient)) };
+  const tenantId = String(r.tenantId).toLowerCase();
+  const patientId = String(r.patient).toLowerCase();
   const [visits, labs, prescriptions] = await Promise.all([
-    Visit.find({ ...scope, status: { $in: ['open', 'closed'] } })
-      .select('date visitType chiefComplaint historyOfPresentIllness soapNotes physicalExam vitals diagnoses plan treatmentPlan.followUp')
-      .sort({ date: -1 })
-      .limit(20)
-      .lean<any[]>(),
-    LabResult.find({ ...scope, status: { $in: ['completed', 'reviewed'] } })
-      .select('orderDate resultDate request.testType results abnormalFlags interpretation')
-      .sort({ orderDate: -1 })
-      .limit(5)
-      .lean<any[]>(),
-    Prescription.find({ ...scope, status: { $ne: 'cancelled' }, issuedAt: { $gte: new Date(Date.now() - 90 * 24 * 60 * 60 * 1000) } })
-      .select('issuedAt medications')
-      .sort({ issuedAt: -1 })
-      .limit(5)
-      .lean<any[]>(),
+    patientVisits(tenantId, patientId, { statusNotIn: ['draft', 'cancelled'], limit: 20 }) as Promise<any[]>,
+    patientLabs(tenantId, patientId, { statuses: ['completed', 'reviewed'], limit: 5 }).then((rows) =>
+      rows.map((l) => labFields(l, ['orderDate', 'resultDate', 'results', 'abnormalFlags', 'interpretation'], ['testType']))
+    ) as Promise<any[]>,
+    patientPrescriptions(tenantId, patientId, {
+      statuses: ['active', 'partially-dispensed', 'dispensed', 'completed'],
+      issuedFrom: new Date(Date.now() - 90 * 24 * 60 * 60 * 1000),
+      limit: 5,
+    }) as Promise<any[]>,
   ]);
 
   const latest = visits[0];

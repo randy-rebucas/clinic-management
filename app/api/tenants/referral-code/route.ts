@@ -42,14 +42,14 @@ export async function POST(request: NextRequest) {
     const parsed = await parseBody(request, redeemSchema);
     if (isValidationError(parsed)) return parsed;
 
-    const r = await redeemReferralCode(ctx.tenantObjectId, parsed.data.code);
+    const r = await redeemReferralCode(ctx.tenantId, parsed.data.code);
     if (!r.ok) return NextResponse.json({ success: false, error: r.error }, { status: 400 });
     if (!r.alreadyLinked) {
       await createAuditLog({
         userId: ctx.session.userId,
         userEmail: ctx.session.email,
         userRole: ctx.session.role,
-        tenantId: String(ctx.tenantObjectId),
+        tenantId: String(ctx.tenantId),
         action: 'update',
         resource: 'settings',
         description: `Linked medical rep ${r.rep.name} with a referral code`,

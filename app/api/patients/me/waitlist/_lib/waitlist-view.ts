@@ -2,10 +2,10 @@ import 'server-only';
 import type { NextRequest } from 'next/server';
 import { createAuditLog } from '@/lib/audit';
 import type { PatientSessionPayload } from '@/app/lib/dal';
-import { doctorSummary, PATIENT_DOCTOR_POPULATE } from '../../../_lib/doctor-summary';
+import { doctorSummary } from '../../../_lib/doctor-summary';
 
 /**
- * Patient side of the clinic waitlist (models/WaitlistEntry.ts, filled by
+ * Patient side of the clinic waitlist (waitlist_entries, filled by
  * lib/automations/waitlist-management.ts). When a booked slot with the doctor is cancelled, the
  * first matching entry gets the slot booked for them automatically and is told by SMS, email and
  * push (`appointment-waitlist-<appointmentId>`). An entry with a date matches slots up to 7 days
@@ -20,8 +20,6 @@ export const MATCH_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Filled entries stay in the patient's list this long, so they can see what was booked. */
 export const FILLED_VISIBLE_MS = 30 * 24 * 60 * 60 * 1000;
-
-export const WAITLIST_DOCTOR_POPULATE = PATIENT_DOCTOR_POPULATE;
 
 type Lean = Record<string, any>;
 

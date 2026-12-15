@@ -2,10 +2,8 @@ import 'server-only';
 import { NextRequest, NextResponse } from 'next/server';
 import { createHash, randomBytes } from 'crypto';
 import bcrypt from 'bcryptjs';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import MobileDevice from '@/models/MobileDevice';
-import HealthSummaryShareLink from '@/models/HealthSummaryShareLink';
+import { revokePatientDevices } from '@/lib/data/devices';
+import { revokeShareLinksOfPatient } from '@/lib/data/share-links';
 import { normalizePhone } from '@/lib/phone';
 export { maskPhone } from '@/lib/phone';
 import { consumeOtp, startOtp } from '@/lib/otp';
@@ -238,15 +236,8 @@ export async function revokeAllPatientAccess(
 ): Promise<void> {
   await revokePatientSessions(patientId);
   await revokePatientLoginQr(patientId);
-  const id = new Types.ObjectId(patientId);
-  const now = new Date();
-  const filter: Record<string, unknown> = { patientId: id, revokedAt: null };
-  if (options.keepDeviceId) filter.deviceId = { $ne: options.keepDeviceId };
-  await MobileDevice.updateMany(filter, { $set: { revokedAt: now, pushToken: null } });
-  await HealthSummaryShareLink.updateMany(
-    { $or: [{ patient: id }, { sharedBy: id }], revokedAt: null, expiresAt: { $gt: now } },
-    { $set: { revokedAt: now } }
-  );
+  await revokePatientDevices(patientId, options.keepDeviceId);
+  await revokeShareLinksOfPatient(patientId, new Date());
 }
 
 export type PasswordAuthResult =

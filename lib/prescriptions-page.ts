@@ -1,6 +1,5 @@
 import { redirect } from 'next/navigation';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { userNames } from '@/lib/data/users';
 import { verifySession } from '@/app/lib/dal';
 import { denyPage, getPermissionChecker } from '@/app/lib/auth-helpers';
 
@@ -39,12 +38,11 @@ export async function loadPrescriptionsPageContext(): Promise<PrescriptionsPageC
   const can = await getPermissionChecker(session);
   if (!can('prescriptions', 'read')) await denyPage(session, 'prescriptions', 'read', '/dashboard?error=access_denied');
 
-  await connectDB();
-  const user = (await User.findById(session.userId).select('name').lean()) as { name?: string } | null;
+  const name = (await userNames([session.userId])).get(session.userId);
 
   return {
     canWrite: can('prescriptions', 'write'),
     isDoctor: session.role === 'doctor',
-    providerName: user?.name || session.email,
+    providerName: name || session.email,
   };
 }

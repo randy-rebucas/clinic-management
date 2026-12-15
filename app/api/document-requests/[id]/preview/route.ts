@@ -1,7 +1,5 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import DocumentRequest from '@/models/DocumentRequest';
-import '@/models/User';
+import { getDocumentRequest } from '@/lib/data/document-requests';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { createAuditLog } from '@/lib/audit';
@@ -27,10 +25,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   if (!isValidId(id)) return notFound('Request');
 
   try {
-    await connectDB();
-    const found = await DocumentRequest.findOne({ _id: id, tenantId: ctx.tenantObjectId })
-      .populate({ path: 'decidedBy', select: 'name' })
-      .lean<any>();
+    const found = await getDocumentRequest(ctx.tenantId, id);
     if (!found) return notFound('Request');
 
     // Only a released records copy has a cutoff; otherwise show what releasing now would include.

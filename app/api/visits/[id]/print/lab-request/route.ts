@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { logPrinted } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
+import { labsInOrderMade } from '@/lib/data/lab-results';
+import { getVisitRow, populateVisits, visitDocs } from '@/lib/data/visits';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { getSettings } from '@/lib/settings';
-import { issueSeal, tenantScopedQuery, IssuedSeal } from '@/lib/document-seal';
+import { issueSeal, IssuedSeal } from '@/lib/document-seal';
 import { loadSigner, pickSignature, signerWroteContent, type Signer } from '@/lib/doctor-signature';
 import { escapeHtml as e, sealedDocumentParts } from '@/lib/document-protection';
 import { documentResponse, pdfFilename } from '@/lib/pdf';
@@ -28,16 +28,18 @@ export async function GET(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
 
-    const query = tenantScopedQuery(id, tenantId);
-    const visit = query
-      ? await Visit.findOne(query)
-          .populate({ path: 'patient', select: 'firstName lastName patientCode email phone dateOfBirth gender', match: { tenantIds: query.tenantId } })
-          .populate('provider', 'name email')
-          .populate({ path: 'labsOrdered', match: { tenantId: query.tenantId } })
-      : null;
+    const row = await getVisitRow(tenantId, id);
+    const visit: any = row ? (await visitDocs([row], { links: true }))[0] : null;
+    if (visit) {
+      await populateVisits(tenantId, [visit], {
+        patientFields: ['firstName', 'lastName', 'patientCode', 'email', 'phone', 'dateOfBirth'],
+        providerFields: ['name', 'email'],
+      });
+      // The ordered tests, in the order they were made (oldest first).
+      visit.labsOrdered = await labsInOrderMade(tenantId, visit.labsOrdered as string[]);
+    }
 
     if (!visit) {
       return NextResponse.json(

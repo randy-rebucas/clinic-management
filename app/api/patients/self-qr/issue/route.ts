@@ -15,6 +15,7 @@ import {
   SELF_QR_TTL_SECONDS,
   ticketExpiredResponse,
 } from '../../auth/self-qr';
+import { readJson } from '@/lib/api/validate';
 
 const IssueSchema = z
   .object({
@@ -54,7 +55,7 @@ const NO_MATCH =
 export async function POST(request: NextRequest) {
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request format' }, { status: 400 });
   }

@@ -1,9 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Invoice from '@/models/Invoice';
-import { Types } from 'mongoose';
+import { listInvoices, OPEN_INVOICE_STATUSES, type InvoiceListQuery } from '@/lib/data/invoices';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter, patientTenantFilter, isValidId } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 import { asString } from '@/lib/api/validate';
 
 const MAX_RESULTS = 2000;
@@ -17,32 +15,23 @@ export async function GET(request: NextRequest) {
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const searchParams = request.nextUrl.searchParams;
     const patientId = asString(searchParams.get('patientId'));
 
-    const query: Record<string, unknown> = tenantFilter(tenantId, {
-      status: { $in: ['unpaid', 'partial'] },
-    });
+    const query: InvoiceListQuery = { statuses: OPEN_INVOICE_STATUSES };
 
     if (patientId) {
       if (!isValidId(patientId)) {
         return NextResponse.json({ success: false, error: 'Invalid patient ID' }, { status: 400 });
       }
-      query.patient = new Types.ObjectId(patientId);
+      query.patientId = patientId;
     }
 
     const invoices = (
-      await Invoice.find(query)
-        .populate({
-          path: 'patient',
-          select: 'firstName lastName patientCode email phone',
-          match: patientTenantFilter(tenantId),
-        })
-        .populate('visit', 'visitCode date')
-        .sort({ createdAt: -1 })
-        .limit(MAX_RESULTS)
-        .lean<any[]>()
+      await listInvoices(tenantId, query, {
+        limit: MAX_RESULTS,
+        populate: { patientFields: ['firstName', 'lastName', 'patientCode', 'email', 'phone'], visitFields: ['visitCode', 'date'] },
+      })
     ).filter((invoice) => invoice.patient);
 
     const totalOutstanding = invoices.reduce(

@@ -1,13 +1,13 @@
 import { describe, it, expect } from 'vitest';
-import { Types } from 'mongoose';
+import { newId } from '@/lib/db/ids';
 import { patientRecordForClinic } from '@/lib/patient-attachments';
 
-const A = new Types.ObjectId();
-const B = new Types.ObjectId();
+const A = newId();
+const B = newId();
 
 describe('patientRecordForClinic', () => {
   const shared = {
-    _id: new Types.ObjectId(),
+    _id: newId(),
     firstName: 'Ana',
     tenantIds: [A, B],
     attachments: [
@@ -16,9 +16,9 @@ describe('patientRecordForClinic', () => {
       { name: 'unstamped.pdf' },
     ],
     guardians: [
-      { patient: new Types.ObjectId(), source: 'phone' },
-      { patient: new Types.ObjectId(), source: 'clinic', tenantId: A },
-      { patient: new Types.ObjectId(), source: 'clinic', tenantId: B },
+      { patient: newId(), source: 'phone' },
+      { patient: newId(), source: 'clinic', tenantId: A },
+      { patient: newId(), source: 'clinic', tenantId: B },
     ],
   };
 

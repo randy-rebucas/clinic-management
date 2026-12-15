@@ -7,6 +7,7 @@ import { createAuditLog } from '@/lib/audit';
 import { applyRateLimit, getClientIp, rateLimiters } from '@/lib/middleware/rate-limit';
 import { validatePasswordPolicy } from '@/lib/user-invite';
 import { signOutOtherSessions } from '@/lib/account';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * POST /api/account/password
@@ -23,7 +24,7 @@ export async function POST(request: NextRequest) {
 
   let body: { currentPassword?: unknown; newPassword?: unknown };
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request format' }, { status: 400 });
   }

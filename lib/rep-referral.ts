@@ -1,10 +1,25 @@
 import 'server-only';
 import { randomInt } from 'crypto';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import RepReferralCode, { REFERRAL_CODE_PATTERN, type IRepReferralCode } from '@/models/RepReferralCode';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import Tenant from '@/models/Tenant';
+import { isHexId } from '@/lib/db/ids';
+import {
+  activeRepCodeOf,
+  activeRepOptions,
+  countReferralUse,
+  disableRepCodes,
+  getRepRow,
+  insertReferralCode,
+  linkRepToClinic,
+  listReferralCodeRows,
+  referralCodeByCode,
+  referredClinics,
+  repTenantIds,
+  setReferralCodeStatusRow,
+  setTenantReferralIfNone,
+  type ReferralCodeRow,
+} from '@/lib/data/reps';
+
+/** 4–24 capitals, digits or hyphens, no hyphen at either end (also a check constraint). */
+export const REFERRAL_CODE_PATTERN = /^[A-Z0-9][A-Z0-9-]{2,22}[A-Z0-9]$/;
 
 /**
  * Rep referral codes: a rep (Rep app) or a platform admin (console) makes a code, the rep shares
@@ -39,7 +54,7 @@ export function referralLink(code: string): string {
 const repName = (r: { firstName?: string; lastName?: string }) => `${r.firstName ?? ''} ${r.lastName ?? ''}`.trim();
 
 export type ReferralLookup =
-  | { ok: true; codeId: Types.ObjectId; code: string; repId: Types.ObjectId; rep: { name: string; company: string | null } }
+  | { ok: true; codeId: string; code: string; repId: string; rep: { name: string; company: string | null } }
   | { ok: false; error: string };
 
 const NOT_VALID = 'That code isn’t valid. Check it with your rep.';
@@ -48,17 +63,14 @@ const NOT_VALID = 'That code isn’t valid. Check it with your rep.';
 export async function lookupReferralCode(input: unknown): Promise<ReferralLookup> {
   const code = normalizeReferralCode(input);
   if (!code) return { ok: false, error: NOT_VALID };
-  await connectDB();
-  const doc = await RepReferralCode.findOne({ code }).lean<IRepReferralCode | null>();
+  const doc = await referralCodeByCode(code);
   if (!doc || doc.status !== 'active') return { ok: false, error: NOT_VALID };
   if (doc.expiresAt && doc.expiresAt.getTime() <= Date.now()) return { ok: false, error: 'That code has expired.' };
   if (doc.maxUses && doc.uses >= doc.maxUses) return { ok: false, error: 'That code has been used up.' };
-  const rep = await MedicalRepresentative.findById(doc.repId)
-    .select('firstName lastName company status isActivated')
-    .lean<{ firstName: string; lastName: string; company?: string; status?: string; isActivated?: boolean } | null>();
+  const rep = await getRepRow(doc.repId);
   // Only reps who can actually work with clinics (activated, not on leave or off).
   if (!rep || rep.status !== 'active' || !rep.isActivated) return { ok: false, error: NOT_VALID };
-  return { ok: true, codeId: doc._id as Types.ObjectId, code, repId: doc.repId, rep: { name: repName(rep), company: rep.company || null } };
+  return { ok: true, codeId: doc.id, code, repId: doc.repId, rep: { name: repName(rep), company: rep.company || null } };
 }
 
 export type RedeemResult =
@@ -70,33 +82,19 @@ export type RedeemResult =
  * reached its limit in the meantime is refused. The first code a clinic uses is kept on the
  * tenant (Tenant.referral) as who referred it.
  */
-export async function redeemReferralCode(tenantId: string | Types.ObjectId, input: unknown): Promise<RedeemResult> {
+export async function redeemReferralCode(tenantId: string | { toString(): string }, input: unknown): Promise<RedeemResult> {
   const found = await lookupReferralCode(input);
   if (!found.ok) return found;
-  const tid = new Types.ObjectId(String(tenantId));
+  const tid = String(tenantId).toLowerCase();
+  if (!isHexId(tid)) return { ok: false, error: NOT_VALID };
 
-  const already = await MedicalRepresentative.exists({ _id: found.repId, tenantIds: tid });
+  const already = ((await repTenantIds([found.repId])).get(found.repId) ?? []).includes(tid);
   if (already) return { ok: true, rep: found.rep, alreadyLinked: true };
 
-  const counted = await RepReferralCode.findOneAndUpdate(
-    {
-      _id: found.codeId,
-      status: 'active',
-      $and: [
-        { $or: [{ expiresAt: { $exists: false } }, { expiresAt: null }, { expiresAt: { $gt: new Date() } }] },
-        { $or: [{ maxUses: { $exists: false } }, { maxUses: null }, { $expr: { $lt: ['$uses', '$maxUses'] } }] },
-      ],
-    },
-    { $inc: { uses: 1 } },
-    { new: true }
-  ).select('_id').lean();
-  if (!counted) return { ok: false, error: 'That code has been used up.' };
+  if (!(await countReferralUse(found.codeId))) return { ok: false, error: 'That code has been used up.' };
 
-  await MedicalRepresentative.updateOne({ _id: found.repId }, { $addToSet: { tenantIds: tid } });
-  await Tenant.updateOne(
-    { _id: tid, 'referral.repId': { $exists: false } },
-    { $set: { referral: { codeId: found.codeId, code: found.code, repId: found.repId, at: new Date() } } }
-  );
+  await linkRepToClinic(found.repId, tid);
+  await setTenantReferralIfNone(tid, { codeId: found.codeId, code: found.code, repId: found.repId, at: new Date() });
   return { ok: true, rep: found.rep, alreadyLinked: false };
 }
 
@@ -111,41 +109,30 @@ export interface RepReferralView {
   total: number;
 }
 
-async function activeRepCode(repId: Types.ObjectId): Promise<IRepReferralCode> {
-  const existing = await RepReferralCode.findOne({ repId, source: 'rep', status: 'active' }).lean<IRepReferralCode | null>();
+async function activeRepCode(repId: string): Promise<ReferralCodeRow> {
+  const existing = await activeRepCodeOf(repId);
   if (existing) return existing;
   for (let attempt = 0; attempt < 5; attempt++) {
-    try {
-      return (await RepReferralCode.create({ code: newRepCode(), repId, source: 'rep', createdBy: 'rep' })).toObject();
-    } catch (e: any) {
-      if (e?.code !== 11000) throw e;
-      // Another request made the rep's code first, or (rarely) the random code was taken.
-      const raced = await RepReferralCode.findOne({ repId, source: 'rep', status: 'active' }).lean<IRepReferralCode | null>();
-      if (raced) return raced;
-    }
+    const made = await insertReferralCode({ code: newRepCode(), repId, source: 'rep', createdBy: 'rep' });
+    if (made) return made;
+    // Another request made the rep's code first, or (rarely) the random code was taken.
+    const raced = await activeRepCodeOf(repId);
+    if (raced) return raced;
   }
   throw new Error('Could not make a referral code');
 }
 
-export async function repReferralView(repId: Types.ObjectId, opts: { regenerate?: boolean } = {}): Promise<RepReferralView> {
-  await connectDB();
-  if (opts.regenerate) {
-    await RepReferralCode.updateMany(
-      { repId, source: 'rep', status: 'active' },
-      { $set: { status: 'disabled', disabledAt: new Date() } }
-    );
-  }
-  const doc = await activeRepCode(repId);
-  const [clinics, total] = await Promise.all([
-    // Newest referral first, as the app lists them (joinedOn): a clinic can link the code long after
-    // signing up. The index is on createdAt; a rep's referred clinics are few, so the sort is cheap.
-    Tenant.find({ 'referral.repId': repId }).sort({ 'referral.at': -1, createdAt: -1 }).limit(50).select('name displayName referral.at').lean<any[]>(),
-    Tenant.countDocuments({ 'referral.repId': repId }),
-  ]);
+export async function repReferralView(repId: string | { toString(): string }, opts: { regenerate?: boolean } = {}): Promise<RepReferralView> {
+  const id = String(repId).toLowerCase();
+  if (opts.regenerate) await disableRepCodes(id);
+  const doc = await activeRepCode(id);
+  // Newest referral first, as the app lists them (joinedOn): a clinic can link the code long after
+  // signing up.
+  const { clinics, total } = await referredClinics(id, 50);
   return {
     code: doc.code,
     link: referralLink(doc.code),
-    clinics: clinics.map((t) => ({ name: t.displayName || t.name, joinedOn: new Date(t.referral?.at ?? Date.now()).toISOString() })),
+    clinics: clinics.map((t) => ({ name: t.displayName || t.name, joinedOn: new Date(t.at ?? Date.now()).toISOString() })),
     total,
   };
 }
@@ -170,41 +157,29 @@ export interface PlatformReferralRow {
 }
 
 export async function listReferralCodes(limit = 200): Promise<PlatformReferralRow[]> {
-  await connectDB();
-  const rows = await RepReferralCode.find({}).sort({ createdAt: -1 }).limit(limit).lean<IRepReferralCode[]>();
-  const reps = await MedicalRepresentative.find({ _id: { $in: [...new Set(rows.map((r) => String(r.repId)))] } })
-    .select('firstName lastName email company')
-    .lean<any[]>();
-  const byId = new Map(reps.map((r) => [String(r._id), r]));
+  const rows = await listReferralCodeRows(limit);
   const now = Date.now();
-  return rows.map((r) => {
-    const rep = byId.get(String(r.repId));
-    return {
-      id: String(r._id),
-      code: r.code,
-      link: referralLink(r.code),
-      source: r.source,
-      status: r.status,
-      label: r.label ?? null,
-      rep: { id: String(r.repId), name: rep ? repName(rep) : 'Removed rep', email: rep?.email ?? '', company: rep?.company || null },
-      uses: r.uses,
-      maxUses: r.maxUses ?? null,
-      expiresAt: r.expiresAt ? new Date(r.expiresAt).toISOString() : null,
-      expired: !!r.expiresAt && new Date(r.expiresAt).getTime() <= now,
-      createdBy: r.createdBy,
-      createdAt: new Date(r.createdAt).toISOString(),
-    };
-  });
+  return rows.map(({ code: r, rep }) => ({
+    id: r.id,
+    code: r.code,
+    link: referralLink(r.code),
+    source: r.source,
+    status: r.status,
+    label: r.label ?? null,
+    rep: { id: r.repId, name: rep ? repName(rep) : 'Removed rep', email: rep?.email ?? '', company: rep?.company || null },
+    uses: r.uses,
+    maxUses: r.maxUses ?? null,
+    expiresAt: r.expiresAt ? new Date(r.expiresAt).toISOString() : null,
+    expired: !!r.expiresAt && new Date(r.expiresAt).getTime() <= now,
+    createdBy: r.createdBy,
+    createdAt: new Date(r.createdAt).toISOString(),
+  }));
 }
 
 /** Activated reps a platform code can be made for. */
 export async function referralRepOptions(): Promise<{ id: string; label: string }[]> {
-  await connectDB();
-  const reps = await MedicalRepresentative.find({ isActivated: true, status: 'active' })
-    .sort({ lastName: 1, firstName: 1 })
-    .select('firstName lastName email company')
-    .lean<any[]>();
-  return reps.map((r) => ({ id: String(r._id), label: `${repName(r)}${r.company ? ` (${r.company})` : ''} · ${r.email}` }));
+  const reps = await activeRepOptions();
+  return reps.map((r) => ({ id: r.id, label: `${repName(r)}${r.company ? ` (${r.company})` : ''} · ${r.email}` }));
 }
 
 export type CreateCodeResult = { ok: true; id: string; code: string } | { ok: false; error: string; status: number };
@@ -217,43 +192,29 @@ export async function createPlatformCode(opts: {
   expiresAt?: Date;
   createdBy: string;
 }): Promise<CreateCodeResult> {
-  await connectDB();
-  const rep = await MedicalRepresentative.findById(opts.repId).select('status isActivated').lean<{ status?: string; isActivated?: boolean } | null>();
+  const rep = await getRepRow(opts.repId);
   if (!rep) return { ok: false, error: 'Representative not found', status: 404 };
   if (rep.status !== 'active' || !rep.isActivated) return { ok: false, error: 'This rep isn’t active yet, so clinics couldn’t use the code.', status: 400 };
   const wanted = opts.code ? normalizeReferralCode(opts.code) : null;
   if (opts.code && !wanted) return { ok: false, error: 'Use 4–24 letters, digits or hyphens.', status: 400 };
   for (let attempt = 0; attempt < (wanted ? 1 : 5); attempt++) {
-    try {
-      const doc = await RepReferralCode.create({
-        code: wanted ?? newRepCode(),
-        repId: new Types.ObjectId(opts.repId),
-        source: 'platform',
-        label: opts.label,
-        maxUses: opts.maxUses,
-        expiresAt: opts.expiresAt,
-        createdBy: opts.createdBy,
-      });
-      return { ok: true, id: String(doc._id), code: doc.code };
-    } catch (e: any) {
-      if (e?.code !== 11000) throw e;
-      if (wanted) return { ok: false, error: 'That code is already taken.', status: 409 };
-    }
+    const doc = await insertReferralCode({
+      code: wanted ?? newRepCode(),
+      repId: rep.id,
+      source: 'platform',
+      label: opts.label,
+      maxUses: opts.maxUses,
+      expiresAt: opts.expiresAt,
+      createdBy: opts.createdBy,
+    });
+    if (doc) return { ok: true, id: doc.id, code: doc.code };
+    if (wanted) return { ok: false, error: 'That code is already taken.', status: 409 };
   }
   return { ok: false, error: 'Could not make a code. Try again.', status: 500 };
 }
 
-export async function setReferralCodeStatus(id: string, status: 'active' | 'disabled'): Promise<IRepReferralCode | null> {
-  await connectDB();
-  try {
-    return await RepReferralCode.findByIdAndUpdate(
-      id,
-      status === 'disabled' ? { $set: { status, disabledAt: new Date() } } : { $set: { status }, $unset: { disabledAt: 1 } },
-      { new: true }
-    ).lean<IRepReferralCode | null>();
-  } catch (e: any) {
-    // Re-enabling an old personal code while the rep has a newer active one.
-    if (e?.code === 11000) return null;
-    throw e;
-  }
+/** Turn a code off or on. Null when it's gone, or re-enabling an old personal code while the rep has a newer active one. */
+export async function setReferralCodeStatus(id: string, status: 'active' | 'disabled'): Promise<(ReferralCodeRow & { _id: string }) | null> {
+  const row = await setReferralCodeStatusRow(id, status);
+  return row ? { ...row, _id: row.id } : null;
 }

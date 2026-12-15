@@ -1,7 +1,5 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import RepAiUsage from '@/models/RepAiUsage';
+import { addAiTokens, aiActionsUsed, releaseAiActionRow, reserveAiActionRow } from '@/lib/data/reps';
 import { getPlatformFees, getPlanPricing } from '@/lib/platform-config';
 import { hasActivePro, type RepPlan } from '@/lib/rep-billing';
 
@@ -16,6 +14,9 @@ import { hasActivePro, type RepPlan } from '@/lib/rep-billing';
  */
 
 export type RepAiFeature = 'visitNote' | 'visitBrief';
+
+/** The rep's login id (a string, or anything that prints as one). */
+type RepUserId = string | { toString(): string };
 
 /** "YYYY-MM" in Asia/Manila (UTC+8, no daylight saving). */
 export function manilaMonth(now = new Date()): string {
@@ -42,20 +43,14 @@ export interface RepAiAllowance {
 }
 
 export async function repAiAllowance(
-  userId: Types.ObjectId,
+  userId: RepUserId,
   profile: { subscription?: { plan?: string; expiresAt?: Date | string | null } },
   now = new Date()
 ): Promise<RepAiAllowance> {
-  await connectDB();
   const month = manilaMonth(now);
-  const [fees, pricing, row] = await Promise.all([
-    getPlatformFees(),
-    getPlanPricing(),
-    RepAiUsage.findOne({ userId, month }).select('actions').lean<{ actions: number } | null>(),
-  ]);
+  const [fees, pricing, used] = await Promise.all([getPlatformFees(), getPlanPricing(), aiActionsUsed(String(userId), month)]);
   const pro = hasActivePro(profile, now);
   const limit = pro ? fees.repAiProActions : fees.repAiFreeActions;
-  const used = row?.actions ?? 0;
   return {
     plan: pro ? 'pro' : 'standard',
     limit,
@@ -68,42 +63,21 @@ export async function repAiAllowance(
   };
 }
 
-const isDuplicateKey = (e: unknown) => (e as { code?: number })?.code === 11000;
-
 /**
- * Take one action from this month's allowance. False when it's used up. The filter only matches
- * a row under the limit; when the row is at the limit the upsert collides with the unique
- * (userId, month) index, which means "no".
+ * Take one action from this month's allowance. False when it's used up: the upsert only adds to
+ * a row under the limit, in one statement, so two taps at once can't both pass.
  */
-export async function reserveAiAction(userId: Types.ObjectId, limit: number, feature: RepAiFeature, now = new Date()): Promise<boolean> {
+export async function reserveAiAction(userId: RepUserId, limit: number, feature: RepAiFeature, now = new Date()): Promise<boolean> {
   if (limit <= 0) return false;
-  await connectDB();
-  const month = manilaMonth(now);
-  try {
-    await RepAiUsage.updateOne(
-      { userId, month, actions: { $lt: limit } },
-      { $inc: { actions: 1, [`byFeature.${feature}`]: 1 } },
-      { upsert: true }
-    );
-    return true;
-  } catch (e) {
-    if (isDuplicateKey(e)) return false;
-    throw e;
-  }
+  return reserveAiActionRow(String(userId), manilaMonth(now), limit, feature);
 }
 
 /** Give back a reserved action (the model call failed). */
-export async function releaseAiAction(userId: Types.ObjectId, feature: RepAiFeature, now = new Date()): Promise<void> {
-  await RepAiUsage.updateOne(
-    { userId, month: manilaMonth(now), actions: { $gt: 0 } },
-    { $inc: { actions: -1, [`byFeature.${feature}`]: -1 } }
-  ).catch((e) => console.error('Rep AI: could not release an action', e));
+export async function releaseAiAction(userId: RepUserId, feature: RepAiFeature, now = new Date()): Promise<void> {
+  await releaseAiActionRow(String(userId), manilaMonth(now), feature).catch((e) => console.error('Rep AI: could not release an action', e));
 }
 
 /** Add the tokens a call used, for cost tracking. Never fails the request. */
-export async function recordAiTokens(userId: Types.ObjectId, usage: { input: number; output: number }, now = new Date()): Promise<void> {
-  await RepAiUsage.updateOne(
-    { userId, month: manilaMonth(now) },
-    { $inc: { inputTokens: usage.input, outputTokens: usage.output } }
-  ).catch((e) => console.error('Rep AI: could not record tokens', e));
+export async function recordAiTokens(userId: RepUserId, usage: { input: number; output: number }, now = new Date()): Promise<void> {
+  await addAiTokens(String(userId), manilaMonth(now), usage).catch((e) => console.error('Rep AI: could not record tokens', e));
 }

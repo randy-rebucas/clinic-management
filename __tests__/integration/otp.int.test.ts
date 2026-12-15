@@ -77,7 +77,7 @@ describe('otp challenges', () => {
 
   it('reports an expired code', async () => {
     await startOtp({ scope: 'emcr', phone: PHONE, message });
-    await db().update(otpChallenges).set({ expiresAt: new Date(Date.now() - 1000) });
+    await db().update(otpChallenges).set({ expiresAt: new Date(Date.now() - 60_000) });
     expect(await consumeOtp({ scope: 'emcr', phone: PHONE }, sentCode())).toEqual({ ok: false, reason: 'expired' });
   });
 

@@ -2,26 +2,25 @@
  * Seed script: Common Medicines
  * Usage: npm run seed:medicines
  *
- * Inserts ~150 common medicines into the Medicine collection.
+ * Inserts ~150 common medicines into the medicines table (Postgres).
  * Safe to re-run: upserts by (tenantId, name, strength) to avoid duplicates.
  */
 
 import { config } from 'dotenv';
 import { resolve } from 'path';
-import mongoose from 'mongoose';
-import Medicine from '../models/Medicine';
-import Tenant from '../models/Tenant';
+import { and, asc, eq, isNull } from 'drizzle-orm';
+import { closeDb, getDb } from '../lib/db';
+import { newId } from '../lib/db/ids';
+import { medicines, tenants } from '../lib/db/schema';
 
 config({ path: resolve(process.cwd(), '.env.local') });
 config({ path: resolve(process.cwd(), '.env') });
-
-const MONGODB_URI = process.env.MONGODB_URI!;
 
 // ─── Medicine catalog ──────────────────────────────────────────────────────────
 // Each entry must satisfy the Medicine schema:
 //   name, form, strength, unit, route, category, requiresPrescription, active
 // Optional but recommended: genericName, brandNames, standardDosage, standardFrequency, duration, indications
-const COMMON_MEDICINES: Omit<any, '_id' | 'tenantId' | 'createdAt' | 'updatedAt'>[] = [
+const COMMON_MEDICINES: Omit<typeof medicines.$inferInsert, 'id' | 'tenantId' | 'createdAt' | 'updatedAt'>[] = [
 
   // ── Analgesics / Antipyretics ─────────────────────────────────────────────
   { name: 'Paracetamol 500mg', genericName: 'Acetaminophen', brandNames: ['Biogesic', 'Tempra', 'Calpol'], form: 'tablet', strength: '500mg', unit: 'mg', route: 'oral', category: 'Analgesic', indications: ['Pain', 'Fever'], standardDosage: '500–1000mg', standardFrequency: 'Every 4–6 hours', duration: '3–5 days', requiresPrescription: false },
@@ -208,45 +207,50 @@ const COMMON_MEDICINES: Omit<any, '_id' | 'tenantId' | 'createdAt' | 'updatedAt'
 ];
 
 async function main() {
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is not set (see .env.example).');
   console.log('🔌 Connecting to database...');
-  await mongoose.connect(MONGODB_URI);
+  const db = getDb();
   console.log('✅ Connected\n');
 
   // Find all tenants (seed for each, or seed as "global" without tenantId)
-  const tenants = await Tenant.find({}).lean();
+  const clinics = await db.select({ id: tenants.id, name: tenants.name }).from(tenants).orderBy(asc(tenants.createdAt));
 
-  if (tenants.length === 0) {
+  if (clinics.length === 0) {
     // No tenants — seed without tenantId (fallback for single-tenant setups)
     console.log('⚠️  No tenants found — seeding medicines without tenantId\n');
     await seedMedicines(undefined);
   } else {
-    for (const tenant of tenants) {
-      console.log(`\n🏥 Seeding medicines for tenant: ${(tenant as any).name} (${(tenant as any)._id})`);
-      await seedMedicines((tenant as any)._id.toString());
+    for (const tenant of clinics) {
+      console.log(`\n🏥 Seeding medicines for tenant: ${tenant.name} (${tenant.id})`);
+      await seedMedicines(tenant.id);
     }
   }
 
-  await mongoose.disconnect();
+  await closeDb();
   console.log('\n✅ Done. Disconnected from database.');
 }
 
 async function seedMedicines(tenantId: string | undefined) {
+  const db = getDb();
   let created = 0;
   let skipped = 0;
 
   for (const med of COMMON_MEDICINES) {
-    const filter: any = { name: med.name, strength: med.strength };
-    if (tenantId) filter.tenantId = new mongoose.Types.ObjectId(tenantId);
-    else filter.$or = [{ tenantId: { $exists: false } }, { tenantId: null }];
-
-    const payload: any = { ...med, active: true };
-    if (tenantId) payload.tenantId = new mongoose.Types.ObjectId(tenantId);
-
-    const existing = await Medicine.findOne(filter);
+    const [existing] = await db
+      .select({ id: medicines.id })
+      .from(medicines)
+      .where(
+        and(
+          eq(medicines.name, med.name),
+          eq(medicines.strength, med.strength),
+          tenantId ? eq(medicines.tenantId, tenantId) : isNull(medicines.tenantId)
+        )
+      )
+      .limit(1);
     if (existing) {
       skipped++;
     } else {
-      await Medicine.create(payload);
+      await db.insert(medicines).values({ ...med, id: newId(), tenantId: tenantId ?? null, active: true });
       created++;
       process.stdout.write(`   ✓ ${med.name}\n`);
     }
@@ -255,7 +259,8 @@ async function seedMedicines(tenantId: string | undefined) {
   console.log(`   📊 Created: ${created} | Skipped (already exist): ${skipped}`);
 }
 
-main().catch((err) => {
+main().catch(async (err) => {
   console.error('❌ Seed error:', err);
+  await closeDb().catch(() => {});
   process.exit(1);
 });

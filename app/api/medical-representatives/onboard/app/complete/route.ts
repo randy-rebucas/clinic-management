@@ -1,12 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import bcrypt from 'bcryptjs';
-import connectDB from '@/lib/mongodb';
 import logger from '@/lib/logger';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import RepAppSignup from '@/models/RepAppSignup';
-import User from '@/models/User';
-import { INITIAL_PASSWORD_LOCAL } from '@/models/staff-user-link';
+import { createRep, deleteRepWithoutLogin, repEmailTaken, takeVerifiedSignup, updateRep, userEmailTaken } from '@/lib/data/reps';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { isValidationError, parseBody } from '@/lib/api/validate';
 import { hashInviteToken, isInviteTokenFormat, PASSWORD_MAX_BYTES, validatePasswordPolicy } from '@/lib/user-invite';
@@ -49,7 +45,6 @@ export async function POST(request: NextRequest) {
     if (isValidationError(parsed)) return parsed;
     const { signupId, password, returnUrl } = parsed.data;
 
-    await connectDB();
     const pending = await findAppSignup(signupId);
     if (!pending) return signupExpiredResponse();
     if (!pending.emailVerifiedAt || !pending.phoneVerifiedAt) {
@@ -68,16 +63,11 @@ export async function POST(request: NextRequest) {
 
     // Spent here, once: a double tap can't create two reps.
     if (!isInviteTokenFormat(signupId)) return signupExpiredResponse();
-    const signup = await RepAppSignup.findOneAndDelete({
-      tokenHash: hashInviteToken(signupId),
-      expiresAt: { $gt: new Date() },
-      emailVerifiedAt: { $exists: true },
-      phoneVerifiedAt: { $exists: true },
-    });
+    const signup = await takeVerifiedSignup(hashInviteToken(signupId));
     if (!signup) return signupExpiredResponse();
 
     const email = signup.email;
-    if ((await MedicalRepresentative.exists({ email })) || (await User.exists({ email }))) {
+    if ((await repEmailTaken(email)) || (await userEmailTaken(email))) {
       return NextResponse.json(
         { success: false, error: 'This email already has an account. Please sign in.', code: 'EMAIL_TAKEN' },
         { status: 409 }
@@ -85,27 +75,28 @@ export async function POST(request: NextRequest) {
     }
 
     const { online, fee } = await activationFeeOnline();
-    const rep = new MedicalRepresentative({
-      ...signup.fields,
-      email,
-      phone: signup.phoneE164,
-      // Proven by the texted code, so this number can be used to sign in by code.
-      phoneVerifiedAt: signup.phoneVerifiedAt,
-      products: [],
-      status: 'inactive',
-      isActivated: false,
-      paymentStatus: 'pending',
-    });
-    // The account gets this password and no emailed invite (see the model's post-save hook).
-    rep.$locals[INITIAL_PASSWORD_LOCAL] = await bcrypt.hash(password, 12);
-    await rep.save();
+    // The account gets this password and no emailed invite.
+    const { row, userId } = await createRep(
+      {
+        ...signup.fields,
+        email,
+        phone: signup.phoneE164,
+        // Proven by the texted code, so this number can be used to sign in by code.
+        phoneVerifiedAt: signup.phoneVerifiedAt,
+        products: [],
+        status: 'inactive',
+        isActivated: false,
+        paymentStatus: 'pending',
+      },
+      { presetPasswordHash: await bcrypt.hash(password, 12) }
+    );
+    const rep = { ...row, _id: row.id };
 
-    const account = await User.exists({ medicalRepresentativeProfile: rep._id });
-    if (!account) {
-      // The hook logs its own failure. Without a login the rep is useless and would block this
+    if (!userId) {
+      // createRep logs its own failure. Without a login the rep is useless and would block this
       // address from signing up again, so take it back out; the person starts over.
-      logger.error('Rep app signup created a rep without a login', new Error('No user for rep'), { repId: String(rep._id) });
-      await MedicalRepresentative.deleteOne({ _id: rep._id, userId: { $exists: false } }).catch(() => undefined);
+      logger.error('Rep app signup created a rep without a login', new Error('No user for rep'), { repId: rep._id });
+      await deleteRepWithoutLogin(rep._id).catch(() => undefined);
       return NextResponse.json(
         { success: false, error: 'Your account couldn’t be created. Please try signing up again, or contact support.', code: 'ACCOUNT_FAILED' },
         { status: 500 }
@@ -116,7 +107,7 @@ export async function POST(request: NextRequest) {
     if (online) {
       try {
         checkoutUrl = await createActivationCheckout({ rep, fee, origin: publicOrigin(request.nextUrl.origin), returnUrl });
-        await MedicalRepresentative.updateOne({ _id: rep._id }, { $set: { paymentAmount: fee } });
+        await updateRep(rep._id, { paymentAmount: fee });
       } catch (error) {
         logger.error('PayMongo activation checkout failed (app signup)', error as Error);
       }
@@ -130,7 +121,7 @@ export async function POST(request: NextRequest) {
         success: true,
         activationToken: pass?.token,
         activationExpiresAt: pass?.expiresAt,
-        id: String(rep._id),
+        id: rep._id,
         reference: activationReference(rep._id),
         activation: online ? 'payment' : 'review',
         fee: online ? fee : undefined,

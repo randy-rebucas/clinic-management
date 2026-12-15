@@ -1,14 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import PaymentAccount, { isOnlineProvider } from '@/models/PaymentAccount';
+import { newAccount, ownerHasDefault, saveAccount } from '@/lib/data/payment-accounts';
+import { isOnlineProvider } from '@/lib/payments/providers';
 import { isAdmin } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { createAuditLog } from '@/lib/audit';
 import { myDoctorProfileId } from '@/lib/doctor-access';
 import { accountInputSchema } from '@/lib/payments/account-schema';
-import { accountView, applyAccountInput, canManage, listAccounts, newWebhookToken, setDefault } from '@/lib/payments/accounts';
+import { accountView, applyAccountInput, canManage, listAccounts, newWebhookToken } from '@/lib/payments/accounts';
 import { availableOnlineProviders } from '@/lib/payments/registry';
 
 /**
@@ -36,27 +35,21 @@ export async function POST(request: NextRequest) {
   const scope = await canManage(ctx.session, ctx.tenantId, input.ownerType, input.doctorId);
   if (!scope.ok) return NextResponse.json({ success: false, error: scope.error }, { status: scope.status });
 
-  await connectDB();
-  const acct = new PaymentAccount({
-    tenantId: ctx.tenantObjectId,
+  const acct = newAccount({
+    tenantId: ctx.tenantId,
     ownerType: input.ownerType,
-    doctorId: scope.doctorId ? new Types.ObjectId(scope.doctorId) : undefined,
+    doctorId: scope.doctorId,
     provider: input.provider,
     label: input.label,
     webhookToken: newWebhookToken(),
-    createdBy: new Types.ObjectId(ctx.session.userId),
+    createdBy: ctx.session.userId,
   });
   const problem = await applyAccountInput(acct, input, true);
   if (problem) return NextResponse.json({ success: false, error: problem }, { status: 400 });
 
-  const hasDefault = await PaymentAccount.exists({
-    tenantId: ctx.tenantObjectId,
-    ownerType: acct.ownerType,
-    doctorId: acct.doctorId ?? { $exists: false },
-    isDefault: true,
-  });
-  if (input.isDefault || !hasDefault) await setDefault(acct);
-  await acct.save();
+  const hasDefault = await ownerHasDefault(ctx.tenantId, acct.ownerType, acct.doctorId);
+  if (input.isDefault || !hasDefault) acct.isDefault = true;
+  const saved = await saveAccount(acct, true);
 
   await createAuditLog({
     userId: ctx.session.userId,
@@ -65,9 +58,9 @@ export async function POST(request: NextRequest) {
     tenantId: ctx.tenantId,
     action: 'create',
     resource: 'settings',
-    resourceId: acct._id,
+    resourceId: saved._id,
     description: `Connected payment account “${acct.label}” (${acct.provider}${acct.ownerType === 'doctor' ? ', doctor’s own' : ''})`,
-    metadata: { paymentAccount: String(acct._id), online: isOnlineProvider(acct.provider) },
+    metadata: { paymentAccount: saved._id, online: isOnlineProvider(acct.provider) },
   });
-  return NextResponse.json({ success: true, data: accountView(acct) }, { status: 201 });
+  return NextResponse.json({ success: true, data: accountView(saved) }, { status: 201 });
 }

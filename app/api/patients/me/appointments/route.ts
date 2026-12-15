@@ -1,13 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { recordPatientRefused } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Appointment from '@/models/Appointment';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
-import { PATIENT_DOCTOR_POPULATE, withDoctorSummary } from '../../_lib/doctor-summary';
-import { parsePagination, resolveTenantFilter } from '../_lib/patient-scope';
+import { withDoctorSummary } from '../../_lib/doctor-summary';
+import { parsePagination, resolveTenantScope } from '../_lib/patient-scope';
 import { linkedRecords } from '../_lib/linked-records';
+import { activeSessionPatient } from '../_lib/owned-record';
+import { patientAppointmentPage } from '@/lib/data/patient-app-schedule';
+import type { AppointmentStatus } from '@/lib/data/appointments';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { withPatientTeleconsult } from '@/lib/teleconsult';
 
@@ -25,16 +24,8 @@ export async function GET(request: NextRequest) {
   if (!session) return patientAuthError(request);
 
   try {
-    await connectDB();
-
-    const patient = await Patient.findById(session.patientId).select('active email firstName tenantIds accountId').lean();
-    if (!patient) {
-      return NextResponse.json({ success: false, error: 'Patient not found.' }, { status: 404 });
-    }
-    if ((patient as any).active === false) {
-      await recordPatientRefused(patient as any, request, 'access');
-      return NextResponse.json({ success: false, error: 'Account is inactive.' }, { status: 403 });
-    }
+    const patient = await activeSessionPatient(request, session);
+    if (patient instanceof NextResponse) return patient;
 
     const searchParams = request.nextUrl.searchParams;
     const { page, limit, skip } = parsePagination(searchParams, { defaultLimit: 10, maxLimit: 50 });
@@ -44,33 +35,22 @@ export async function GET(request: NextRequest) {
     }
 
     // This person's records at every clinic (one per clinic when linked by phone).
-    const linked = await linkedRecords(patient as any);
-    const tenant = resolveTenantFilter(linked.tenantIds, session, searchParams.get('tenantId'));
+    const linked = await linkedRecords(patient);
+    const tenant = resolveTenantScope(linked.tenantIds, session, searchParams.get('tenantId'));
     if (!tenant.ok) return tenant.response;
 
-    const query: any = { patient: { $in: linked.patientIds }, ...tenant.filter };
-    if (status) {
-      query.status = status;
-    }
-
-    const [appointments, total] = await Promise.all([
-      Appointment.find(query)
-        // Staff notes are internal; the patient sees `reason`.
-        .select('-notes -createdBy')
-        .populate(PATIENT_DOCTOR_POPULATE)
-        .sort({ appointmentDate: -1, scheduledAt: -1, createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean<Record<string, any>[]>(),
-      Appointment.countDocuments(query),
-    ]);
+    // Staff notes are internal; the patient sees `reason`.
+    const { docs: appointments, total } = await patientAppointmentPage(
+      { patientIds: linked.patientIds, tenantIds: tenant.scope },
+      { status: (status as AppointmentStatus) || undefined, skip, limit }
+    );
 
     // Video join links are computed per clinic time zone; the raw room never leaves the server.
     const zones = new Map<string, string>();
     for (const t of new Set(appointments.filter((a) => a.modality === 'teleconsult').map((a) => String(a.tenantId)))) {
       zones.set(t, await getTenantTimezone(t));
     }
-    const displayName = (patient as { firstName?: string }).firstName;
+    const displayName = patient.firstName;
 
     return NextResponse.json({
       success: true,

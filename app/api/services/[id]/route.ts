@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Service from '@/models/Service';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter, isValidId, notFound } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
+import { getServiceRow, retireService, serviceDoc, ServiceCodeTakenError, updateService } from '@/lib/data/services';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { createAuditLog } from '@/lib/audit';
 import { serviceUpdateSchema } from '../schema';
@@ -21,9 +20,8 @@ export async function GET(
   if (!isValidId(id)) return notFound('Service');
 
   try {
-    await connectDB();
-
-    const service = await Service.findOne(tenantFilter(ctx.tenantId, { _id: id }));
+    const row = await getServiceRow(ctx.tenantId, id);
+    const service = row ? serviceDoc(row) : null;
     if (!service) return notFound('Service');
 
     return NextResponse.json({ success: true, data: service });
@@ -69,19 +67,12 @@ export async function PUT(
   }
 
   try {
-    await connectDB();
+    const saved = await updateService(ctx.tenantId, id, $set, Object.keys($unset));
+    if (!saved) return notFound('Service');
 
-    const before = await Service.findOne(tenantFilter(ctx.tenantId, { _id: id })).lean<Record<string, unknown> | null>();
-    if (!before) return notFound('Service');
-
-    const service = await Service.findOneAndUpdate(
-      tenantFilter(ctx.tenantId, { _id: id }),
-      { ...(Object.keys($set).length ? { $set } : {}), ...(Object.keys($unset).length ? { $unset } : {}) },
-      { new: true, runValidators: true }
-    );
-    if (!service) return notFound('Service');
-
-    const after = service.toObject() as Record<string, unknown>;
+    const before = serviceDoc(saved.before) as Record<string, unknown>;
+    const service = serviceDoc(saved.after);
+    const after = service as Record<string, unknown>;
     const changes = [...Object.keys($set), ...Object.keys($unset)]
       .filter((field) => String(before[field] ?? '') !== String(after[field] ?? ''))
       .map((field) => ({ field, oldValue: before[field] ?? null, newValue: after[field] ?? null }));
@@ -111,19 +102,13 @@ export async function PUT(
       message: 'Service updated successfully'
     });
   } catch (error: any) {
-    console.error('Error updating service:', error);
-    if (error?.name === 'ValidationError') {
-      return NextResponse.json(
-        { success: false, error: 'Invalid service data' },
-        { status: 400 }
-      );
-    }
-    if (error?.code === 11000) {
+    if (error instanceof ServiceCodeTakenError) {
       return NextResponse.json(
         { success: false, error: `Another service already has the code ${String($set.code)}.` },
         { status: 409 }
       );
     }
+    console.error('Error updating service:', error);
     return NextResponse.json(
       { success: false, error: 'Failed to update service' },
       { status: 500 }
@@ -149,19 +134,12 @@ export async function DELETE(
   if (!isValidId(id)) return notFound('Service');
 
   try {
-    await connectDB();
-
-    const service = await Service.findOneAndUpdate(
-      tenantFilter(ctx.tenantId, { _id: id, active: true }),
-      { $set: { active: false } },
-      { new: true }
-    );
-
-    if (!service) {
-      const exists = await Service.exists(tenantFilter(ctx.tenantId, { _id: id }));
-      if (!exists) return notFound('Service');
+    const retired = await retireService(ctx.tenantId, id);
+    if (retired === 'not-found') return notFound('Service');
+    if (retired === 'already') {
       return NextResponse.json({ success: false, error: 'This service is already off the price list.' }, { status: 409 });
     }
+    const service = serviceDoc(retired);
 
     await createAuditLog({
       userId: ctx.session.userId,

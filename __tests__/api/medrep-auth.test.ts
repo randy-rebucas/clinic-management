@@ -25,6 +25,19 @@ import { POST as refresh } from '@/app/api/medical-representatives/auth/refresh/
 
 const REP_USER = '507f1f77bcf86cd7994390aa';
 const repSession = { userId: REP_USER, email: 'rep@x.y', role: 'medical-representative' } as any;
+const repUser = (sessionVersion: number) =>
+  ({
+    _id: REP_USER,
+    email: 'rep@x.y',
+    tenantId: null,
+    status: 'active',
+    totpEnabled: false,
+    sessionVersion,
+    mustSetPassword: false,
+    roleId: 'role',
+    roleName: 'medical-representative',
+    medicalRepresentativeProfile: null,
+  }) as const;
 const withAuth = (value?: string) =>
   vi.mocked(headers).mockResolvedValue(new Headers(value ? { authorization: value } : {}) as any);
 
@@ -38,7 +51,7 @@ describe('requireRepSession', () => {
     expect(isRepSessionError(rep)).toBe(false);
     if (!isRepSessionError(rep)) {
       expect(rep.viaBearer).toBe(true);
-      expect(String(rep.ownerFilter.userId)).toBe(REP_USER);
+      expect(rep.owner).toEqual({ userId: REP_USER, tenantId: null });
     }
     expect(verifySessionToken).toHaveBeenCalledWith('abc');
     expect(verifySession).not.toHaveBeenCalled();
@@ -75,7 +88,7 @@ describe('POST /api/medical-representatives/auth/refresh', () => {
 
   it('rotates within the same family for an active rep', async () => {
     vi.mocked(consumeRefreshToken).mockResolvedValue({ ok: true, value: { subjectId: REP_USER, sessionVersion: 4, family: 'fam' } });
-    vi.mocked(loadActiveRep).mockResolvedValue({ ok: true, user: { _id: REP_USER, sessionVersion: 4 }, roleId: 'role' });
+    vi.mocked(loadActiveRep).mockResolvedValue({ ok: true, user: repUser(4), roleId: 'role' });
     vi.mocked(issueRepAppTokens).mockResolvedValue({ token: 't', refreshToken: 'r' } as any);
     const res = await post({ refreshToken: 'x' });
     expect(res.status).toBe(200);
@@ -85,7 +98,7 @@ describe('POST /api/medical-representatives/auth/refresh', () => {
 
   it('refuses and revokes the family after a password change (version moved on)', async () => {
     vi.mocked(consumeRefreshToken).mockResolvedValue({ ok: true, value: { subjectId: REP_USER, sessionVersion: 4, family: 'fam' } });
-    vi.mocked(loadActiveRep).mockResolvedValue({ ok: true, user: { _id: REP_USER, sessionVersion: 5 } });
+    vi.mocked(loadActiveRep).mockResolvedValue({ ok: true, user: repUser(5) });
     const res = await post({ refreshToken: 'x' });
     expect(res.status).toBe(401);
     expect((await res.json()).code).toBe('REFRESH_INVALID');

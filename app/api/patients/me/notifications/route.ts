@@ -1,19 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { recordPatientRefused } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Appointment from '@/models/Appointment';
-import LabResult from '@/models/LabResult';
-import Invoice from '@/models/Invoice';
-import Prescription from '@/models/Prescription';
-import PatientMessage from '@/models/PatientMessage';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth, type PatientSessionPayload } from '@/app/lib/patient-auth';
-import { parsePagination, tenantScopeFilter } from '../_lib/patient-scope';
+import { parsePagination, scopedTenantIds } from '../_lib/patient-scope';
 import { notificationId } from '../_lib/notification-id';
 import { linkedRecords, type LinkedRecords } from '../_lib/linked-records';
 import { invoiceBalance } from '../_lib/invoice-balance';
-import { PATIENT_LAB_RESULT_VISIBLE } from '../_lib/lab-result-fields';
+import { activeSessionPatient } from '../_lib/owned-record';
+import {
+  addReadNotificationIds,
+  notificationFeedRecords,
+  readNotificationIdsOf,
+  setReadNotificationIds,
+} from '@/lib/data/patient-app-schedule';
 import { jsonObject } from '@/lib/api/validate';
 
 /**
@@ -56,77 +54,20 @@ async function buildPatientNotifications(
   linked: LinkedRecords,
   readIds: string[]
 ): Promise<PatientNotification[]> {
-  // This person's records at every clinic (one per clinic when linked by phone).
-  const patientId = { $in: linked.patientIds };
-  // The patient's clinics, narrowed to the session's clinic when it carries one.
-  const tenantFilter = tenantScopeFilter(linked.tenantIds, session);
   const read = new Set(readIds.filter((id): id is string => typeof id === 'string'));
 
   const since = new Date(Date.now() - NOTIFICATION_WINDOW_MS);
 
-  // Fetch recent clinical events in parallel
-  const [appointments, labResults, unpaidInvoices, recentPrescriptions, messages] = await Promise.all([
-    Appointment.find({
-      patient: patientId,
-      ...tenantFilter,
-      updatedAt: { $gte: since },
-      status: { $in: ['confirmed', 'cancelled', 'pending', 'scheduled'] },
-    })
-      .select('appointmentCode appointmentDate appointmentTime status reason updatedAt')
-      .sort({ updatedAt: -1 })
-      .limit(20)
-      .lean(),
-
-    LabResult.find({
-      patient: patientId,
-      ...tenantFilter,
-      updatedAt: { $gte: since },
-      // Results the patient can act on: entered (completed) or signed off (reviewed), and not
-      // lab-completed results still waiting for a clinician's review.
-      status: { $in: ['completed', 'reviewed'] },
-      ...PATIENT_LAB_RESULT_VISIBLE,
-    })
-      .select('request.testType status abnormalFlags orderDate updatedAt')
-      .sort({ updatedAt: -1 })
-      .limit(10)
-      .lean(),
-
-    Invoice.find({
-      patient: patientId,
-      ...tenantFilter,
-      status: { $in: ['unpaid', 'partial'] },
-    })
-      .select('invoiceNumber total payments status createdAt updatedAt')
-      .sort({ createdAt: -1 })
-      .limit(10)
-      .lean(),
-
-    Prescription.find({
-      patient: patientId,
-      ...tenantFilter,
-      createdAt: { $gte: since },
-    })
-      .select('medications status issuedAt createdAt')
-      .sort({ createdAt: -1 })
-      .limit(10)
-      .lean(),
-
-    PatientMessage.find({
-      patient: patientId,
-      ...tenantFilter,
-      createdAt: { $gte: since },
-    })
-      .select('kind title message sender createdAt')
-      .sort({ createdAt: -1 })
-      .limit(30)
-      .lean(),
-  ]);
+  // This person's records at every clinic (one per clinic when linked by phone), at the
+  // patient's clinics, narrowed to the session's clinic when it carries one.
+  const { appointments, labResults, invoices: unpaidInvoices, prescriptions: recentPrescriptions, messages } =
+    await notificationFeedRecords({ patientIds: linked.patientIds, tenantIds: scopedTenantIds(linked.tenantIds, session) }, since);
 
   const notifications: PatientNotification[] = [];
 
   // Map appointments to notifications
   for (const apt of appointments) {
-    const id = notificationId('apt', (apt as any)._id, apt.status);
+    const id = notificationId('apt', apt._id, apt.status);
     const dateStr = apt.appointmentDate
       ? new Date(apt.appointmentDate).toLocaleDateString('en-US', {
           weekday: 'short',
@@ -163,17 +104,17 @@ async function buildPatientNotifications(
       message,
       date: apt.updatedAt as Date,
       read: read.has(id),
-      target: { screen: 'appointments', id: (apt as any)._id.toString() },
+      target: { screen: 'appointments', id: apt._id.toString() },
       metadata: { appointmentCode: apt.appointmentCode, status: apt.status },
     });
   }
 
   // Map lab results to notifications
   for (const lr of labResults) {
-    const id = notificationId('lab', (lr as any)._id, lr.status);
-    const testName: string | undefined = (lr as any).request?.testType;
+    const id = notificationId('lab', lr._id, lr.status);
+    const testName: string | undefined = lr.request?.testType;
     // A value flagged high or low (LabResult has no "abnormal" status).
-    const isAbnormal = Object.values((lr as any).abnormalFlags ?? {}).some((f) => f === 'high' || f === 'low');
+    const isAbnormal = Object.values(lr.abnormalFlags ?? {}).some((f) => f === 'high' || f === 'low');
     notifications.push({
       id,
       type: 'lab_result',
@@ -183,15 +124,15 @@ async function buildPatientNotifications(
         : `Your ${testName ?? 'lab'} result is now available.`,
       date: lr.updatedAt as Date,
       read: read.has(id),
-      target: { screen: 'lab-results', id: (lr as any)._id.toString() },
+      target: { screen: 'lab-results', id: lr._id.toString() },
       metadata: { testName, status: lr.status, abnormal: isAbnormal },
     });
   }
 
   // Map unpaid invoices to notifications
   for (const inv of unpaidInvoices) {
-    const id = notificationId('inv', (inv as any)._id, inv.status);
-    const { balance } = invoiceBalance(inv as any);
+    const id = notificationId('inv', inv._id, inv.status);
+    const { balance } = invoiceBalance(inv);
     notifications.push({
       id,
       type: 'invoice',
@@ -200,14 +141,14 @@ async function buildPatientNotifications(
       // A partial payment re-raises the notice, dated when it changed.
       date: (inv.status === 'partial' ? inv.updatedAt ?? inv.createdAt : inv.createdAt) as Date,
       read: read.has(id),
-      target: { screen: 'invoices', id: (inv as any)._id.toString() },
+      target: { screen: 'invoices', id: inv._id.toString() },
       metadata: { invoiceNumber: inv.invoiceNumber, total: inv.total, balance, status: inv.status },
     });
   }
 
   // Map recent prescriptions to notifications
   for (const rx of recentPrescriptions) {
-    const id = notificationId('rx', (rx as any)._id);
+    const id = notificationId('rx', rx._id);
     notifications.push({
       id,
       type: 'prescription',
@@ -215,12 +156,12 @@ async function buildPatientNotifications(
       message: 'A new prescription has been issued for you.',
       date: rx.createdAt as Date,
       read: read.has(id),
-      target: { screen: 'prescriptions', id: (rx as any)._id.toString() },
+      target: { screen: 'prescriptions', id: rx._id.toString() },
     });
   }
 
   // Messages the clinic sent (a doctor's note, a clinic announcement)
-  for (const m of messages as any[]) {
+  for (const m of messages) {
     const id = notificationId('msg', m._id);
     notifications.push({
       id,
@@ -256,19 +197,8 @@ export async function GET(request: NextRequest) {
   if (!session) return patientAuthError(request);
 
   try {
-    await connectDB();
-
-    const patient = await Patient.findById(session.patientId)
-      .select('active tenantIds accountId readNotificationIds')
-      .lean();
-
-    if (!patient) {
-      return NextResponse.json({ success: false, error: 'Patient not found.' }, { status: 404 });
-    }
-    if ((patient as any).active === false) {
-      await recordPatientRefused(patient as any, request, 'access');
-      return NextResponse.json({ success: false, error: 'Account is inactive.' }, { status: 403 });
-    }
+    const patient = await activeSessionPatient(request, session);
+    if (patient instanceof NextResponse) return patient;
 
     const searchParams = request.nextUrl.searchParams;
     const { page, limit } = parsePagination(searchParams, { defaultLimit: 20, maxLimit: 50 });
@@ -276,8 +206,8 @@ export async function GET(request: NextRequest) {
 
     const notifications = await buildPatientNotifications(
       session,
-      await linkedRecords(patient as any),
-      (patient as any).readNotificationIds ?? []
+      await linkedRecords(patient),
+      await readNotificationIdsOf(patient._id)
     );
 
     const filtered = unreadOnly ? notifications.filter((n) => !n.read) : notifications;
@@ -317,8 +247,6 @@ export async function PATCH(request: NextRequest) {
   if (!session) return patientAuthError(request);
 
   try {
-    await connectDB();
-
     let body: { ids?: string[]; markAllRead?: boolean };
     try {
       body = jsonObject(await request.json());
@@ -329,31 +257,19 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
-    const patient = await Patient.findById(session.patientId)
-      .select('active tenantIds accountId readNotificationIds')
-      .lean();
-
-    if (!patient) {
-      return NextResponse.json({ success: false, error: 'Patient not found.' }, { status: 404 });
-    }
-    if ((patient as any).active === false) {
-      await recordPatientRefused(patient as any, request, 'access');
-      return NextResponse.json({ success: false, error: 'Account is inactive.' }, { status: 403 });
-    }
+    const patient = await activeSessionPatient(request, session);
+    if (patient instanceof NextResponse) return patient;
 
     if (body.markAllRead) {
       // Record every id in the current feed as read. Replacing (not appending) also drops
       // ids that have aged out of the feed, so the list stays bounded.
-      const current = await buildPatientNotifications(session, await linkedRecords(patient as any), []);
+      const current = await buildPatientNotifications(session, await linkedRecords(patient), []);
       // Ids of other clinics' notifications (outside this session's scope) stay as they were.
       const inFeed = new Set(current.map((n) => n.id));
-      const kept = ((patient as any).readNotificationIds ?? []).filter(
-        (id: unknown) => typeof id === 'string' && !inFeed.has(id) && isOutOfScopeCandidate(id)
+      const kept = (await readNotificationIdsOf(patient._id)).filter(
+        (id) => typeof id === 'string' && !inFeed.has(id) && isOutOfScopeCandidate(id)
       );
-      await Patient.updateOne(
-        { _id: session.patientId },
-        { $set: { readNotificationIds: [...kept, ...inFeed].slice(-MAX_READ_IDS) } }
-      );
+      await setReadNotificationIds(patient._id, [...kept, ...inFeed].slice(-MAX_READ_IDS));
       return NextResponse.json({ success: true, message: 'All notifications marked as read' });
     }
 
@@ -370,18 +286,8 @@ export async function PATCH(request: NextRequest) {
       .filter((id) => id.length > 0 && id.length <= 80)
       .slice(0, 200);
 
-    // Add to read set (addToSet prevents duplicates); keep the stored list bounded.
-    await Patient.updateOne(
-      { _id: session.patientId },
-      { $addToSet: { readNotificationIds: { $each: sanitizedIds } } }
-    );
-    const stored: unknown[] = (patient as any).readNotificationIds ?? [];
-    if (stored.length + sanitizedIds.length > MAX_READ_IDS) {
-      await Patient.updateOne(
-        { _id: session.patientId },
-        { $push: { readNotificationIds: { $each: [], $slice: -MAX_READ_IDS } } }
-      );
-    }
+    // Add to the read set (no duplicates); keep the stored list bounded.
+    await addReadNotificationIds(patient._id, sanitizedIds, MAX_READ_IDS);
 
     return NextResponse.json({
       success: true,

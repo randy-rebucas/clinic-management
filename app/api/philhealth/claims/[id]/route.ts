@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Invoice from '@/models/Invoice';
+import { inArray } from 'drizzle-orm';
+import { invoices } from '@/lib/db/schema';
+import { getInvoiceRow, philhealthOf, setInvoiceColumns } from '@/lib/data/invoices';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zShortText, roundMoney } from '@/lib/api/validate';
@@ -49,21 +49,27 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
   const body = parsed.data;
 
   try {
-    await connectDB();
-    const query = { _id: new Types.ObjectId(id), tenantId: ctx.tenantObjectId };
-    const inv = await Invoice.findOne(query).select('invoiceNumber status philhealth').lean<any>();
-    if (!inv?.philhealth) return notFound('Claim');
+    const inv = await getInvoiceRow(ctx.tenantId, id);
+    const ph = inv ? philhealthOf(inv) : undefined;
+    if (!inv || !ph?.status) return notFound('Claim');
     if (inv.status === 'refunded') return NextResponse.json({ success: false, error: 'This bill was refunded.' }, { status: 409 });
-    const ph = inv.philhealth;
+    // Each change applies only while the claim is still in the status read here.
+    const stillIn = (statuses: string[]) => inArray(invoices.philhealthStatus, statuses as (typeof ph.status)[]);
+    const changed = (row: unknown) => (row ? null : refuse('This claim changed while you were saving. Reload and try again.'));
     const audit = (description: string) =>
       createAuditLog({ userId: ctx.session.userId, userEmail: ctx.session.email, userRole: ctx.session.role, tenantId: ctx.tenantId, action: 'update', resource: 'philhealth', resourceId: id, description });
     const refuse = (error: string) => NextResponse.json({ success: false, error }, { status: 409 });
 
     if (body.action === 'file') {
       if (!['draft', 'returned'].includes(ph.status)) return refuse('This claim has already been filed.');
-      await Invoice.updateOne(query, {
-        $set: { 'philhealth.status': 'filed', 'philhealth.filedAt': body.filedAt ?? new Date(), ...(body.claimNumber ? { 'philhealth.claimNumber': body.claimNumber } : {}) },
-      });
+      const row = await setInvoiceColumns(
+        ctx.tenantId,
+        id,
+        { philhealthStatus: 'filed', philhealthFiledAt: body.filedAt ?? new Date(), ...(body.claimNumber ? { philhealthClaimNumber: body.claimNumber } : {}) },
+        stillIn(['draft', 'returned'])
+      );
+      const stale = changed(row);
+      if (stale) return stale;
       await audit(`Filed the PhilHealth claim on ${inv.invoiceNumber}`);
       return NextResponse.json({ success: true, data: { status: 'filed' } });
     }
@@ -82,7 +88,8 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
           { method: 'philhealth', amount, date: body.date, referenceNo: ref, processedBy: ctx.session.userId, notes: `PhilHealth ${ph.caseRateCode}` },
           { method: 'cwt', amount: withheld, date: body.date, referenceNo: ref, processedBy: ctx.session.userId, notes: 'Withheld by PhilHealth' },
         ],
-        alsoSet: { 'philhealth.status': status, 'philhealth.paidAt': body.date, 'philhealth.paidAmount': amount, 'philhealth.withheldAmount': withheld },
+        alsoSet: { philhealthStatus: status, philhealthPaidAt: body.date, philhealthPaidAmount: amount, philhealthWithheldAmount: withheld },
+        expectPhilhealthStatus: 'filed',
       });
       if (!result.ok) return NextResponse.json({ success: false, error: result.error }, { status: result.status });
       await audit(
@@ -95,13 +102,27 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
     if (body.action === 'return') {
       if (ph.status !== 'filed') return refuse('Only a filed claim can be returned.');
-      await Invoice.updateOne(query, { $set: { 'philhealth.status': 'returned', 'philhealth.note': body.note, 'philhealth.returnedAt': body.returnedAt ?? new Date() } });
+      const row = await setInvoiceColumns(
+        ctx.tenantId,
+        id,
+        { philhealthStatus: 'returned', philhealthNote: body.note, philhealthReturnedAt: body.returnedAt ?? new Date() },
+        stillIn(['filed'])
+      );
+      const stale = changed(row);
+      if (stale) return stale;
       await audit(`PhilHealth returned the claim on ${inv.invoiceNumber}`);
       return NextResponse.json({ success: true, data: { status: 'returned' } });
     }
 
     if (!['filed', 'returned', 'draft'].includes(ph.status)) return refuse('This claim is already settled.');
-    await Invoice.updateOne(query, { $set: { 'philhealth.status': 'denied', 'philhealth.deniedAt': new Date(), ...(body.note ? { 'philhealth.note': body.note } : {}) } });
+    const row = await setInvoiceColumns(
+      ctx.tenantId,
+      id,
+      { philhealthStatus: 'denied', philhealthDeniedAt: new Date(), ...(body.note ? { philhealthNote: body.note } : {}) },
+      stillIn(['filed', 'returned', 'draft'])
+    );
+    const stale = changed(row);
+    if (stale) return stale;
     await audit(ph.status === 'filed' ? `PhilHealth denied the claim on ${inv.invoiceNumber}` : `Dropped the PhilHealth claim on ${inv.invoiceNumber} without filing it`);
     return NextResponse.json({ success: true, data: { status: 'denied' } });
   } catch (error) {

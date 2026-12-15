@@ -1,22 +1,30 @@
 // Waitlist Management Automation
 // Automatically fills cancelled appointment slots from waitlist
 
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
-import Patient from '@/models/Patient';
-import WaitlistEntryModel from '@/models/WaitlistEntry';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
 import { sendPushToPatientDevices } from '@/lib/push-notifications';
 import { buildAppointmentActionUrl } from '@/lib/appointment-links';
 import { combineDateAndTimeInTz, formatInTz } from '@/lib/tz';
+import { isHexId, type IdLike } from '@/lib/db/ids';
+import { appointmentDoc, getAppointmentAnyClinic, getAppointmentRow, patientAtClinic } from '@/lib/data/appointments';
+import { patientContacts } from '@/lib/data/patients';
+import {
+  bookWaitlistFill,
+  cancellationsToOffer,
+  claimCancellationForWaitlist,
+  claimWaitlistEntry,
+  hasWaitingEntries,
+  releaseWaitlistEntry,
+  removeWaitingEntries,
+  upsertWaitingEntry,
+} from '@/lib/data/waitlist';
+import { appointmentCreatedWebhook } from '@/lib/webhook-model-hooks';
 import {
   forEachTenant,
   automationEnabled,
   getTenantTimezone,
-  nextAppointmentCode,
   displayDate,
   displayTime,
   errorMessage,
@@ -25,27 +33,27 @@ import {
 } from './shared';
 
 export interface WaitlistEntry {
-  patientId: Types.ObjectId;
+  patientId: string;
   preferredDate?: Date;
   preferredTime?: string;
-  doctorId?: Types.ObjectId;
+  doctorId?: string;
   priority?: number; // Higher number = higher priority
   createdAt: Date;
 }
 
-function toObjectId(id: string | Types.ObjectId | undefined | null): Types.ObjectId | undefined {
-  if (!id || !Types.ObjectId.isValid(String(id))) return undefined;
-  return new Types.ObjectId(String(id));
+function toId(id: string | IdLike | undefined | null): string | undefined {
+  const s = id ? String(id).toLowerCase() : '';
+  return isHexId(s) ? s : undefined;
 }
 
 /**
  * Add patient to waitlist
  */
 export async function addToWaitlist(
-  patientId: string | Types.ObjectId,
+  patientId: string | IdLike,
   options: {
-    tenantId?: string | Types.ObjectId;
-    doctorId?: string | Types.ObjectId;
+    tenantId?: string | IdLike;
+    doctorId?: string | IdLike;
     preferredDate?: Date;
     preferredTime?: string;
     priority?: number;
@@ -56,44 +64,25 @@ export async function addToWaitlist(
   error?: string;
 }> {
   try {
-    await connectDB();
-
-    const tenantId = toObjectId(options.tenantId);
-    const patientIdObj = toObjectId(patientId);
+    const tenantId = toId(options.tenantId);
+    const pid = toId(patientId);
     if (!tenantId) {
       return { success: false, added: false, error: 'Tenant is required' };
     }
-    if (!patientIdObj) {
+    if (!pid || !(await patientAtClinic(tenantId, pid))) {
       return { success: false, added: false, error: 'Patient not found' };
     }
 
-    const patient = await Patient.findOne({ _id: patientIdObj, tenantIds: tenantId }).select('_id');
-    if (!patient) {
-      return { success: false, added: false, error: 'Patient not found' };
-    }
-
-    if (options.doctorId && !toObjectId(options.doctorId)) {
+    if (options.doctorId && !toId(options.doctorId)) {
       return { success: false, added: false, error: 'Invalid doctor' };
     }
     const preferredDate =
       options.preferredDate && !isNaN(new Date(options.preferredDate).getTime()) ? new Date(options.preferredDate) : undefined;
     const preferredTime =
       typeof options.preferredTime === 'string' && /^\d{1,2}:\d{2}$/.test(options.preferredTime) ? options.preferredTime : undefined;
-    const priority = Number.isFinite(Number(options.priority)) ? Math.max(0, Math.min(100, Number(options.priority))) : 0;
+    const priority = Number.isFinite(Number(options.priority)) ? Math.max(0, Math.min(100, Math.round(Number(options.priority)))) : 0;
 
-    await WaitlistEntryModel.findOneAndUpdate(
-      { tenantId, patient: patientIdObj, status: 'waiting' },
-      {
-        $set: {
-          doctor: toObjectId(options.doctorId),
-          preferredDate,
-          preferredTime,
-          priority,
-        },
-        $setOnInsert: { tenantId, patient: patientIdObj, status: 'waiting' },
-      },
-      { upsert: true, new: true }
-    );
+    await upsertWaitingEntry(tenantId, pid, { doctorId: toId(options.doctorId), preferredDate, preferredTime, priority });
 
     return { success: true, added: true };
   } catch (error: any) {
@@ -110,28 +99,20 @@ export async function addToWaitlist(
  * Remove patient from waitlist
  */
 export async function removeFromWaitlist(
-  patientId: string | Types.ObjectId,
-  tenantId?: string | Types.ObjectId
+  patientId: string | IdLike,
+  tenantId?: string | IdLike
 ): Promise<{
   success: boolean;
   removed: boolean;
   error?: string;
 }> {
   try {
-    await connectDB();
-
-    const tenantIdObj = toObjectId(tenantId);
-    const patientIdObj = toObjectId(patientId);
-    if (!tenantIdObj || !patientIdObj) {
+    const tid = toId(tenantId);
+    const pid = toId(patientId);
+    if (!tid || !pid) {
       return { success: true, removed: false };
     }
-
-    const res = await WaitlistEntryModel.updateMany(
-      { tenantId: tenantIdObj, patient: patientIdObj, status: 'waiting' },
-      { $set: { status: 'removed' } }
-    );
-
-    return { success: true, removed: (res.modifiedCount ?? 0) > 0 };
+    return { success: true, removed: await removeWaitingEntries(tid, pid) };
   } catch (error: any) {
     console.error('Error removing from waitlist:', error);
     return {
@@ -143,46 +124,11 @@ export async function removeFromWaitlist(
 }
 
 /**
- * Atomically claim the best waiting entry for a freed slot.
- */
-async function claimMatchingWaitlistEntry(
-  cancelledAppointment: any,
-  tenantId: Types.ObjectId,
-  slotStart: Date
-): Promise<any | null> {
-  const doctorId = cancelledAppointment.doctor ? String(cancelledAppointment.doctor) : null;
-  const sevenDays = 7 * 24 * 60 * 60 * 1000;
-
-  const candidates = await WaitlistEntryModel.find({
-    tenantId,
-    status: 'waiting',
-    patient: { $ne: cancelledAppointment.patient },
-  })
-    .sort({ priority: -1, createdAt: 1 })
-    .limit(50)
-    .lean();
-
-  for (const entry of candidates as any[]) {
-    if (entry.doctor && doctorId && String(entry.doctor) !== doctorId) continue;
-    if (entry.preferredDate && Math.abs(slotStart.getTime() - new Date(entry.preferredDate).getTime()) > sevenDays) continue;
-
-    const claimed = await WaitlistEntryModel.findOneAndUpdate(
-      { _id: entry._id, status: 'waiting' },
-      { $set: { status: 'filled', filledAt: new Date() } },
-      { new: true }
-    ).lean();
-    if (claimed) return claimed;
-  }
-
-  return null;
-}
-
-/**
  * Fill cancelled appointment slot from waitlist. Each cancelled appointment is processed once.
  */
 export async function fillCancelledSlot(
-  appointmentId: string | Types.ObjectId,
-  tenantId?: string | Types.ObjectId
+  appointmentId: string | IdLike,
+  tenantId?: string | IdLike
 ): Promise<{
   success: boolean;
   filled: boolean;
@@ -190,23 +136,19 @@ export async function fillCancelledSlot(
   error?: string;
 }> {
   try {
-    await connectDB();
-
-    const appointmentIdObj = toObjectId(appointmentId);
-    if (!appointmentIdObj) {
+    const id = toId(appointmentId);
+    if (!id) {
       return { success: false, filled: false, error: 'Appointment not found' };
     }
 
-    const filter: Record<string, unknown> = { _id: appointmentIdObj };
-    const requestedTenant = toObjectId(tenantId);
-    if (requestedTenant) filter.tenantId = requestedTenant;
-    const appointment = await Appointment.findOne(filter);
+    const requestedTenant = toId(tenantId);
+    const appointment = requestedTenant ? await getAppointmentRow(requestedTenant, id) : await getAppointmentAnyClinic(id);
     if (!appointment || !appointment.tenantId) {
       return { success: false, filled: false, error: 'Appointment not found' };
     }
-    const tenantIdObj = new Types.ObjectId(String(appointment.tenantId));
+    const tid = appointment.tenantId;
 
-    const settings = await getSettings(tenantIdObj.toString());
+    const settings = await getSettings(tid);
     if (!automationEnabled(settings, 'autoWaitlistManagement')) {
       return { success: true, filled: false };
     }
@@ -216,15 +158,11 @@ export async function fillCancelledSlot(
     }
 
     // Claim the cancellation so repeated cron runs / the API trigger can't fill it twice.
-    const claim = await Appointment.updateOne(
-      { _id: appointment._id, tenantId: tenantIdObj, status: 'cancelled', waitlistProcessedAt: { $exists: false } },
-      { $set: { waitlistProcessedAt: new Date() } }
-    );
-    if (claim.modifiedCount === 0) {
+    if (!(await claimCancellationForWaitlist(tid, appointment.id))) {
       return { success: true, filled: false };
     }
 
-    const tz = await getTenantTimezone(tenantIdObj);
+    const tz = await getTenantTimezone(tid);
     const appointmentTime =
       appointment.appointmentTime ||
       (appointment.scheduledAt ? formatInTz(appointment.scheduledAt, 'HH:mm', tz) : undefined);
@@ -240,55 +178,49 @@ export async function fillCancelledSlot(
       return { success: true, filled: false };
     }
 
-    const entry = await claimMatchingWaitlistEntry(appointment, tenantIdObj, slotStart);
+    const entry = await claimWaitlistEntry(tid, { patientId: appointment.patientId, doctorId: appointment.doctorId, start: slotStart });
     if (!entry) {
       return { success: true, filled: false };
     }
 
-    const patient = await Patient.findOne({ _id: entry.patient, tenantIds: tenantIdObj }).select('firstName lastName email phone');
+    const [patient] = await patientContacts([entry.patientId], { tenantId: tid });
     if (!patient) {
-      await WaitlistEntryModel.updateOne({ _id: entry._id }, { $set: { status: 'removed' } });
+      await releaseWaitlistEntry(entry.id, 'removed');
       return { success: false, filled: false, error: 'Waitlist patient not found' };
     }
 
-    let newAppointment;
+    let row;
     try {
-      const appointmentCode = await nextAppointmentCode(tenantIdObj);
-      newAppointment = await Appointment.create({
-        tenantId: tenantIdObj,
-        patient: patient._id,
-        doctor: appointment.doctor,
-        provider: appointment.provider,
-        appointmentCode,
+      row = await bookWaitlistFill(tid, entry.id, appointment.id, {
+        patientId: patient._id,
+        doctorId: appointment.doctorId,
+        providerId: appointment.providerId,
         appointmentDate: new Date(`${ymd}T00:00:00.000Z`),
         appointmentTime,
         scheduledAt: slotStart,
         status: 'scheduled',
         reason: 'Waitlist fill',
-        notes: `Appointment filled from waitlist (replacing cancelled appointment ${appointment.appointmentCode || appointment._id})`,
+        notes: `Appointment filled from waitlist (replacing cancelled appointment ${appointment.appointmentCode || appointment.id})`,
         duration: appointment.duration || 30,
       });
     } catch (error) {
       // Put the patient back on the list if the booking couldn't be made.
-      await WaitlistEntryModel.updateOne({ _id: entry._id, status: 'filled' }, { $set: { status: 'waiting' }, $unset: { filledAt: 1 } });
+      await releaseWaitlistEntry(entry.id, 'waiting');
       throw error;
     }
-
-    await Promise.all([
-      WaitlistEntryModel.updateOne({ _id: entry._id }, { $set: { filledAppointmentId: newAppointment._id } }),
-      Appointment.updateOne({ _id: appointment._id, tenantId: tenantIdObj }, { $set: { waitlistFilledBy: newAppointment._id } }),
-    ]);
+    const newAppointment = appointmentDoc(row);
+    appointmentCreatedWebhook(newAppointment);
 
     const dateText = displayDate(slotStart, tz);
     const timeText = displayTime(appointmentTime);
     const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://your-clinic.com';
-    const confirmUrl = buildAppointmentActionUrl(baseUrl, newAppointment._id.toString(), 'yes');
+    const confirmUrl = buildAppointmentActionUrl(baseUrl, row.id, 'yes');
 
     // Patients have no User account, so no in-app notification is created here.
     if (patient.phone) {
       try {
-        const message = `Great news! An appointment slot has become available. Your appointment is scheduled for ${dateText} at ${timeText}. Appointment Code: ${newAppointment.appointmentCode}. Confirm: ${confirmUrl}`;
-        await sendSMS({ tenantId: tenantId, category: 'transactional', template: 'waitlist', patientId: patient._id, to: patient.phone, message });
+        const message = `Great news! An appointment slot has become available. Your appointment is scheduled for ${dateText} at ${timeText}. Appointment Code: ${row.appointmentCode}. Confirm: ${confirmUrl}`;
+        await sendSMS({ tenantId: tid, category: 'transactional', template: 'waitlist', patientId: patient._id, to: patient.phone, message });
       } catch (error) {
         console.error('Error sending waitlist fill SMS:', error);
       }
@@ -298,15 +230,15 @@ export async function fillCancelledSlot(
     // patient's "appointments" push setting).
     try {
       await sendPushToPatientDevices(
-        patient._id.toString(),
+        patient._id,
         {
           title: 'A slot opened up for you',
           body: `You're booked for ${dateText} at ${timeText} from the waitlist. Tap to confirm, or cancel if it doesn't suit you.`,
-          tag: `appointment-waitlist-${newAppointment._id}`,
-          url: `/appointments/${newAppointment._id}`,
-          data: { appointmentId: newAppointment._id.toString() },
+          tag: `appointment-waitlist-${row.id}`,
+          url: `/appointments/${row.id}`,
+          data: { appointmentId: row.id },
         },
-        { tenantId: tenantIdObj }
+        { tenantId: tid }
       );
     } catch (error) {
       console.error('Error sending waitlist fill push notification:', error);
@@ -346,31 +278,22 @@ async function processTenant(tenant: AutomationTenant): Promise<WaitlistResult> 
   const settings = await getSettings(tenant.tenantId);
   if (!automationEnabled(settings, 'autoWaitlistManagement')) return out;
 
-  const hasWaiting = await WaitlistEntryModel.exists({ tenantId: tenant.tenantObjectId, status: 'waiting' });
-  if (!hasWaiting) return out;
+  if (!(await hasWaitingEntries(tenant.tenantId))) return out;
 
   // Cancellations from the last day that haven't been offered yet (missed runs catch up).
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  const cancelled = await Appointment.find({
-    tenantId: tenant.tenantObjectId,
-    status: 'cancelled',
-    updatedAt: { $gte: since },
-    waitlistProcessedAt: { $exists: false },
-  })
-    .select('_id')
-    .limit(BATCH_LIMIT)
-    .lean();
+  const cancelled = await cancellationsToOffer(tenant.tenantId, since, BATCH_LIMIT);
 
-  for (const appointment of cancelled as any[]) {
+  for (const appointmentId of cancelled) {
     out.processed++;
     try {
-      const result = await fillCancelledSlot(appointment._id, tenant.tenantObjectId);
-      out.results.push({ appointmentId: String(appointment._id), success: result.success, filled: result.filled, error: result.error });
+      const result = await fillCancelledSlot(appointmentId, tenant.tenantId);
+      out.results.push({ appointmentId, success: result.success, filled: result.filled, error: result.error });
       if (result.success && result.filled) out.filled++;
       else if (!result.success) out.errors++;
     } catch (error) {
       out.errors++;
-      out.results.push({ appointmentId: String(appointment._id), success: false, filled: false, error: errorMessage(error) });
+      out.results.push({ appointmentId, success: false, filled: false, error: errorMessage(error) });
     }
   }
 
@@ -381,9 +304,8 @@ async function processTenant(tenant: AutomationTenant): Promise<WaitlistResult> 
  * Process cancelled appointments and fill from waitlist.
  * Without a tenantId every active tenant is processed.
  */
-export async function processWaitlistFills(tenantId?: string | Types.ObjectId): Promise<WaitlistResult> {
+export async function processWaitlistFills(tenantId?: string | IdLike): Promise<WaitlistResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoWaitlistManagement' });
     const total: WaitlistResult = { success: runs.every((r) => r.success), processed: 0, filled: 0, errors: 0, results: [] };
     for (const run of runs) {

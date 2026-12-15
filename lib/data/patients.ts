@@ -281,6 +281,37 @@ export async function getClinicPatient(tenantId: string, id: string, db: DbOrTx 
   return doc;
 }
 
+/** Whether a patient belongs to this clinic. */
+export async function clinicPatientExists(tenantId: string, id: string, db: DbOrTx = getDb()): Promise<boolean> {
+  if (!isHexId(String(id).toLowerCase())) return false;
+  const [row] = await db
+    .select({ id: patients.id })
+    .from(patients)
+    .where(patientInTenant(tenantId, eq(patients.id, String(id).toLowerCase())))
+    .limit(1);
+  return !!row;
+}
+
+/** Which of these patient ids belong to this clinic (lowercased). */
+export async function clinicPatientIdsAmong(tenantId: string, ids: string[], db: DbOrTx = getDb()): Promise<Set<string>> {
+  const wanted = [...new Set(ids.map((id) => String(id).toLowerCase()).filter(isHexId))];
+  if (!wanted.length) return new Set();
+  const rows = await db.select({ id: patients.id }).from(patients).where(patientInTenant(tenantId, inArray(patients.id, wanted)));
+  return new Set(rows.map((r) => r.id));
+}
+
+/**
+ * One patient of this clinic for the patient export: the clinic's own files with their contents
+ * (as the lean document carried them), no virtuals. Pass it through patientRecordForClinic.
+ */
+export async function getClinicPatientForExport(tenantId: string, id: string, db: DbOrTx = getDb()): Promise<PatientDoc | null> {
+  if (!isHexId(id.toLowerCase())) return null;
+  const [row] = await db.select(recordColumns).from(patients).where(patientInTenant(tenantId, eq(patients.id, id.toLowerCase())));
+  if (!row) return null;
+  const [doc] = await toDocs([row], { tenantId, withUrl: true }, false, db);
+  return doc;
+}
+
 /**
  * A patient's own record, whatever clinics it belongs to (the patient's session reads it), without
  * files. Only for callers that already established who may see it.
@@ -290,6 +321,14 @@ export async function getPatientRecord(id: string, db: DbOrTx = getDb()): Promis
   if (!row) return null;
   const [doc] = await toDocs([row], null, false, db);
   return doc;
+}
+
+/** Several records by id, whatever their clinics, without files (a patient's own linked records). */
+export async function getPatientRecords(ids: string[], db: DbOrTx = getDb()): Promise<PatientDoc[]> {
+  const wanted = [...new Set(ids.map((id) => id.toLowerCase()))].filter(isHexId);
+  if (!wanted.length) return [];
+  const rows = await db.select(recordColumns).from(patients).where(inArray(patients.id, wanted));
+  return toDocs(rows, null, false, db);
 }
 
 /**
@@ -380,6 +419,32 @@ export async function patientContacts(
       )
     )
     .orderBy(asc(patients.id));
+}
+
+/**
+ * A clinic's active patients for a broadcast, at most `limit`: optionally only those whose city
+ * contains `city`, and only those with a PhilHealth number or another insurance identifier.
+ */
+export async function broadcastAudience(
+  tenantId: string,
+  filters: { city?: string; hasInsurance?: boolean },
+  limit: number,
+  db: DbOrTx = getDb()
+): Promise<PatientContact[]> {
+  const city = filters.city?.trim().slice(0, 100);
+  return db
+    .select(contactColumns)
+    .from(patients)
+    .where(
+      and(
+        patientInTenant(tenantId),
+        eq(patients.active, true),
+        city ? ilike(patients.addressCity, likeText(city)) : undefined,
+        filters.hasInsurance ? sql`(${patients.identifiersPhilHealth} is not null or ${patients.identifiersOther} is not null)` : undefined
+      )
+    )
+    .orderBy(asc(patients.id))
+    .limit(limit);
 }
 
 // ── Files ────────────────────────────────────────────────────────────────────────────────
@@ -711,4 +776,46 @@ export async function removeClinicPatient(tenantId: string, id: string, db: DbOr
     }
     return { outcome: 'deleted', patient } as const;
   });
+}
+
+// ── Booking restriction (no-show policy) ─────────────────────────────────────────────────
+
+export type AppointmentRestriction = NonNullable<PatientRow['appointmentRestriction']>;
+
+/** A patient of this clinic with what the no-show policy needs, or null. */
+export async function patientRestrictionState(tenantId: string, patientId: string, db: DbOrTx = getDb()) {
+  if (!isHexId(patientId.toLowerCase())) return null;
+  const [row] = await db
+    .select({
+      _id: patients.id,
+      firstName: patients.firstName,
+      lastName: patients.lastName,
+      email: patients.email,
+      phone: patients.phone,
+      appointmentRestriction: patients.appointmentRestriction,
+      noShowNotifiedCount: patients.noShowNotifiedCount,
+    })
+    .from(patients)
+    .where(patientInTenant(tenantId, eq(patients.id, patientId.toLowerCase())));
+  return row ?? null;
+}
+
+/** Save the policy's outcome on the patient (the restriction is on the record, across clinics, as in Mongo). */
+export async function setPatientRestriction(
+  patientId: string,
+  update: { appointmentRestriction?: AppointmentRestriction; restrictionAppliedAt?: Date; noShowNotifiedCount?: number },
+  db: DbOrTx = getDb()
+): Promise<void> {
+  if (!Object.keys(update).length) return;
+  await db.update(patients).set({ ...update, updatedAt: new Date() }).where(eq(patients.id, patientId.toLowerCase()));
+}
+
+/** A patient's senior / PWD / membership discount details, as stored. */
+export async function patientDiscountEligibility(tenantId: string, id: string, db: DbOrTx = getDb()): Promise<PatientRow['discountEligibility']> {
+  if (!isHexId(String(id).toLowerCase())) return null;
+  const [row] = await db
+    .select({ discountEligibility: patients.discountEligibility })
+    .from(patients)
+    .where(patientInTenant(tenantId, eq(patients.id, String(id).toLowerCase())));
+  return row?.discountEligibility ?? null;
 }

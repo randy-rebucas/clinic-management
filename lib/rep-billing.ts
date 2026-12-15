@@ -1,9 +1,7 @@
 import 'server-only';
-import { Types } from 'mongoose';
 import { addMonths, addYears } from 'date-fns';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import RepTeam from '@/models/RepTeam';
+import { isHexId } from '@/lib/db/ids';
+import { applyRepPaymentRow, applyTeamPaymentRow, repSubscriptionState, teamSeats, teamSubscriptionState } from '@/lib/data/reps';
 import { getPlatformFees, getPlanPricing } from '@/lib/platform-config';
 import { createCheckoutSession, isPayMongoConfigured } from '@/lib/paymongo';
 import type { BillingCycle } from '@/lib/subscription-period';
@@ -69,13 +67,7 @@ export interface TeamCoverage {
 }
 
 export async function teamCoverage(teamId: unknown, now = new Date()): Promise<TeamCoverage> {
-  await connectDB();
-  const [team, members] = await Promise.all([
-    RepTeam.findById(teamId).select('subscription.seats subscription.expiresAt').lean<any>(),
-    MedicalRepresentative.countDocuments({ teamId }),
-  ]);
-  const expiresAt: Date | null = team?.subscription?.expiresAt ?? null;
-  const seats = team?.subscription?.seats ?? 0;
+  const { seats, expiresAt, members } = await teamSeats(teamId);
   return { active: !!expiresAt && expiresAt > now && seats > 0, seats, members, expiresAt };
 }
 
@@ -83,7 +75,7 @@ export type BookingAccess = { ok: true; via: 'free' | 'individual' | 'team' } | 
 
 /** Whether a rep may book visits with clinics now. */
 export async function repBookingAccess(
-  profile: { subscription?: { expiresAt?: Date }; teamId?: unknown },
+  profile: { subscription?: { expiresAt?: Date | null }; teamId?: unknown },
   now = new Date()
 ): Promise<BookingAccess> {
   const fees = await getPlatformFees();
@@ -168,7 +160,7 @@ export async function createTeamCheckout(team: { _id: unknown; name: string }, s
   });
 }
 
-const isOid = (v: unknown): v is string => typeof v === 'string' && Types.ObjectId.isValid(v);
+const isOid = (v: unknown): v is string => typeof v === 'string' && isHexId(v);
 const cycleOf = (v: unknown): BillingCycle => (v === 'yearly' ? 'yearly' : 'monthly');
 
 export type RepPaymentResult = { ok: true; applied: boolean } | { ok: false; error: string };
@@ -180,32 +172,28 @@ export async function applyRepSubscriptionPayment(meta: Record<string, string>, 
   if (paid + 0.005 < fee) return { ok: false, error: `Rep subscription paid ${paid}, price is ${fee}` };
   const cycle = cycleOf(meta.billingCycle);
   const plan: RepPlan = meta.plan === 'pro' ? 'pro' : 'standard';
-  const rep = await MedicalRepresentative.findById(meta.repId).select('subscription').lean<any>();
+  const rep = await repSubscriptionState(meta.repId, paymentId);
   if (!rep) return { ok: false, error: 'Rep not found' };
-  if ((rep.subscription?.paymentHistory ?? []).some((p: any) => p.paymentId === paymentId)) return { ok: true, applied: false };
+  if (rep.paid) return { ok: true, applied: false };
 
   // Changing plan: the time left on the old one carries over at its value on the new one.
-  let currentEnd: Date | null = rep.subscription?.expiresAt ? new Date(rep.subscription.expiresAt) : null;
-  const currentPlan: RepPlan = rep.subscription?.plan === 'pro' ? 'pro' : 'standard';
+  let currentEnd: Date | null = rep.expiresAt ? new Date(rep.expiresAt) : null;
+  const currentPlan: RepPlan = rep.plan === 'pro' ? 'pro' : 'standard';
   if (currentEnd && currentEnd > now && currentPlan !== plan) {
     const fees = await getPlatformFees();
     const monthly = (p: RepPlan) => (p === 'pro' ? fees.medrepProMonthlyFee : fees.medrepMonthlyFee);
     currentEnd = new Date(now.getTime() + convertRemaining(currentEnd.getTime() - now.getTime(), monthly(currentPlan), monthly(plan)));
   }
 
-  const res = await MedicalRepresentative.updateOne(
-    { _id: rep._id, 'subscription.paymentHistory.paymentId': { $ne: paymentId } },
-    {
-      $set: {
-        'subscription.billingCycle': cycle,
-        'subscription.plan': plan,
-        'subscription.expiresAt': repPeriodEnd(currentEnd, cycle, now),
-        'subscription.lastPaymentId': paymentId,
-      },
-      $push: { 'subscription.paymentHistory': { paymentId, amount: paid, billingCycle: cycle, plan, paidAt: now } },
-    }
-  );
-  return { ok: true, applied: res.modifiedCount > 0 };
+  const applied = await applyRepPaymentRow(meta.repId.toLowerCase(), {
+    paymentId,
+    amount: paid,
+    billingCycle: cycle,
+    plan,
+    expiresAt: repPeriodEnd(currentEnd, cycle, now),
+    paidAt: now,
+  });
+  return { ok: true, applied };
 }
 
 /**
@@ -219,20 +207,16 @@ export async function applyTeamPayment(meta: Record<string, string>, paid: numbe
   const fee = Number(meta.amount) || 0;
   if (paid + 0.005 < fee) return { ok: false, error: `Team plan paid ${paid}, price is ${fee}` };
   const cycle = cycleOf(meta.billingCycle);
-  const team = await RepTeam.findById(meta.teamId).select('subscription').lean<any>();
+  const team = await teamSubscriptionState(meta.teamId, paymentId);
   if (!team) return { ok: false, error: 'Team not found' };
-  if ((team.subscription?.paymentHistory ?? []).some((p: any) => p.paymentId === paymentId)) return { ok: true, applied: false };
-  const res = await RepTeam.updateOne(
-    { _id: team._id, 'subscription.paymentHistory.paymentId': { $ne: paymentId } },
-    {
-      $set: {
-        'subscription.seats': seats,
-        'subscription.billingCycle': cycle,
-        'subscription.expiresAt': repPeriodEnd(team.subscription?.expiresAt, cycle, now),
-        'subscription.lastPaymentId': paymentId,
-      },
-      $push: { 'subscription.paymentHistory': { paymentId, amount: paid, seats, billingCycle: cycle, paidAt: now } },
-    }
-  );
-  return { ok: true, applied: res.modifiedCount > 0 };
+  if (team.paid) return { ok: true, applied: false };
+  const applied = await applyTeamPaymentRow(meta.teamId.toLowerCase(), {
+    paymentId,
+    amount: paid,
+    seats,
+    billingCycle: cycle,
+    expiresAt: repPeriodEnd(team.expiresAt, cycle, now),
+    paidAt: now,
+  });
+  return { ok: true, applied };
 }

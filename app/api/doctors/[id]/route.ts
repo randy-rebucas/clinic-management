@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
 // Clinical records are still on Mongo until their domains move (docs/postgres-migration/PROGRESS.md).
-import Appointment from '@/models/Appointment';
-import Visit from '@/models/Visit';
-import Prescription from '@/models/Prescription';
+import { countDoctorAppointments } from '@/lib/data/appointments';
+import { countVisitsByProviders } from '@/lib/data/visits';
+import { countPrescribedBy } from '@/lib/data/prescriptions';
 import { deleteDoctor, findDoctorLogin, getDoctor, getDoctorRow, updateDoctor } from '@/lib/data/doctors';
 import { updateTenantAccount } from '@/lib/data/users';
 import { FOREIGN_KEY_VIOLATION, pgError } from '@/lib/db/errors';
@@ -12,7 +11,6 @@ import { revokeUserSessions } from '@/app/lib/dal';
 import {
   requireTenantSession,
   isTenantSessionError,
-  tenantFilter,
   isValidId,
   notFound,
 } from '@/lib/api/tenant-session';
@@ -137,7 +135,6 @@ export async function DELETE(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Doctor');
 
@@ -153,9 +150,9 @@ export async function DELETE(
     // prescriptions would lose their doctor. Marking them inactive keeps the history.
     const actors = user ? [doctor._id, user.id] : [doctor._id];
     const [appointments, visits, prescriptions] = await Promise.all([
-      Appointment.countDocuments(tenantFilter(tenantId, { doctor: doctor._id })),
-      Visit.countDocuments(tenantFilter(tenantId, { provider: { $in: actors } })),
-      Prescription.countDocuments(tenantFilter(tenantId, { prescribedBy: { $in: actors } })),
+      countDoctorAppointments(tenantId, doctor._id),
+      countVisitsByProviders(tenantId, actors),
+      countPrescribedBy(tenantId, actors),
     ]);
     if (appointments + visits + prescriptions > 0) {
       await logDoctorChange(ctx, request, {

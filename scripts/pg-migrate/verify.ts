@@ -1,13 +1,16 @@
 /**
  * Check a finished copy (scripts/pg-migrate/copy.ts). Exits 1 on any mismatch.
  *
- *   npx tsx scripts/pg-migrate/verify.ts [--only=tenants,users] [--sample=100]
+ *   npx tsx scripts/pg-migrate/verify.ts [--only=tenants,users] [--sample=100] [--allow-rejects]
  *
- * 1. Counts: Mongo documents vs rows in each transform's main table (minus transform rejects).
+ * 1. Counts: every document is transformed again, and the rows that gives for each table (child and
+ *    join tables too) are compared with the table. Documents the transform rejects fail the check
+ *    unless --allow-rejects says you have looked at them and accept losing them.
  * 2. Round trip: for a random sample of documents, re-run the transform and compare every
  *    produced row with the row stored in Postgres, column by column.
- * 3. Orphans: for each foreign key left NOT VALID by the copy, how many rows point nowhere.
- * Money checksums (invoice totals and payments) are added with the billing transforms.
+ * 3. Foreign keys: every key in the Drizzle schema exists (an interrupted copy leaves them dropped),
+ *    and for each one left NOT VALID by the copy, how many rows point nowhere.
+ * Money checksums are separate: verify-money.ts.
  */
 
 import dotenv from 'dotenv';
@@ -17,12 +20,14 @@ dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
 
 import mongoose from 'mongoose';
 import { eq, getTableName, sql } from 'drizzle-orm';
-import { getTableConfig, type PgTable } from 'drizzle-orm/pg-core';
+import { getTableConfig, PgTable } from 'drizzle-orm/pg-core';
 import { closeDb, getDb } from '../../lib/db';
+import * as schema from '../../lib/db/schema';
 import { transforms } from './transforms';
 
 const ONLY = new Set((process.argv.find((a) => a.startsWith('--only='))?.slice(7) ?? '').split(',').filter(Boolean));
 const SAMPLE = Number(process.argv.find((a) => a.startsWith('--sample='))?.slice(9) ?? 100);
+const ALLOW_REJECTS = process.argv.includes('--allow-rejects');
 
 /** Normalize values so equal data compares equal across the two sides. */
 function norm(v: unknown): unknown {
@@ -46,28 +51,32 @@ function idColumn(table: PgTable) {
 }
 
 async function main() {
+  // Bulk work: lift the database's 30s statement timeout for this process (direct endpoint only).
+  process.env.PG_STATEMENT_TIMEOUT ??= '0';
   await mongoose.connect(process.env.MONGODB_URI!, { serverSelectionTimeoutMS: 10_000 });
   const db = getDb();
   const problems: string[] = [];
+  /** Rows the transforms produce per table, over every document. */
+  const expectedRows = new Map<PgTable, number>();
+  const selected = transforms.filter((x) => ONLY.size === 0 || ONLY.has(x.collection));
 
-  for (const t of transforms.filter((x) => ONLY.size === 0 || ONLY.has(x.collection))) {
-    await t.prepare?.(mongoose.connection.db as any);
+  for (const t of selected) {
+    await t.prepare?.(mongoose.connection.db!);
     const coll = mongoose.connection.db!.collection(t.collection);
-    const main = t.tables[0];
+    for (const table of t.tables) expectedRows.set(table, expectedRows.get(table) ?? 0);
 
-    // 1. counts
+    // 1. counts (compared per table after the loop)
     const mongoCount = await coll.countDocuments();
-    const [{ n: pgCount }] = await db.select({ n: sql<number>`count(*)::int` }).from(main);
     let transformRejects = 0;
     let skipped = 0;
     for await (const doc of coll.find({}, { projection: {} })) {
       if (t.skip?.(doc)) { skipped++; continue; } // copy.ts doesn't copy these either
-      try { t.map(doc); } catch { transformRejects++; } // copy.ts logs these to the rejects folder
+      try {
+        for (const [table] of t.map(doc)) expectedRows.set(table, (expectedRows.get(table) ?? 0) + 1);
+      } catch { transformRejects++; } // copy.ts logs these to the rejects folder
     }
-    const expected = mongoCount - transformRejects - skipped;
-    const countOk = pgCount === expected;
-    console.log(`${countOk ? '✓' : '✗'} ${t.collection}: mongo ${mongoCount} (−${transformRejects} rejected${skipped ? `, −${skipped} skipped` : ''}) → ${getTableName(main)} ${pgCount}`);
-    if (!countOk) problems.push(`${t.collection}: expected ${expected} rows, found ${pgCount}`);
+    console.log(`${transformRejects ? '✗' : '✓'} ${t.collection}: mongo ${mongoCount}${transformRejects ? ` (−${transformRejects} rejected)` : ''}${skipped ? ` (−${skipped} skipped)` : ''}`);
+    if (transformRejects && !ALLOW_REJECTS) problems.push(`${t.collection}: ${transformRejects} documents rejected (see the rejects folder; --allow-rejects to accept)`);
 
     // 2. round-trip sample
     const sample = await coll.aggregate([{ $sample: { size: SAMPLE } }]).toArray();
@@ -78,7 +87,7 @@ async function main() {
       try { out = t.map(doc); } catch { continue; }
       for (const [table, row] of out) {
         const pk = idColumn(table);
-        if (!pk || row.id == null) continue; // join tables: covered by counts
+        if (!pk || row.id == null) continue; // join tables: covered by the per-table counts
         const [stored] = await db.select().from(table).where(eq(pk, row.id as string));
         if (!stored) {
           diffs++;
@@ -99,7 +108,28 @@ async function main() {
     else console.log(`  sample of ${sample.length}: identical`);
   }
 
-  // 3. NOT VALID foreign keys -> orphan counts
+  // 1b. rows per table. With --only, a table other collections also fill can't be compared.
+  const unselected = new Set(transforms.filter((t) => !selected.includes(t)).flatMap((t) => t.tables));
+  for (const [table, expected] of expectedRows) {
+    if (unselected.has(table)) continue;
+    const [{ n }] = await db.select({ n: sql<number>`count(*)::int` }).from(table);
+    if (n === expected) continue;
+    console.log(`✗ ${getTableName(table)}: expected ${expected} rows, found ${n}`);
+    problems.push(`${getTableName(table)}: expected ${expected} rows, found ${n}`);
+  }
+
+  // 3. every foreign key of the schema is there (Postgres cuts names at 63 characters)
+  const live = new Set(
+    [...(await db.execute<{ key: string }>(sql`SELECT conrelid::regclass::text || '.' || conname AS key FROM pg_constraint WHERE contype = 'f'`))].map((r) => r.key)
+  );
+  const declared = (Object.values(schema) as unknown[])
+    .filter((t): t is PgTable => t instanceof PgTable)
+    .flatMap((t) => getTableConfig(t).foreignKeys.map((fk) => `${getTableName(t)}.${fk.getName().slice(0, 63)}`));
+  const missing = declared.filter((key) => !live.has(key));
+  console.log(`${missing.length ? '✗' : '✓'} foreign keys: ${declared.length - missing.length} of ${declared.length} present`);
+  if (missing.length) problems.push(`${missing.length} foreign keys are missing, e.g. ${missing.slice(0, 3).join(', ')}: run the copy again`);
+
+  // NOT VALID foreign keys -> orphan counts
   const invalid = await db.execute<{ table: string; name: string; def: string }>(sql`
     SELECT conrelid::regclass::text AS table, conname AS name, pg_get_constraintdef(oid) AS def
     FROM pg_constraint WHERE contype = 'f' AND NOT convalidated`);

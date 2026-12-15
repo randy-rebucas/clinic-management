@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import LabResult from '@/models/LabResult';
+import { getLabRow, labDocs, orderTests, populateLabs, setThirdPartyLab } from '@/lib/data/lab-results';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { sendLabRequestToThirdParty, getConfiguredLab, LabIntegrationConfig } from '@/lib/lab-integration';
-import { requireTenantSession, isTenantSessionError, notFound, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 
 const sendSchema = z.object({
@@ -29,13 +28,12 @@ type Sent = { labResultId: string; testType: string; success: boolean; skipped?:
 export async function POST(request: NextRequest) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'lab-results', 'update');
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const parsed = await parseBody(request, sendSchema);
     if (isValidationError(parsed)) return parsed;
     const { labResultId, labConfig: requested, wholeOrder } = parsed.data;
@@ -51,15 +49,15 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const first = await LabResult.findOne(tenantFilter(tenantId, { _id: labResultId })).select('orderCode').lean<{ _id: unknown; orderCode?: string } | null>();
-    if (!first) return notFound('Lab result');
-    const ids = wholeOrder && first.orderCode
-      ? (await LabResult.find(tenantFilter(tenantId, { orderCode: first.orderCode })).select('_id').lean()).map((t) => t._id)
-      : [first._id];
-
-    const tests = await LabResult.find(tenantFilter(tenantId, { _id: { $in: ids } }))
-      .populate({ path: 'patient', select: 'firstName lastName dateOfBirth sex patientCode', match: { tenantIds: tenantObjectId } })
-      .populate({ path: 'visit', select: 'diagnoses chiefComplaint', match: { tenantId: tenantObjectId } });
+    const firstRow = await getLabRow(tenantId, labResultId);
+    if (!firstRow) return notFound('Lab result');
+    const first = { _id: firstRow.id };
+    const tests = wholeOrder && firstRow.orderCode ? await orderTests(tenantId, firstRow.orderCode) : await labDocs([firstRow]);
+    await populateLabs(tenantId, tests, {
+      patientFields: ['firstName', 'lastName', 'dateOfBirth', 'sex', 'patientCode'],
+      visitFields: ['diagnoses', 'chiefComplaint'],
+      users: [],
+    });
 
     const sent: Sent[] = [];
     // One at a time: a small order, and the lab's rate limit is per clinic.
@@ -104,10 +102,13 @@ export async function POST(request: NextRequest) {
 
       // Credentials and endpoints are never stored on the lab result.
       const storedLab = { labName: config.labName, labId: config.labId, labCode: config.labCode, integrationType: config.integrationType };
-      labResult.thirdPartyLab = result.success
-        ? { ...storedLab, externalRequestId: result.externalRequestId, status: 'sent', sentAt: new Date() }
-        : { ...storedLab, status: 'error', errorMessage: result.error };
-      await labResult.save();
+      await setThirdPartyLab(
+        tenantId,
+        labResult._id,
+        result.success
+          ? { ...storedLab, externalRequestId: result.externalRequestId, status: 'sent', sentAt: new Date() }
+          : { ...storedLab, status: 'error', errorMessage: result.error }
+      );
       sent.push({ ...base, success: result.success, error: result.error, externalRequestId: result.externalRequestId });
     }
 

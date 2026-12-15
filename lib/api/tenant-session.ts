@@ -1,6 +1,5 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { verifySession, type SessionPayload } from '@/app/lib/dal';
 import { getTenantContext } from '@/lib/tenant';
 import { isHexId } from '@/lib/db/ids';
@@ -8,7 +7,6 @@ import { isHexId } from '@/lib/db/ids';
 export type TenantSession = {
   session: SessionPayload;
   tenantId: string;
-  tenantObjectId: Types.ObjectId;
 };
 
 /**
@@ -36,23 +34,12 @@ export async function requireTenantSession(): Promise<TenantSession | NextRespon
 
   return {
     session,
-    tenantId: session.tenantId,
-    tenantObjectId: new Types.ObjectId(session.tenantId),
+    tenantId: session.tenantId.toLowerCase(),
   };
 }
 
 export function isTenantSessionError(value: TenantSession | NextResponse): value is NextResponse {
   return value instanceof NextResponse;
-}
-
-/** Filter for models with a single `tenantId` field. */
-export function tenantFilter(tenantId: string | Types.ObjectId, extra: Record<string, unknown> = {}) {
-  return { ...extra, tenantId: new Types.ObjectId(String(tenantId)) };
-}
-
-/** Filter for the Patient model, which belongs to many tenants via `tenantIds`. */
-export function patientTenantFilter(tenantId: string | Types.ObjectId, extra: Record<string, unknown> = {}) {
-  return { ...extra, tenantIds: new Types.ObjectId(String(tenantId)) };
 }
 
 /**

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import Invoice from '@/models/Invoice';
+import { patientInvoice } from '@/lib/data/patient-app-records';
+import { selectPaths } from '@/lib/data/patient-app';
 import logger from '@/lib/logger';
 import { ownedRecordContext, isOwnedRecordError, recordNotFound } from '../../_lib/owned-record';
 import { invoiceBalance } from '../../_lib/invoice-balance';
@@ -19,8 +20,9 @@ export async function GET(
     const ctx = await ownedRecordContext(request, id, 'Invoice');
     if (isOwnedRecordError(ctx)) return ctx;
 
-    const invoice = await Invoice.findOne(ctx.filter).select(PATIENT_INVOICE_SELECT).lean<any>();
-    if (!invoice) return recordNotFound('Invoice');
+    const found = await patientInvoice(ctx.scope, ctx.id);
+    if (!found) return recordNotFound('Invoice');
+    const invoice = selectPaths(found, PATIENT_INVOICE_SELECT);
 
     return NextResponse.json({
       success: true,

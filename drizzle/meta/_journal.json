@@ -8,6 +8,41 @@
       "when": 1796819680781,
       "tag": "0000_init",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797244413783,
+      "tag": "0001_user_inbox_cascade",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797258192142,
+      "tag": "0002_online_voucher_purchases",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797292437729,
+      "tag": "0003_statement_timeouts",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797292592439,
+      "tag": "0004_appointment_date_nulls_first",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797345897530,
+      "tag": "0005_lab_results_key_order",
+      "breakpoints": true
     }
   ]
 }

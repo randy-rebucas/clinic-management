@@ -9,11 +9,20 @@ vi.mock('next/server', async (importOriginal) => ({
 vi.mock('@/app/lib/dal', () => ({ verifySession: vi.fn() }));
 vi.mock('@/lib/tenant', () => ({ getTenantContext: vi.fn().mockResolvedValue({ tenantId: null }) }));
 vi.mock('@/app/lib/auth-helpers', () => ({ requirePermission: vi.fn().mockResolvedValue(null) }));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/audit', () => ({ logRecordOpened: vi.fn() }));
-vi.mock('@/models/Patient', () => ({ default: { exists: vi.fn() } }));
-vi.mock('@/models/Visit', () => ({ default: { exists: vi.fn() } }));
-vi.mock('@/models/LabResult', () => ({ default: { findOne: vi.fn(), findOneAndUpdate: vi.fn() } }));
+vi.mock('@/lib/data/appointments', () => ({ patientAtClinic: vi.fn() }));
+vi.mock('@/lib/data/visits', () => ({ visitExists: vi.fn() }));
+vi.mock('@/lib/data/users', () => ({ findTenantAccount: vi.fn() }));
+vi.mock('@/lib/data/lab-results', () => ({
+  LabInputError: class extends Error {},
+  getLab: vi.fn(),
+  getLabRow: vi.fn(),
+  labDocs: vi.fn(async (rows: any[]) => rows.map((r) => ({ _id: r.id, ...r }))),
+  labHistory: vi.fn(),
+  orderTests: vi.fn(),
+  populateLabs: vi.fn(async (_t: string, docs: unknown[]) => docs),
+  updateLab: vi.fn(),
+}));
 vi.mock('@/lib/automations/lab-notifications', () => ({
   sendLabResultNotification: vi.fn().mockResolvedValue({ success: true, sent: true }),
   notifyDoctorToReview: vi.fn(),
@@ -22,7 +31,7 @@ vi.mock('@/lib/automations/lab-notifications', () => ({
 }));
 
 import { verifySession } from '@/app/lib/dal';
-import LabResult from '@/models/LabResult';
+import { getLabRow, updateLab } from '@/lib/data/lab-results';
 import { sendLabResultNotification, notifyDoctorToReview } from '@/lib/automations/lab-notifications';
 import { PUT } from '@/app/api/lab-results/[id]/route';
 
@@ -31,8 +40,7 @@ const LAB_ID = '507f1f77bcf86cd799439033';
 
 const as = (role: string) =>
   vi.mocked(verifySession).mockResolvedValue({ userId: '507f1f77bcf86cd799439099', email: 'a@b.c', role, tenantId: TENANT } as any);
-const existing = (status: string) =>
-  vi.mocked(LabResult.findOne).mockReturnValue({ select: () => ({ lean: () => Promise.resolve({ status }) }) } as any);
+const existing = (status: string) => vi.mocked(getLabRow).mockResolvedValue({ id: LAB_ID, status } as any);
 const call = async (body: unknown) => {
   const res = await PUT(new NextRequest(`http://localhost/api/lab-results/${LAB_ID}`, { method: 'PUT', body: JSON.stringify(body) }), {
     params: Promise.resolve({ id: LAB_ID }),
@@ -43,11 +51,12 @@ const call = async (body: unknown) => {
 };
 
 function saved(fields: Record<string, unknown> = {}) {
-  const doc: any = { _id: LAB_ID, orderedBy: '507f1f77bcf86cd799439055', request: { testType: 'CBC' }, ...fields };
-  doc.populate = vi.fn().mockResolvedValue(doc);
-  vi.mocked(LabResult.findOneAndUpdate).mockReturnValue({ select: () => Promise.resolve(doc) } as any);
-  return doc;
+  const row: any = { id: LAB_ID, orderedById: '507f1f77bcf86cd799439055', requestTestType: 'CBC', notificationSent: false, ...fields };
+  vi.mocked(updateLab).mockResolvedValue(row);
+  return row;
 }
+/** The changes the route asked updateLab to make. */
+const changes = () => vi.mocked(updateLab).mock.calls[0][2];
 
 describe('PUT /api/lab-results/[id]: lab staff and review', () => {
   beforeEach(() => vi.clearAllMocks());
@@ -56,7 +65,7 @@ describe('PUT /api/lab-results/[id]: lab staff and review', () => {
     as('medical-technologist');
     existing('ordered');
     expect((await call({ status: 'cancelled' })).status).toBe(403);
-    expect(LabResult.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(updateLab).not.toHaveBeenCalled();
   });
 
   it('refuses lab staff reopening a completed result', async () => {
@@ -76,8 +85,7 @@ describe('PUT /api/lab-results/[id]: lab staff and review', () => {
     existing('in-progress');
     saved({ status: 'completed', awaitingReview: true });
     expect((await call({ status: 'completed', results: { k: '3.2' } })).status).toBe(200);
-    const update = vi.mocked(LabResult.findOneAndUpdate).mock.calls[0][1] as any;
-    expect(update.$set.awaitingReview).toBe(true);
+    expect(changes().awaitingReview).toBe(true);
     expect(notifyDoctorToReview).toHaveBeenCalled();
     expect(sendLabResultNotification).not.toHaveBeenCalled();
   });
@@ -87,8 +95,7 @@ describe('PUT /api/lab-results/[id]: lab staff and review', () => {
     existing('completed');
     saved({ status: 'reviewed' });
     expect((await call({ status: 'reviewed' })).status).toBe(200);
-    const update = vi.mocked(LabResult.findOneAndUpdate).mock.calls[0][1] as any;
-    expect(update.$unset).toEqual({ awaitingReview: '' });
+    expect(changes().unset).toEqual(['awaitingReview']);
     expect(sendLabResultNotification).toHaveBeenCalled();
   });
 
@@ -97,9 +104,8 @@ describe('PUT /api/lab-results/[id]: lab staff and review', () => {
     existing('reviewed');
     saved({ status: 'completed' });
     expect((await call({ results: { k: '5.9' } })).status).toBe(200);
-    const update = vi.mocked(LabResult.findOneAndUpdate).mock.calls[0][1] as any;
-    expect(update.$set.status).toBe('completed');
-    expect(update.$unset).toEqual({ reviewedBy: '', reviewedAt: '' });
+    expect(changes().status).toBe('completed');
+    expect(changes().unset).toEqual(['reviewedBy', 'reviewedAt']);
   });
 
   it('still tells the patient straight away when a clinician completes it', async () => {

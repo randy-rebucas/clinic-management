@@ -49,13 +49,17 @@ export const NOTIFICATION_TYPES = [
   'support',
 ] as const;
 
+export type NotificationType = (typeof NOTIFICATION_TYPES)[number];
+export type NotificationPriority = 'low' | 'normal' | 'high' | 'urgent';
+export type NotificationSenderKind = 'system' | 'staff' | 'platform' | 'support';
+
 export type NotificationRelatedEntity = {
   type?: 'appointment' | 'visit' | 'prescription' | 'lab_result' | 'invoice' | 'patient';
   id?: string;
 };
 
 export type NotificationSender = {
-  kind?: 'system' | 'staff' | 'platform' | 'support';
+  kind?: NotificationSenderKind;
   userId?: string;
   name?: string;
 };
@@ -66,9 +70,10 @@ export const notifications = pgTable(
     id: idPk(),
     // Nullable: the Mongoose field was optional (platform/system notifications may carry none).
     tenantId: idRef('tenant_id').references(() => tenants.id),
+    // A user's own inbox goes with them (0001): it would otherwise block deleting the user.
     userId: idRef('user_id')
       .notNull()
-      .references(() => users.id), // Mongoose field: user
+      .references(() => users.id, { onDelete: 'cascade' }), // Mongoose field: user
     type: text('type', { enum: NOTIFICATION_TYPES }).notNull(),
     priority: text('priority', { enum: ['low', 'normal', 'high', 'urgent'] }).default('normal'),
     title: text('title').notNull(),
@@ -114,7 +119,7 @@ export const notificationPreferences = pgTable(
     id: idPk(),
     userId: idRef('user_id')
       .notNull()
-      .references(() => users.id),
+      .references(() => users.id, { onDelete: 'cascade' }),
     pausedUntil: timestamp('paused_until', { withTimezone: true }),
     quietHours: jsonb('quiet_hours')
       .$type<QuietHours>()
@@ -210,7 +215,7 @@ export const pushSubscriptions = pgTable(
     tenantId: idRef('tenant_id').references(() => tenants.id), // nullable: optional in Mongoose
     userId: idRef('user_id')
       .notNull()
-      .references(() => users.id),
+      .references(() => users.id, { onDelete: 'cascade' }),
     endpoint: text('endpoint').notNull(),
     keys: jsonb('keys').$type<{ p256dh: string; auth: string }>().notNull(),
     userAgent: text('user_agent'),

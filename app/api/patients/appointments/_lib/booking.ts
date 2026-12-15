@@ -1,6 +1,5 @@
 import { NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import Appointment from '@/models/Appointment';
+import { patientHasAppointmentAt } from '@/lib/data/patient-app-schedule';
 import { sendSMS } from '@/lib/sms';
 import { normalizePhone } from '@/lib/phone';
 import { checkSubscriptionLimit } from '@/lib/subscription-limits';
@@ -10,7 +9,6 @@ import { getSettings } from '@/lib/settings';
 import { withPatientTeleconsult } from '@/lib/teleconsult';
 import { withDoctorSummary } from '../../_lib/doctor-summary';
 import {
-  ACTIVE_APPOINTMENT_STATUSES,
   appointmentDayRange,
   findDoctorConflict,
   timeToMinutes,
@@ -27,25 +25,24 @@ export const SLOT_TAKEN_MESSAGE = 'This time slot is no longer available. Please
 export const slotTaken = () => NextResponse.json({ success: false, error: SLOT_TAKEN_MESSAGE }, { status: 409 });
 
 /** The booked appointment as the patient sees it: no internal staff notes, no raw video room. */
-export function toPatientBooking(appointment: { toObject?: () => Record<string, any> } & Record<string, any>, tz: string) {
-  const { notes: _notes, createdBy: _createdBy, ...rest } =
-    typeof appointment.toObject === 'function' ? appointment.toObject() : appointment;
+export function toPatientBooking(appointment: Record<string, any>, tz: string) {
+  const { notes: _notes, createdBy: _createdBy, ...rest } = appointment;
   // Same doctor shape as the appointment list/detail ({ firstName, lastName, specialization }).
   return withPatientTeleconsult(withDoctorSummary(rest), { tz, displayName: rest.patient?.firstName });
 }
 
 /** Video visits are offered when the clinic turned them on and its plan includes them. */
-export async function teleconsultOffered(tenantId: Types.ObjectId): Promise<boolean> {
-  const settings = await getSettings(String(tenantId));
+export async function teleconsultOffered(tenantId: string): Promise<boolean> {
+  const settings = await getSettings(tenantId);
   if (settings.appointmentSettings?.teleconsultBooking !== true) return false;
   return (await checkSubscriptionLimit(tenantId, 'useFeature', 'teleconsult')).allowed;
 }
 
 export interface PatientSlotRequest {
-  tenantId: Types.ObjectId;
-  doctor: BookableDoctor & { _id: unknown; lastName?: string };
+  tenantId: string;
+  doctor: BookableDoctor & { _id: string; lastName?: string };
   /** The patient's record at this clinic. */
-  patientId: unknown;
+  patientId: string;
   /** "yyyy-MM-dd" (clinic calendar day). */
   appointmentDate: string;
   /** "HH:mm". */
@@ -53,7 +50,7 @@ export interface PatientSlotRequest {
   /** Length to hold; the clinic's usual appointment length when left out. */
   duration?: number;
   /** The appointment being moved (it doesn't conflict with itself). */
-  excludeId?: unknown;
+  excludeId?: string;
 }
 
 /**
@@ -65,7 +62,7 @@ export interface PatientSlotRequest {
 export async function checkPatientSlot(req: PatientSlotRequest): Promise<{ tz: string; rules: BookingRules } | NextResponse> {
   const { tenantId, doctor, appointmentDate, appointmentTime } = req;
   const tz = await getTenantTimezone(tenantId);
-  const rules = bookingRulesFrom(await getSettings(String(tenantId)));
+  const rules = bookingRulesFrom(await getSettings(tenantId));
 
   const rejection = slotRejection(doctor, appointmentDate, timeToMinutes(appointmentTime), clinicClock(tz), rules);
   if (rejection) {
@@ -78,10 +75,10 @@ export async function checkPatientSlot(req: PatientSlotRequest): Promise<{ tz: s
     return NextResponse.json({ success: false, error, code: `SLOT_${rejection.toUpperCase().replace('-', '_')}` }, { status: 400 });
   }
 
-  const excludeId = req.excludeId ? new Types.ObjectId(String(req.excludeId)) : undefined;
+  const excludeId = req.excludeId;
   const conflictingAppointment = await findDoctorConflict({
     tenantId,
-    doctorId: String(doctor._id),
+    doctorId: doctor._id,
     appointmentDate,
     appointmentTime,
     duration: req.duration || rules.slotMinutes,
@@ -90,15 +87,7 @@ export async function checkPatientSlot(req: PatientSlotRequest): Promise<{ tz: s
   });
   if (conflictingAppointment) return slotTaken();
 
-  const { start, end } = appointmentDayRange(appointmentDate, tz);
-  const patientConflict = await Appointment.findOne({
-    tenantId,
-    patient: req.patientId,
-    appointmentDate: { $gte: start, $lte: end },
-    appointmentTime,
-    status: { $in: ACTIVE_APPOINTMENT_STATUSES },
-    ...(excludeId ? { _id: { $ne: excludeId } } : {}),
-  }).select('_id').lean();
+  const patientConflict = await patientHasAppointmentAt(tenantId, req.patientId, appointmentDayRange(appointmentDate, tz), appointmentTime, excludeId);
   if (patientConflict) {
     return NextResponse.json(
       { success: false, error: 'You already have an appointment at this time.' },

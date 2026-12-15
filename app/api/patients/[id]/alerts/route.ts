@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Invoice from '@/models/Invoice';
+import { getClinicPatient } from '@/lib/data/patients';
+import { listInvoices, OPEN_INVOICE_STATUSES } from '@/lib/data/invoices';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { getSettings } from '@/lib/settings';
 
 export async function GET(
@@ -18,12 +17,10 @@ export async function GET(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
-
     const { id } = await params;
     if (!isValidId(id)) return notFound('Patient');
 
-    const patient = await Patient.findOne(patientTenantFilter(tenantId, { _id: id }));
+    const patient: any = await getClinicPatient(tenantId, id);
 
     if (!patient) {
       return NextResponse.json(
@@ -70,10 +67,7 @@ export async function GET(
     }
 
     // Check for unpaid balances (tenant-scoped)
-    const unpaidInvoices = await Invoice.find(tenantFilter(tenantId, {
-      patient: patient._id,
-      status: { $in: ['unpaid', 'partial'] },
-    }));
+    const unpaidInvoices = await listInvoices(tenantId, { patientId: patient._id, statuses: OPEN_INVOICE_STATUSES }, { limit: 1000 });
 
     if (unpaidInvoices.length > 0) {
       const totalUnpaid = unpaidInvoices.reduce((sum: number, invoice: any) => {

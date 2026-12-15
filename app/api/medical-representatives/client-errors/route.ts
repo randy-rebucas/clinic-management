@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
+import { readJson } from '@/lib/api/validate';
 
 const MAX = { message: 500, stack: 4000, screen: 200, version: 20, platform: 20 } as const;
 
@@ -19,7 +20,7 @@ export async function POST(request: NextRequest) {
 
   let body: Record<string, unknown>;
   try {
-    body = (await request.json()) as Record<string, unknown>;
+    body = (await readJson(request)) as Record<string, unknown>;
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid body' }, { status: 400 });
   }

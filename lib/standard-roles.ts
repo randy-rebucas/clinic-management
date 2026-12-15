@@ -41,10 +41,11 @@ export async function createStandardRole(
  */
 export async function findOrCreateStandardRole(
   tenantId: string | { toString(): string },
-  name: string
+  name: string,
+  db?: DbOrTx
 ): Promise<StandardRoleRecord | null> {
-  const role = await findTenantRoleByName(String(tenantId), name);
+  const role = await findTenantRoleByName(String(tenantId), name, db);
   if (role) return withId(role);
   if (!isStandardRole(name)) return null;
-  return (await createStandardRole(tenantId, name)).role;
+  return (await createStandardRole(tenantId, name, {}, db)).role;
 }

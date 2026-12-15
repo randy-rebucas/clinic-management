@@ -1,5 +1,4 @@
 import 'server-only';
-import '@/models/Specialization';
 import type { IssuedSeal } from '@/lib/document-seal';
 import { directionOf } from '@/lib/referrals';
 import { escapeHtml as e, sealedDocumentParts } from '@/lib/document-protection';
@@ -11,14 +10,6 @@ import { escapeHtml as e, sealedDocumentParts } from '@/lib/document-protection'
  */
 
 type Allergy = string | { substance?: string; reaction?: string; severity?: string };
-
-/** The populates the letter reads. Each is matched to the referral's clinic. */
-export function populateReferralForLetter<T>(query: T, tenantId: unknown): T {
-  return (query as any)
-    .populate({ path: 'patient', select: 'firstName lastName patientCode phone dateOfBirth sex allergies', match: { tenantIds: tenantId } })
-    .populate({ path: 'referringDoctor', select: 'firstName lastName title licenseNumber ptrNumber ptr specializationId', populate: { path: 'specializationId', select: 'name' }, match: { tenantId } })
-    .populate({ path: 'receivingDoctor', select: 'firstName lastName title specializationId', populate: { path: 'specializationId', select: 'name' }, match: { tenantId } });
-}
 
 /**
  * Why this referral has no letter, or null when it has one. Only referrals the clinic sends have
@@ -52,7 +43,7 @@ function age(dob?: Date) {
   return years >= 0 ? `${years} yrs` : '';
 }
 
-/** The sealed letter as HTML (rendered to PDF by lib/pdf). `r` is populated as by `populateReferralForLetter`. */
+/** The sealed letter as HTML (rendered to PDF by lib/pdf). `r` is loaded by `getReferralForLetter` (lib/data/referrals). */
 export function referralLetterHtml(r: any, settings: any, seal: IssuedSeal, tz: string, signatureSrc: string | null): string {
   const patient = r.patient || {};
   const from = r.referringDoctor;

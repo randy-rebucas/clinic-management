@@ -3,20 +3,9 @@ import { GET } from '@/app/api/health/route';
 import { NextRequest } from 'next/server';
 
 // Mock dependencies
-vi.mock('@/lib/mongodb', () => ({
-  default: vi.fn().mockResolvedValue(undefined),
+vi.mock('@/lib/data/install-reset', () => ({
+  pingDatabase: vi.fn().mockResolvedValue(undefined),
 }));
-
-vi.mock('mongoose', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('mongoose')>();
-  return {
-    ...actual,
-    default: {
-      ...(actual as any).default,
-      connection: { readyState: 1 },
-    },
-  };
-});
 
 // Anonymous callers: no session, so only the minimal response is returned.
 vi.mock('@/app/lib/dal', () => ({
@@ -32,7 +21,7 @@ const monitoringRequest = () =>
 describe('Health Check API', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    process.env.MONGODB_URI = 'mongodb://localhost:27017/test';
+    process.env.DATABASE_URL = 'postgres://localhost:5432/test';
     process.env.SESSION_SECRET = 'test-secret';
     process.env.CRON_SECRET = CRON_SECRET;
   });
@@ -60,8 +49,8 @@ describe('Health Check API', () => {
   });
 
   it('should return unhealthy status when database connection fails', async () => {
-    const { default: connectDB } = await import('@/lib/mongodb');
-    vi.mocked(connectDB).mockRejectedValue(new Error('Connection failed'));
+    const { pingDatabase } = await import('@/lib/data/install-reset');
+    vi.mocked(pingDatabase).mockRejectedValueOnce(new Error('Connection failed'));
 
     const response = await GET(monitoringRequest());
     const data = await response.json();

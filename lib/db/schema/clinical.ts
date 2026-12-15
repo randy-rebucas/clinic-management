@@ -6,6 +6,7 @@ import {
   doublePrecision,
   index,
   integer,
+  json,
   jsonb,
   pgTable,
   primaryKey,
@@ -17,8 +18,8 @@ import {
 import { idPk, idRef } from '../ids';
 import { timestamps } from './core';
 import { tenants, users } from './tenancy';
-import type { IVital, IPhysicalExam, ISOAPNotes } from '@/models/Visit';
-import type { ClinicalAbstract } from '@/models/DocumentRequest';
+import type { IVital, IPhysicalExam, ISOAPNotes } from '@/lib/domain/Visit';
+import type { ClinicalAbstract } from '@/lib/domain/DocumentRequest';
 import type { TemplateMedication, TemplateVisitContent } from '@/lib/clinical-templates';
 import { invoices } from './billing';
 import { medicines } from './inventory';
@@ -129,7 +130,9 @@ export const appointments = pgTable(
       .where(
         sql`${t.status} in ('pending', 'scheduled', 'confirmed', 'rescheduled') and ${t.doctorId} is not null and ${t.appointmentDate} is not null and ${t.appointmentTime} is not null and ${t.isWalkIn} = false`
       ),
-    index('appointments_tenant_date_time_idx').on(t.tenantId, t.appointmentDate, t.appointmentTime),
+    // NULLS FIRST: the staff list sorts undated appointments first (as Mongo did); a backward scan
+    // also serves `desc nulls last`.
+    index('appointments_tenant_date_time_idx').on(t.tenantId, t.appointmentDate.asc().nullsFirst(), t.appointmentTime.asc().nullsFirst()),
     index('appointments_tenant_doctor_date_idx').on(t.tenantId, t.doctorId, t.appointmentDate),
     index('appointments_tenant_provider_scheduled_idx').on(t.tenantId, t.providerId, t.scheduledAt),
     index('appointments_tenant_patient_date_idx').on(t.tenantId, t.patientId, t.appointmentDate.desc()),
@@ -583,7 +586,8 @@ export const labResults = pgTable(
     thirdPartyReceivedAt: timestamp('third_party_received_at', { withTimezone: true }),
     thirdPartyErrorMessage: text('third_party_error_message'),
     // results
-    results: jsonb('results').$type<Record<string, unknown>>(),
+    // json, not jsonb: jsonb reorders the keys, and the lab's order is how the values are shown.
+    results: json('results').$type<Record<string, unknown>>(),
     resultDate: timestamp('result_date', { withTimezone: true }),
     interpretation: text('interpretation'),
     referenceRanges: jsonb('reference_ranges').$type<Record<string, unknown>>(),

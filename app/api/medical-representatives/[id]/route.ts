@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import { MedicalRepresentative, User } from '@/models';
+import { getClinicRep, removeRepFromClinic, repEmailTaken, setRepUserStatus, updateRep, userEmailTaken } from '@/lib/data/reps';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { revokeUserSessions } from '@/app/lib/dal';
 import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zEmail } from '@/lib/api/validate';
-import { HIDDEN_REP_FIELDS, REP_ACCOUNT_ERROR, refusedRepChanges, repForClinic } from '../_lib/shared-rep';
+import { REP_ACCOUNT_ERROR, refusedRepChanges, repForClinic } from '../_lib/shared-rep';
 
 const companyField = z.union([
   z.string().trim().max(200),
@@ -62,18 +61,13 @@ export async function GET(
     const ctx = await requireTenantSession();
     if (isTenantSessionError(ctx)) return ctx;
 
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return invalidId();
 
-    const representative = await MedicalRepresentative.findOne({ _id: id, tenantIds: ctx.tenantObjectId })
-      .select(HIDDEN_REP_FIELDS)
-      .populate('userId', 'name email status')
-      .lean<Record<string, unknown> | null>();
-
+    const representative = await getClinicRep(ctx.tenantId, id);
     if (!representative) return repNotFound();
 
-    return NextResponse.json({ success: true, data: repForClinic(representative, ctx.tenantObjectId) });
+    return NextResponse.json({ success: true, data: repForClinic(representative, ctx.tenantId) });
   } catch (error: any) {
     console.error('Error fetching medical representative:', error);
     return NextResponse.json({ success: false, error: 'Failed to fetch medical representative' }, { status: 500 });
@@ -88,13 +82,12 @@ export async function PUT(
   try {
     const ctx = await requireTenantSession();
     if (isTenantSessionError(ctx)) return ctx;
-    const { session, tenantObjectId, tenantId } = ctx;
+    const { session, tenantId } = ctx;
 
     if (!isAdmin(session)) {
       return refuseAccess(session, 'Admin access required', 'medical-representatives', 'write');
     }
 
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return invalidId();
 
@@ -102,8 +95,9 @@ export async function PUT(
     if (isValidationError(parsed)) return parsed;
     const { firstName, lastName, email, phone, company, territory, products, notes, status, availability } = parsed.data;
 
-    const representative = await MedicalRepresentative.findOne({ _id: id, tenantIds: tenantObjectId });
+    const representative = await getClinicRep(tenantId, id);
     if (!representative) return repNotFound();
+    const userId: string | null = representative.userId?._id ?? null;
 
     // Status, the login email and the rep's details belong to their account, not to this clinic: a
     // change could reach other clinics, or take over or end a sign-in the rep paid for.
@@ -123,30 +117,29 @@ export async function PUT(
     }
 
     if (email && email !== representative.email) {
-      const emailTaken = await User.exists({ email, _id: { $ne: representative.userId } });
-      if (emailTaken || (await MedicalRepresentative.exists({ email, _id: { $ne: representative._id } }))) {
+      if ((await userEmailTaken(email, userId)) || (await repEmailTaken(email, representative._id))) {
         return NextResponse.json({ success: false, error: 'A user with this email already exists' }, { status: 400 });
       }
-      representative.email = email;
     }
 
-    if (firstName) representative.firstName = firstName;
-    if (lastName) representative.lastName = lastName;
-    if (phone) representative.phone = phone;
-    if (company !== undefined) representative.company = company;
-    if (territory !== undefined) representative.territory = territory;
-    if (products) representative.products = products;
-    if (notes !== undefined) representative.notes = notes;
-    if (status) representative.status = status;
-    if (availability) representative.availability = availability;
+    // `notes` was never a field of the rep model, so it was always dropped.
+    await updateRep(representative._id, {
+      email: email && email !== representative.email ? email : undefined,
+      firstName: firstName || undefined,
+      lastName: lastName || undefined,
+      phone: phone || undefined,
+      company,
+      territory,
+      products: products || undefined,
+      status: status || undefined,
+      // The model defaulted isAvailable to true.
+      availability: availability?.map((a) => ({ ...a, isAvailable: a.isAvailable ?? true })),
+    });
+    const updated = await getClinicRep(tenantId, representative._id);
 
-    await representative.save();
-    await representative.populate('userId', 'name email status');
-
-    if (status && representative.userId) {
+    if (status && userId) {
       const userStatus = status === 'active' ? 'active' : 'inactive';
-      const userId = (representative.userId as any)?._id ?? representative.userId;
-      await User.updateOne({ _id: userId }, { $set: { status: userStatus } });
+      await setRepUserStatus(userId, userStatus);
       if (userStatus === 'inactive') {
         await revokeSessionsFor(userId);
       }
@@ -154,14 +147,11 @@ export async function PUT(
 
     return NextResponse.json({
       success: true,
-      data: repForClinic(representative.toObject(), tenantObjectId),
+      data: updated ? repForClinic(updated, tenantId) : null,
       message: 'Medical representative updated successfully',
     });
   } catch (error: any) {
     console.error('Error updating medical representative:', error);
-    if (error.name === 'ValidationError') {
-      return NextResponse.json({ success: false, error: 'Invalid medical representative data' }, { status: 400 });
-    }
     return NextResponse.json({ success: false, error: 'Failed to update medical representative' }, { status: 500 });
   }
 }
@@ -174,34 +164,21 @@ export async function DELETE(
   try {
     const ctx = await requireTenantSession();
     if (isTenantSessionError(ctx)) return ctx;
-    const { session, tenantObjectId } = ctx;
+    const { session, tenantId } = ctx;
 
     if (!isAdmin(session)) {
       return refuseAccess(session, 'Admin access required', 'medical-representatives', 'write');
     }
 
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return invalidId();
 
-    // Remove the rep from this clinic only; the rep account itself is shared across clinics.
-    const representative = await MedicalRepresentative.findOneAndUpdate(
-      { _id: id, tenantIds: tenantObjectId },
-      { $pull: { tenantIds: tenantObjectId } },
-      { new: true }
-    );
-    if (!representative) return repNotFound();
-
-    // A rep who paid keeps their account after their last clinic lets them go. Only a profile a
-    // clinic set up that was never activated ends with the link.
-    if (!representative.isActivated && !representative.tenantIds?.length) {
-      representative.status = 'inactive';
-      await representative.save();
-      if (representative.userId) {
-        await User.updateOne({ _id: representative.userId }, { $set: { status: 'inactive' } });
-        await revokeSessionsFor(representative.userId);
-      }
-    }
+    // Remove the rep from this clinic only; the rep account itself is shared across clinics. A rep
+    // who paid keeps their account after their last clinic lets them go. Only a profile a clinic
+    // set up that was never activated ends with the link.
+    const removed = await removeRepFromClinic(tenantId, id);
+    if (!removed) return repNotFound();
+    if (removed.deactivatedUserId) await revokeSessionsFor(removed.deactivatedUserId);
 
     return NextResponse.json({
       success: true,

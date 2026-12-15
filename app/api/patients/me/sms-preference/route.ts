@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { getSignInPatient } from '@/lib/data/patient-auth';
+import { isHexId } from '@/lib/db/ids';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { maskPhone, normalizePhone } from '@/lib/phone';
@@ -10,8 +10,8 @@ import { getSmsPreference, setSmsPreference } from '@/lib/sms-preferences';
 const schema = z.object({ textsEnabled: z.boolean() });
 
 async function ownPhone(patientId: string): Promise<string | null> {
-  await connectDB();
-  const patient = await Patient.findById(patientId).select('phone').lean<{ phone?: string } | null>();
+  const id = String(patientId).toLowerCase();
+  const patient = isHexId(id) ? await getSignInPatient(id) : null;
   return patient?.phone ? normalizePhone(patient.phone) : null;
 }
 

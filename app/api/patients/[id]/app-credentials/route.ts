@@ -5,6 +5,7 @@ import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import logger from '@/lib/logger';
 import { emailUsedForLoginByOtherPatient, revokeAllPatientAccess } from '../../auth/shared';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * GET /api/patients/[id]/app-credentials
@@ -92,7 +93,7 @@ export async function POST(
 
     let body: { email?: string; password?: string };
     try {
-      body = await request.json();
+      body = await readJson(request);
     } catch {
       return NextResponse.json(
         { success: false, error: 'Invalid request format' },

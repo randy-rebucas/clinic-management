@@ -1,26 +1,20 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
-import Appointment from '@/models/Appointment';
-import Prescription from '@/models/Prescription';
-import LabResult from '@/models/LabResult';
-import Invoice from '@/models/Invoice';
-import Doctor from '@/models/Doctor';
-import User from '@/models/User';
+import { patientPrescriptionCounts, patientPrescriptions } from '@/lib/data/prescriptions';
+import { labFields, patientLabCounts, patientLabs } from '@/lib/data/lab-results';
+import { patientBillingSummary } from '@/lib/data/invoices';
 import { getPermissionChecker, refuseAccess } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { dayRangeInTz } from '@/lib/tz';
 import { logDataAccess } from '@/lib/audit';
-import { ownAttachments } from '@/lib/patient-attachments';
+import { getClinicPatient } from '@/lib/data/patients';
+import { patientAppointmentsSummary } from '@/lib/data/appointments';
+import { countPatientVisits, patientVisits, pickFields, populateVisits } from '@/lib/data/visits';
 
 /** Newest items per module shown on the patient page; totals are counted in full. */
 const RECENT = 25;
 /** Earlier visits feeding the vital-sign trends. */
 const VITALS_HISTORY = 12;
-const ACTIVE_APPOINTMENT = ['pending', 'scheduled', 'confirmed', 'rescheduled'];
 
 /**
  * One patient's record for the patient page: the demographics (file contents left out), and per
@@ -38,16 +32,14 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   }
 
   try {
-    await connectDB();
-    void [Doctor, User];
     const { id } = await params;
     if (!isValidId(id)) return notFound('Patient');
-    const pid = new Types.ObjectId(id);
 
-    const patient = (await Patient.findOne(patientTenantFilter(tenantId, { _id: pid }), { 'attachments.url': 0 }).lean()) as Record<string, unknown> | null;
+    // Only this clinic's files, without their contents.
+    const patient = (await getClinicPatient(tenantId, id)) as Record<string, unknown> | null;
     if (!patient) return notFound('Patient');
 
-    const attachments = ownAttachments(patient.attachments as { _id: unknown; tenantId?: unknown; filename?: string; contentType?: string; size?: number; uploadDate?: Date; notes?: string; url?: string }[] | undefined, tenantId).map((a) => ({
+    const attachments = ((patient.attachments ?? []) as { _id: unknown; filename?: string; contentType?: string; size?: number; uploadDate?: Date; notes?: string }[]).map((a) => ({
       _id: String(a._id),
       filename: a.filename,
       contentType: a.contentType,
@@ -60,96 +52,45 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 
     const tz = await getTenantTimezone(tenantId);
     const { start: todayStart } = dayRangeInTz(new Date(), tz);
-    const mine = (extra: Record<string, unknown> = {}) => tenantFilter(tenantId, { patient: pid, ...extra });
 
     const [visits, appointments, prescriptions, labs, billing] = await Promise.all([
       can('visits', 'read')
         ? Promise.all([
-            Visit.find(mine())
-              .sort({ date: -1 })
-              .limit(RECENT)
-              .select('visitCode date visitType chiefComplaint diagnoses status provider')
-              .populate('provider', 'name')
-              .lean(),
-            Visit.countDocuments(mine()),
-            Visit.find(mine({ status: { $nin: ['cancelled', 'draft'] }, vitals: { $exists: true } }))
-              .sort({ date: -1 })
-              .limit(VITALS_HISTORY)
-              .select('visitCode date vitals')
-              .lean(),
+            patientVisits(tenantId, id, { limit: RECENT })
+              .then((rows) => populateVisits(tenantId, rows.map((v) => pickFields(v, ['visitCode', 'date', 'visitType', 'chiefComplaint', 'diagnoses', 'status', 'provider'])), { providerFields: ['name'] })),
+            countPatientVisits(tenantId, id),
+            patientVisits(tenantId, id, { statusNotIn: ['cancelled', 'draft'], withVitals: true, limit: VITALS_HISTORY })
+              .then((rows) => rows.map((v) => pickFields(v, ['visitCode', 'date', 'vitals']))),
           ]).then(([items, total, vitals]) => ({ items, total, vitals: [...vitals].reverse() }))
         : null,
       can('appointments', 'read')
-        ? Promise.all([
-            Appointment.find(mine())
-              .sort({ appointmentDate: -1, appointmentTime: -1 })
-              .limit(RECENT)
-              .select('appointmentCode appointmentDate appointmentTime status reason doctor isWalkIn')
-              .populate({ path: 'doctor', select: 'firstName lastName', match: { tenantId: new Types.ObjectId(tenantId) } })
-              .lean(),
-            Appointment.countDocuments(mine()),
-            Appointment.findOne(mine({ status: { $in: ACTIVE_APPOINTMENT }, appointmentDate: { $gte: todayStart } }))
-              .sort({ appointmentDate: 1, appointmentTime: 1 })
-              .select('appointmentCode appointmentDate appointmentTime status reason doctor')
-              .populate({ path: 'doctor', select: 'firstName lastName', match: { tenantId: new Types.ObjectId(tenantId) } })
-              .lean(),
-          ]).then(([items, total, next]) => ({ items, total, next }))
+        ? patientAppointmentsSummary(tenantId, id, { recent: RECENT, from: todayStart })
         : null,
       can('prescriptions', 'read')
         ? Promise.all([
-            Prescription.find(mine())
-              .sort({ issuedAt: -1 })
-              .limit(RECENT)
-              .select('prescriptionCode issuedAt status medications.name visit')
-              .lean(),
-            Prescription.countDocuments(mine()),
-            Prescription.countDocuments(mine({ status: { $in: ['active', 'partially-dispensed'] } })),
-          ]).then(([items, total, waiting]) => ({ items, total, waiting }))
+            patientPrescriptions(tenantId, id, { limit: RECENT }).then((rows) =>
+              rows.map((rx) => ({
+                _id: rx._id,
+                prescriptionCode: rx.prescriptionCode,
+                issuedAt: rx.issuedAt,
+                status: rx.status,
+                medications: rx.medications.map((m) => ({ name: m.name })),
+                ...(rx.visit ? { visit: rx.visit } : {}),
+              }))
+            ),
+            patientPrescriptionCounts(tenantId, id),
+          ]).then(([items, counts]) => ({ items, total: counts.total, waiting: counts.waiting }))
         : null,
       can('lab-results', 'read')
         ? Promise.all([
-            LabResult.find(mine())
-              .sort({ orderDate: -1 })
-              .limit(RECENT)
-              .select('requestCode orderDate resultDate status request.testType request.urgency')
-              .lean(),
-            LabResult.countDocuments(mine()),
-            LabResult.countDocuments(mine({ status: { $in: ['ordered', 'in-progress'] } })),
-            LabResult.countDocuments(mine({ status: 'completed' })),
-          ]).then(([items, total, atLab, toReview]) => ({ items, total, atLab, toReview }))
+            patientLabs(tenantId, id, { limit: RECENT }).then((rows) =>
+              rows.map((l) => labFields(l, ['requestCode', 'orderDate', 'resultDate', 'status'], ['testType', 'urgency']))
+            ),
+            patientLabCounts(tenantId, id),
+          ]).then(([items, counts]) => ({ items, ...counts }))
         : null,
       can('invoices', 'read')
-        ? Promise.all([
-            Invoice.find(mine()).sort({ createdAt: -1 }).limit(RECENT).select('invoiceNumber createdAt status total totalPaid outstandingBalance').lean(),
-            Invoice.aggregate<{ _id: null; count: number; billed: number; paid: number; outstanding: number; unpaid: number }>([
-              { $match: mine() },
-              {
-                $group: {
-                  _id: null,
-                  count: { $sum: 1 },
-                  billed: { $sum: { $cond: [{ $eq: ['$status', 'refunded'] }, 0, { $ifNull: ['$total', 0] }] } },
-                  paid: { $sum: { $ifNull: ['$totalPaid', 0] } },
-                  outstanding: {
-                    $sum: {
-                      $cond: [
-                        { $in: ['$status', ['unpaid', 'partial']] },
-                        { $ifNull: ['$outstandingBalance', { $subtract: [{ $ifNull: ['$total', 0] }, { $ifNull: ['$totalPaid', 0] }] }] },
-                        0,
-                      ],
-                    },
-                  },
-                  unpaid: { $sum: { $cond: [{ $in: ['$status', ['unpaid', 'partial']] }, 1, 0] } },
-                },
-              },
-            ]),
-          ]).then(([items, [sum]]) => ({
-            items,
-            total: sum?.count ?? 0,
-            billed: sum?.billed ?? 0,
-            paid: sum?.paid ?? 0,
-            outstanding: Math.max(0, sum?.outstanding ?? 0),
-            unpaidCount: sum?.unpaid ?? 0,
-          }))
+        ? patientBillingSummary(tenantId, id, RECENT)
         : null,
     ]);
 

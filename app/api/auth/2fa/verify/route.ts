@@ -4,6 +4,7 @@ import { verifySession } from '@/app/lib/dal';
 import { unauthorizedResponse } from '@/app/lib/auth-helpers';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { confirmPendingTotp, verifyUserTotp } from '../totp';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * POST /api/auth/2fa/verify
@@ -26,7 +27,7 @@ export async function POST(request: NextRequest) {
   try {
     let token: unknown;
     try {
-      ({ token } = await request.json());
+      ({ token } = await readJson(request));
     } catch {
       token = undefined;
     }

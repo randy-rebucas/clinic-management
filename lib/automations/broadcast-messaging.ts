@@ -1,14 +1,12 @@
 // Broadcast Messaging Automation
 // Sends messages to patient groups
 
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
+import { broadcastRecipients, type BroadcastTarget } from '@/lib/data/automations';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
-import { Types } from 'mongoose';
 import { automationEnabled, errorMessage } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface BroadcastMessageOptions {
   message: string;
@@ -21,7 +19,7 @@ export interface BroadcastMessageOptions {
     daysSinceLastVisit?: number;
     patientIds?: string[];
   };
-  tenantId?: string | Types.ObjectId;
+  tenantId?: string | IdLike;
   sendSMS?: boolean;
   sendEmail?: boolean;
   sendNotification?: boolean;
@@ -39,65 +37,46 @@ export async function sendBroadcastMessage(options: BroadcastMessageOptions): Pr
   errors: Array<{ patientId: string; error: string }>;
 }> {
   try {
-    await connectDB();
-
     if (!options.tenantId) {
       return { success: false, sent: 0, failed: 0, errors: [{ patientId: 'unknown', error: 'Tenant is required' }] };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
+    const tenantId = String(options.tenantId).toLowerCase();
 
-    const settings = await getSettings(tenantId.toString());
+    const settings = await getSettings(tenantId);
     if (!automationEnabled(settings, 'autoBroadcastMessaging')) {
       return { success: true, sent: 0, failed: 0, errors: [] };
     }
 
-    const query: any = {
-      tenantIds: tenantId,
-      active: { $ne: false },
-    };
-
     const targetGroup = options.targetGroup || { type: 'all' };
+    let target: BroadcastTarget = { type: 'all' };
 
     if (targetGroup.type === 'ageRange') {
       const now = new Date();
-      if (targetGroup.maxAge) {
-        const minDate = new Date(now.getFullYear() - targetGroup.maxAge - 1, now.getMonth(), now.getDate());
-        query.dateOfBirth = { ...query.dateOfBirth, $gte: minDate };
-      }
-      if (targetGroup.minAge) {
-        const maxDate = new Date(now.getFullYear() - targetGroup.minAge, now.getMonth(), now.getDate());
-        query.dateOfBirth = { ...query.dateOfBirth, $lte: maxDate };
-      }
+      target = {
+        type: 'ageRange',
+        bornFrom: targetGroup.maxAge ? new Date(now.getFullYear() - targetGroup.maxAge - 1, now.getMonth(), now.getDate()) : undefined,
+        bornUntil: targetGroup.minAge ? new Date(now.getFullYear() - targetGroup.minAge, now.getMonth(), now.getDate()) : undefined,
+      };
     } else if (targetGroup.type === 'condition') {
       if (!targetGroup.condition) {
         return { success: false, sent: 0, failed: 0, errors: [{ patientId: 'unknown', error: 'condition is required' }] };
       }
-      // The caller (app/api/broadcast) validates and regex-escapes `condition`; escaping again would break matches.
-      const re = new RegExp(String(targetGroup.condition).slice(0, 200), 'i');
-      query.$or = [{ 'preExistingConditions.condition': re }, { medicalHistory: re }];
+      // Matched as plain text, case-insensitively, in a listed condition or the medical history.
+      target = { type: 'condition', condition: String(targetGroup.condition) };
     } else if (targetGroup.type === 'lastVisit') {
       if (!targetGroup.daysSinceLastVisit) {
         return { success: false, sent: 0, failed: 0, errors: [{ patientId: 'unknown', error: 'daysSinceLastVisit is required' }] };
       }
-      const cutoffDate = new Date(Date.now() - targetGroup.daysSinceLastVisit * 24 * 60 * 60 * 1000);
-      const [visitedBefore, recentlyVisited] = await Promise.all([
-        Visit.distinct('patient', { tenantId, date: { $lt: cutoffDate } }),
-        Visit.distinct('patient', { tenantId, date: { $gte: cutoffDate } }),
-      ]);
-      const recent = new Set(recentlyVisited.map(String));
-      query._id = { $in: visitedBefore.filter((id: unknown) => !recent.has(String(id))) };
+      target = { type: 'lastVisit', cutoff: new Date(Date.now() - targetGroup.daysSinceLastVisit * 24 * 60 * 60 * 1000) };
     } else if (targetGroup.type === 'custom') {
-      const ids = (targetGroup.patientIds || []).filter((id) => Types.ObjectId.isValid(id));
+      const ids = (targetGroup.patientIds || []).filter((id) => /^[0-9a-f]{24}$/i.test(id));
       if (ids.length === 0) {
         return { success: false, sent: 0, failed: 0, errors: [{ patientId: 'unknown', error: 'patientIds required' }] };
       }
-      query._id = { $in: ids.map((id) => new Types.ObjectId(id)) };
+      target = { type: 'custom', patientIds: ids };
     }
 
-    const patients = await Patient.find(query)
-      .select('_id firstName lastName phone email')
-      .limit(MAX_RECIPIENTS)
-      .lean();
+    const patients = await broadcastRecipients(tenantId, target, MAX_RECIPIENTS);
 
     let sent = 0;
     let failed = 0;

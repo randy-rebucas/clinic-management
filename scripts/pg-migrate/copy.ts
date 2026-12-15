@@ -9,12 +9,14 @@
  * The Postgres schema must already be migrated (pnpm db:migrate).
  *
  * How it loads:
- * 1. Foreign keys on the target tables are dropped (definitions kept), so collections can load
- *    in any order and cross-references (users <-> doctors) don't matter.
+ * 1. Foreign keys on the target tables are dropped, so collections can load in any order and
+ *    cross-references (users <-> doctors) don't matter. Their definitions are saved in
+ *    copy_state.dropped_fks in the same transaction, so a run that dies midway loses nothing: the
+ *    next run picks them up and puts them back.
  * 2. Each collection is streamed with a cursor, transformed, and inserted in batches. A batch that
- *    fails is retried row by row; rows Postgres refuses (bad enum, NOT NULL, check) go to
- *    backups/pg-migrate-rejects/<table>.jsonl with the error. Documents a transform rejects go
- *    to <collection>.jsonl.
+ *    fails on its data is retried row by row; rows Postgres refuses (bad enum, NOT NULL, check) go
+ *    to backups/pg-migrate-rejects/<table>.jsonl with the error. Documents a transform rejects go
+ *    to <collection>.jsonl. Any other failure (a lost connection) stops the copy: run it again.
  * 3. Foreign keys are re-added. One that fails because of orphaned references is re-added
  *    NOT VALID (new writes are still checked) and its orphan count is reported, for a decision.
  */
@@ -57,18 +59,49 @@ async function foreignKeys(tables: string[]): Promise<Fk[]> {
   return [...rows];
 }
 
+/**
+ * Drop the foreign keys and empty the tables, all or nothing. Returns every key to put back:
+ * these, plus any an interrupted run dropped and never restored.
+ */
+async function dropKeysAndTruncate(tables: string[]): Promise<Fk[]> {
+  const live = await foreignKeys(tables);
+  return getDb().transaction(async (tx) => {
+    await tx.execute(sql`CREATE SCHEMA IF NOT EXISTS copy_state`);
+    await tx.execute(sql`CREATE TABLE IF NOT EXISTS copy_state.dropped_fks (tbl text, name text, def text, PRIMARY KEY (tbl, name))`);
+    for (const fk of live) {
+      await tx.execute(sql`
+        INSERT INTO copy_state.dropped_fks VALUES (${fk.table}, ${fk.name}, ${fk.def})
+        ON CONFLICT (tbl, name) DO UPDATE SET def = excluded.def`);
+      await tx.execute(sql.raw(`ALTER TABLE ${fk.table} DROP CONSTRAINT "${fk.name}"`));
+    }
+    await tx.execute(sql.raw(`TRUNCATE ${tables.map((n) => `"${n}"`).join(', ')}`));
+    const saved = await tx.execute<Fk>(sql`SELECT tbl AS table, name, def FROM copy_state.dropped_fks ORDER BY tbl, name`);
+    if (saved.length > live.length) {
+      console.log(`Restoring ${saved.length - live.length} foreign keys left dropped by an interrupted copy.`);
+    }
+    return [...saved];
+  });
+}
+
+/** Postgres refused the row itself (bad value, constraint), as opposed to the connection failing. */
+function isDataError(err: any): boolean {
+  return /^2[23][0-9A-Z]{3}$/.test(String(err?.cause?.code ?? err?.code ?? ''));
+}
+
 async function insertRows(table: PgTable, rows: Record<string, unknown>[], counts: Map<string, number>) {
   const name = getTableName(table);
   const db = getDb();
   try {
     await db.insert(table).values(rows as any);
     counts.set(name, (counts.get(name) ?? 0) + rows.length);
-  } catch {
+  } catch (batchErr) {
+    if (!isDataError(batchErr)) throw batchErr;
     for (const row of rows) {
       try {
         await db.insert(table).values(row as any);
         counts.set(name, (counts.get(name) ?? 0) + 1);
       } catch (err: any) {
+        if (!isDataError(err)) throw err;
         reject(name, { error: err?.cause?.message ?? err?.message, row });
         counts.set(`${name} (rejected)`, (counts.get(`${name} (rejected)`) ?? 0) + 1);
       }
@@ -117,6 +150,8 @@ async function copyCollection(t: Transform, counts: Map<string, number>) {
 }
 
 async function main() {
+  // Bulk work: lift the database's 30s statement timeout for this process (direct endpoint only).
+  process.env.PG_STATEMENT_TIMEOUT ??= '0';
   const mongoUri = process.env.MONGODB_URI;
   if (!mongoUri || !process.env.DATABASE_URL) throw new Error('MONGODB_URI and DATABASE_URL must both be set.');
 
@@ -132,14 +167,12 @@ async function main() {
   let fks: Fk[] = [];
   if (!DRY) {
     // FKs pointing *into* the selected tables matter too (TRUNCATE ... CASCADE would empty them).
-    fks = await foreignKeys(tableNames);
-    for (const fk of fks) await db.execute(sql.raw(`ALTER TABLE ${fk.table} DROP CONSTRAINT "${fk.name}"`));
-    await db.execute(sql.raw(`TRUNCATE ${tableNames.map((n) => `"${n}"`).join(', ')}`));
+    fks = await dropKeysAndTruncate(tableNames);
   }
 
   const counts = new Map<string, number>();
   const started = Date.now();
-  for (const t of selected) await t.prepare?.(mongoose.connection.db as any);
+  for (const t of selected) await t.prepare?.(mongoose.connection.db!);
   for (const t of selected) await copyCollection(t, counts);
 
   const orphanFks: string[] = [];
@@ -148,11 +181,14 @@ async function main() {
     fk.def = fk.def.replace(/\s+NOT VALID$/, '');
     try {
       await db.execute(sql.raw(`ALTER TABLE ${fk.table} ADD CONSTRAINT "${fk.name}" ${fk.def}`));
-    } catch {
+    } catch (err: any) {
+      if (!isDataError(err)) throw err; // only a foreign key violation (23503) means orphans
       await db.execute(sql.raw(`ALTER TABLE ${fk.table} ADD CONSTRAINT "${fk.name}" ${fk.def} NOT VALID`));
       orphanFks.push(`${fk.table}.${fk.name}`);
     }
+    await db.execute(sql`DELETE FROM copy_state.dropped_fks WHERE tbl = ${fk.table} AND name = ${fk.name}`);
   }
+  if (!DRY) await db.execute(sql`DROP SCHEMA copy_state CASCADE`);
 
   console.log(`\nRows written (${((Date.now() - started) / 1000).toFixed(1)}s):`);
   for (const [name, n] of [...counts].sort()) console.log(`  ${name.padEnd(48)} ${n}`);

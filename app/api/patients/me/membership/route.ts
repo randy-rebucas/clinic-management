@@ -1,41 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import { recordPatientRefused } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Membership from '@/models/Membership';
-import Tenant from '@/models/Tenant';
+import { patientMembershipCards } from '@/lib/data/patient-app-account';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
-import { TIER, benefitLabel, billingDiscount, membershipState, type MembershipTier } from '@/lib/memberships';
+import { TIER, benefitLabel, billingDiscount, membershipState } from '@/lib/memberships';
 import { scopedTenantIds } from '../_lib/patient-scope';
 import { linkedRecords } from '../_lib/linked-records';
+import { activeSessionPatient } from '../_lib/owned-record';
 
 /** Points history shown per card, newest first. */
 const HISTORY_LIMIT = 10;
-
-/** What a patient sees of their membership (the transactions are trimmed to safe fields below). */
-const MEMBERSHIP_FIELDS = Object.fromEntries(
-  'tenantId membershipNumber tier status points totalPointsEarned totalPointsRedeemed joinDate expiryDate discountPercentage benefits'
-    .split(' ')
-    .map((f) => [f, 1])
-);
-
-type MembershipRow = {
-  _id: Types.ObjectId;
-  tenantId?: Types.ObjectId;
-  membershipNumber: string;
-  tier: MembershipTier;
-  status: string;
-  points?: number;
-  totalPointsEarned?: number;
-  totalPointsRedeemed?: number;
-  joinDate?: Date;
-  expiryDate?: Date;
-  discountPercentage?: number;
-  benefits?: string[];
-  transactions?: Array<{ type: string; points: number; description: string; createdAt?: Date }>;
-};
 
 /**
  * The change to the balance: stored earn/redeem/expire amounts are positive (the type says which
@@ -63,43 +36,25 @@ export async function GET(request: NextRequest) {
   if (!session) return patientAuthError(request);
 
   try {
-    await connectDB();
+    const patient = await activeSessionPatient(request, session);
+    if (patient instanceof NextResponse) return patient;
 
-    const patient = await Patient.findById(session.patientId).select('active email tenantIds accountId').lean();
-    if (!patient) {
-      return NextResponse.json({ success: false, error: 'Patient not found.' }, { status: 404 });
-    }
-    if ((patient as any).active === false) {
-      await recordPatientRefused(patient as any, request, 'access');
-      return NextResponse.json({ success: false, error: 'Account is inactive.' }, { status: 403 });
-    }
-
-    const linked = await linkedRecords(patient as any);
+    const linked = await linkedRecords(patient);
     // Memberships are per clinic, so only clinics the patient is registered at count.
-    const scope = (scopedTenantIds(linked.tenantIds, session) ?? []).map((id) => new Types.ObjectId(String(id)));
+    const scope = scopedTenantIds(linked.tenantIds, session) ?? [];
     if (!scope.length) return NextResponse.json({ success: true, data: [] });
 
-    const [memberships, tenants] = await Promise.all([
-      Membership.find({ patient: { $in: linked.patientIds }, tenantId: { $in: scope } })
-        .select({ ...MEMBERSHIP_FIELDS, transactions: { $slice: -HISTORY_LIMIT } })
-        .lean<MembershipRow[]>(),
-      Tenant.find({ _id: { $in: scope }, status: { $ne: 'inactive' } })
-        .select('name displayName')
-        .lean<{ _id: Types.ObjectId; name?: string; displayName?: string }[]>(),
-    ]);
-
-    const clinicName = new Map(tenants.map((t) => [String(t._id), t.displayName || t.name || '']));
+    // A clinic that has closed its account no longer shows (left out by the read).
+    const memberships = await patientMembershipCards(linked.patientIds, scope, HISTORY_LIMIT);
     const now = Date.now();
 
     const data = memberships
-      // A clinic that has closed its account no longer shows.
-      .filter((m) => clinicName.has(String(m.tenantId)))
       .map((m) => {
         const discount = billingDiscount(m, now);
         return {
           id: String(m._id),
           tenantId: String(m.tenantId),
-          clinicName: clinicName.get(String(m.tenantId)) || null,
+          clinicName: m.clinicName || null,
           membershipNumber: m.membershipNumber,
           tier: m.tier,
           tierLabel: TIER[m.tier]?.label ?? m.tier,

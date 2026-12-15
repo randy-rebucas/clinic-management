@@ -3,9 +3,8 @@ import { createHmac } from 'crypto';
 import { NextRequest } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/platform-config', () => ({ getPlatformPaymongoKeys: vi.fn(), isPlatformPaymongoReady: vi.fn() }));
-vi.mock('@/models/PaymentAccount', () => ({ default: { updateOne: vi.fn() } }));
+vi.mock('@/lib/data/payment-accounts', () => ({ touchWebhook: vi.fn() }));
 vi.mock('@/lib/payments/accounts', () => ({ loadCredentials: vi.fn(async () => ({ secretKey: 'sk_test_1', webhookSecret: 'whsk_right' })) }));
 const applyAccountEvent = vi.fn(async () => ({ ok: true, detail: 'payment recorded' }));
 const accountForWebhook = vi.fn();

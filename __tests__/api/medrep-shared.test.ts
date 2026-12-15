@@ -2,10 +2,13 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models', () => ({
-  MedicalRepresentative: { findOne: vi.fn(), findOneAndUpdate: vi.fn(), exists: vi.fn() },
-  User: { updateOne: vi.fn(), exists: vi.fn() },
+vi.mock('@/lib/data/reps', () => ({
+  getClinicRep: vi.fn(),
+  updateRep: vi.fn(),
+  setRepUserStatus: vi.fn(),
+  userEmailTaken: vi.fn(async () => false),
+  repEmailTaken: vi.fn(async () => false),
+  removeRepFromClinic: vi.fn(),
 }));
 vi.mock('@/app/lib/auth-helpers', () => ({ isAdmin: () => true, refuseAccess: vi.fn() }));
 vi.mock('@/app/lib/dal', () => ({ revokeUserSessions: vi.fn() }));
@@ -15,23 +18,22 @@ vi.mock('@/lib/api/tenant-session', () => ({
   isValidId: () => true,
 }));
 
-import { Types } from 'mongoose';
-import { MedicalRepresentative, User } from '@/models';
+import { getClinicRep, removeRepFromClinic, setRepUserStatus, updateRep, type RepDoc } from '@/lib/data/reps';
 import { revokeUserSessions } from '@/app/lib/dal';
 import { requireTenantSession } from '@/lib/api/tenant-session';
 import { DELETE, GET, PUT } from '@/app/api/medical-representatives/[id]/route';
 import { changedRepDetails, hideOtherClinicsNotes } from '@/app/api/medical-representatives/_lib/shared-rep';
 
-const CLINIC_A = new Types.ObjectId();
-const CLINIC_B = new Types.ObjectId();
-const REP = String(new Types.ObjectId());
-const USER = new Types.ObjectId();
+const CLINIC_A = '64b000000000000000000c0a';
+const CLINIC_B = '64b000000000000000000c0b';
+const REP = '64b000000000000000000a01';
+const USER = '64b000000000000000000b01';
 
 function storedRep(overrides: Record<string, unknown> = {}) {
   const rep: any = {
     _id: REP,
     tenantIds: [CLINIC_A, CLINIC_B],
-    userId: USER,
+    userId: { _id: USER, name: 'Ana Cruz', email: 'rep@example.com', status: 'active' },
     email: 'rep@example.com',
     firstName: 'Ana',
     lastName: 'Cruz',
@@ -44,15 +46,21 @@ function storedRep(overrides: Record<string, unknown> = {}) {
     isActivated: true,
     paymentStatus: 'completed',
     availability: [],
-    save: vi.fn(),
-    populate: vi.fn(),
-    toObject() {
-      const { save: _s, populate: _p, toObject: _t, ...plain } = rep;
-      return { ...plain };
-    },
     ...overrides,
   };
   return rep;
+}
+
+/** The clinic's rep as stored; after a save, the same rep with the saved changes. */
+function stored(rep: Record<string, any>) {
+  vi.mocked(getClinicRep).mockReset();
+  vi.mocked(getClinicRep)
+    .mockResolvedValueOnce(rep as RepDoc)
+    .mockImplementation(async () => {
+      const changes = vi.mocked(updateRep).mock.calls.at(-1)?.[1] ?? {};
+      const saved = Object.fromEntries(Object.entries(changes).filter(([, v]) => v !== undefined));
+      return { ...rep, ...saved } as RepDoc;
+    });
 }
 
 const put = (body: Record<string, unknown>) =>
@@ -77,78 +85,72 @@ describe('PUT /api/medical-representatives/[id]', () => {
     vi.clearAllMocks();
     vi.mocked(requireTenantSession).mockResolvedValue({
       session: { role: 'admin' },
-      tenantObjectId: CLINIC_A,
-      tenantId: String(CLINIC_A),
+      tenantId: CLINIC_A,
     } as any);
   });
 
   it.each(['inactive', 'on-leave'])('one clinic cannot set a shared rep to %s', async (status) => {
-    const rep = storedRep();
-    vi.mocked(MedicalRepresentative.findOne).mockResolvedValue(rep as any);
+    stored(storedRep());
     const res = await put({ status });
     expect(res.status).toBe(403);
     expect(await res.json()).toMatchObject({ code: 'REP_ACCOUNT', fields: ['status'] });
-    expect(rep.save).not.toHaveBeenCalled();
-    expect(User.updateOne).not.toHaveBeenCalled();
+    expect(updateRep).not.toHaveBeenCalled();
+    expect(setRepUserStatus).not.toHaveBeenCalled();
     expect(revokeUserSessions).not.toHaveBeenCalled();
   });
 
   it('one clinic cannot overwrite the details or notes of a shared rep', async () => {
-    const rep = storedRep();
-    vi.mocked(MedicalRepresentative.findOne).mockResolvedValue(rep as any);
+    stored(storedRep());
     const res = await put({ firstName: 'Changed', products: ['Other'], notes: 'mine' });
     expect(res.status).toBe(403);
     expect((await res.json()).fields.sort()).toEqual(['firstName', 'notes', 'products']);
-    expect(rep.save).not.toHaveBeenCalled();
+    expect(updateRep).not.toHaveBeenCalled();
   });
 
   it('saving the form unchanged still works for a shared rep, and shows no notes', async () => {
-    const rep = storedRep();
-    vi.mocked(MedicalRepresentative.findOne).mockResolvedValue(rep as any);
+    stored(storedRep());
     const res = await put(unchangedForm);
     expect(res.status).toBe(200);
     expect((await res.json()).data).not.toHaveProperty('notes');
   });
 
   it('an activated rep at this clinic only owns their account', async () => {
-    const rep = storedRep({ tenantIds: [CLINIC_A] });
-    vi.mocked(MedicalRepresentative.findOne).mockResolvedValue(rep as any);
     for (const [body, field] of [[{ status: 'inactive' }, 'status'], [{ email: 'new@example.com' }, 'email'], [{ firstName: 'New' }, 'firstName']] as const) {
+      stored(storedRep({ tenantIds: [CLINIC_A] }));
       const res = await put(body);
       expect(res.status).toBe(403);
       expect((await res.json()).fields).toEqual([field]);
     }
-    expect(rep.save).not.toHaveBeenCalled();
-    expect(User.updateOne).not.toHaveBeenCalled();
+    expect(updateRep).not.toHaveBeenCalled();
+    expect(setRepUserStatus).not.toHaveBeenCalled();
     expect(revokeUserSessions).not.toHaveBeenCalled();
   });
 
-  it('notes stay editable at the only clinic of an activated rep', async () => {
-    const rep = storedRep({ tenantIds: [CLINIC_A] });
-    vi.mocked(MedicalRepresentative.findOne).mockResolvedValue(rep as any);
+  // `notes` was never a field of the Mongo rep model (strict mode dropped it), so it isn't stored.
+  it('notes are not refused at the only clinic of an activated rep', async () => {
+    stored(storedRep({ tenantIds: [CLINIC_A] }));
     const res = await put({ notes: 'our note' });
     expect(res.status).toBe(200);
-    expect(rep.notes).toBe('our note');
+    expect(vi.mocked(updateRep).mock.calls[0][1]).not.toHaveProperty('notes');
   });
 
   it('an activated rep switched off earlier can be restored, shared or not', async () => {
     for (const tenantIds of [[CLINIC_A], [CLINIC_A, CLINIC_B]]) {
-      vi.mocked(User.updateOne).mockClear();
-      const rep = storedRep({ tenantIds, status: 'inactive' });
-      vi.mocked(MedicalRepresentative.findOne).mockResolvedValue(rep as any);
+      vi.mocked(setRepUserStatus).mockClear();
+      vi.mocked(updateRep).mockClear();
+      stored(storedRep({ tenantIds, status: 'inactive' }));
       expect((await put({ status: 'active' })).status).toBe(200);
-      expect(rep.status).toBe('active');
-      expect(User.updateOne).toHaveBeenCalledWith({ _id: USER }, { $set: { status: 'active' } });
+      expect(vi.mocked(updateRep).mock.calls[0]).toEqual([REP, expect.objectContaining({ status: 'active' })]);
+      expect(setRepUserStatus).toHaveBeenCalledWith(USER, 'active');
     }
   });
 
   it('a rep the clinic set up, not yet activated, can still be edited and deactivated here', async () => {
-    const rep = storedRep({ tenantIds: [CLINIC_A], isActivated: false });
-    vi.mocked(MedicalRepresentative.findOne).mockResolvedValue(rep as any);
+    stored(storedRep({ tenantIds: [CLINIC_A], isActivated: false }));
     const res = await put({ status: 'inactive' });
     expect(res.status).toBe(200);
-    expect(User.updateOne).toHaveBeenCalledWith({ _id: USER }, { $set: { status: 'inactive' } });
-    expect(revokeUserSessions).toHaveBeenCalledWith(String(USER));
+    expect(setRepUserStatus).toHaveBeenCalledWith(USER, 'inactive');
+    expect(revokeUserSessions).toHaveBeenCalledWith(USER);
   });
 });
 
@@ -160,44 +162,35 @@ describe('DELETE /api/medical-representatives/[id]', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(requireTenantSession).mockResolvedValue({ session: { role: 'admin' }, tenantObjectId: CLINIC_A } as any);
+    vi.mocked(requireTenantSession).mockResolvedValue({ session: { role: 'admin' }, tenantId: CLINIC_A } as any);
   });
 
-  it('an activated rep keeps their sign-in after their last clinic removes them', async () => {
-    const rep = storedRep({ tenantIds: [] });
-    vi.mocked(MedicalRepresentative.findOneAndUpdate).mockResolvedValue(rep as any);
+  // Which profiles are switched off is decided in removeRepFromClinic (reps.int.test.ts).
+  it('a rep whose profile stays on keeps their sign-in', async () => {
+    vi.mocked(removeRepFromClinic).mockResolvedValue({ deactivatedUserId: null });
     expect((await remove()).status).toBe(200);
-    expect(rep.status).toBe('active');
-    expect(User.updateOne).not.toHaveBeenCalled();
+    expect(removeRepFromClinic).toHaveBeenCalledWith(CLINIC_A, REP);
     expect(revokeUserSessions).not.toHaveBeenCalled();
   });
 
-  it('a never-activated profile ends with its last clinic', async () => {
-    const rep = storedRep({ tenantIds: [], isActivated: false });
-    vi.mocked(MedicalRepresentative.findOneAndUpdate).mockResolvedValue(rep as any);
+  it('a never-activated profile that ended with its last clinic loses its sessions', async () => {
+    vi.mocked(removeRepFromClinic).mockResolvedValue({ deactivatedUserId: USER });
     expect((await remove()).status).toBe(200);
-    expect(rep.status).toBe('inactive');
-    expect(revokeUserSessions).toHaveBeenCalledWith(String(USER));
+    expect(revokeUserSessions).toHaveBeenCalledWith(USER);
   });
 
-  it('removal from one clinic leaves a shared, never-activated profile alone', async () => {
-    const rep = storedRep({ tenantIds: [CLINIC_B], isActivated: false });
-    vi.mocked(MedicalRepresentative.findOneAndUpdate).mockResolvedValue(rep as any);
-    expect((await remove()).status).toBe(200);
-    expect(rep.status).toBe('active');
-    expect(revokeUserSessions).not.toHaveBeenCalled();
+  it('404 for a rep that isn’t the clinic’s', async () => {
+    vi.mocked(removeRepFromClinic).mockResolvedValue(null);
+    expect((await remove()).status).toBe(404);
   });
 });
 
 describe('GET /api/medical-representatives/[id]', () => {
   const get = () => GET(new NextRequest(`http://localhost/api/medical-representatives/${REP}`), { params: Promise.resolve({ id: REP }) });
-  const found = (value: unknown) =>
-    vi.mocked(MedicalRepresentative.findOne).mockReturnValue({
-      select: () => ({ populate: () => ({ lean: vi.fn().mockResolvedValue(value) }) }),
-    } as any);
+  const found = (value: unknown) => vi.mocked(getClinicRep).mockResolvedValue(value as any);
 
   beforeEach(() => {
-    vi.mocked(requireTenantSession).mockResolvedValue({ tenantObjectId: CLINIC_A } as any);
+    vi.mocked(requireTenantSession).mockResolvedValue({ tenantId: CLINIC_A } as any);
   });
 
   it('hides notes on a shared rep, and keeps them at the only clinic', async () => {
@@ -226,6 +219,6 @@ describe('changedRepDetails', () => {
 
 describe('hideOtherClinicsNotes', () => {
   it('compares clinic ids by value', () => {
-    expect(hideOtherClinicsNotes({ tenantIds: [String(CLINIC_A)], notes: 'n' }, CLINIC_A).notes).toBe('n');
+    expect(hideOtherClinicsNotes({ tenantIds: [CLINIC_A], notes: 'n' }, CLINIC_A).notes).toBe('n');
   });
 });

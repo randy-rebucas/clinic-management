@@ -1,6 +1,5 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import type { Model } from 'mongoose';
 import {
   deleteFromCloudinary,
   fetchCloudinaryAsset,
@@ -69,15 +68,6 @@ export async function storeAttachment(
     );
   }
   return `data:${file.contentType};base64,${file.buffer.toString('base64')}`;
-}
-
-/** Bytes of the `attachments` on a Mongo record (visits and lab results, until they move to Postgres). */
-export async function mongoAttachmentBytes(model: Model<any>, filter: Record<string, unknown>): Promise<number> {
-  const [used] = await model.aggregate([
-    { $match: filter },
-    { $project: { bytes: { $sum: { $map: { input: { $ifNull: ['$attachments', []] }, as: 'a', in: { $ifNull: ['$$a.size', 0] } } } } } },
-  ]);
-  return used?.bytes ?? 0;
 }
 
 /** Remove a stored file from Cloudinary (inline files go with their record). Never throws. */

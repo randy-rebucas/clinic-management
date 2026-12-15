@@ -1,10 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { Types } from 'mongoose';
+import { newId } from '@/lib/db/ids';
 import { ownAttachments } from '@/lib/patient-attachments';
 
 describe('ownAttachments', () => {
-  const clinicA = new Types.ObjectId();
-  const clinicB = new Types.ObjectId();
+  const clinicA = newId();
+  const clinicB = newId();
   const files = [
     { filename: 'a.pdf', tenantId: clinicA },
     { filename: 'b.pdf', tenantId: clinicB },

@@ -1,9 +1,8 @@
 import { after } from 'next/server';
-import type { Types } from 'mongoose';
-import Queue from '@/models/Queue';
 import { getSettings } from '@/lib/settings';
+import { ConsultTakenError, callInWaiting, firstCheckedInWaiting } from '@/lib/data/queue';
 import { findConsultBlocker } from '@/lib/queue-consult';
-import { QUEUE_SORT, shortQueueNumber, type NextCalled } from '@/lib/queue-order';
+import { shortQueueNumber, type NextCalled } from '@/lib/queue-order';
 
 /**
  * Calls in the next patient once a consult has ended, when the clinic has turned this on. `doctor`
@@ -11,38 +10,33 @@ import { QUEUE_SORT, shortQueueNumber, type NextCalled } from '@/lib/queue-order
  * the next unassigned patient; the unassigned line never takes a doctor's patient. Patients who
  * haven't checked in are passed over. Never throws: the consult has already ended by now.
  */
-export async function callNextPatient(tenantId: Types.ObjectId, doctor?: Types.ObjectId | null): Promise<NextCalled | null> {
+export async function callNextPatient(tenantId: string, doctor?: string | null): Promise<NextCalled | null> {
   try {
+    const tid = String(tenantId);
+    const doctorId = doctor ? String(doctor) : null;
     // Not automationEnabled(): that counts a clinic with no stored value as on.
-    const settings = await getSettings(tenantId.toString());
+    const settings = await getSettings(tid);
     if (settings?.automationSettings?.autoCallNextPatient !== true) return null;
 
-    const firstIn = (line: Types.ObjectId | null) =>
-      Queue.findOne({ tenantId, status: 'waiting', checkedIn: true, doctor: line }).sort(QUEUE_SORT).select('_id').lean() as Promise<{ _id: Types.ObjectId } | null>;
-    const next = (await firstIn(doctor ?? null)) ?? (doctor ? await firstIn(null) : null);
+    const next = (await firstCheckedInWaiting(tid, doctorId)) ?? (doctorId ? await firstCheckedInWaiting(tid, null) : null);
     if (!next) return null;
 
-    if (await findConsultBlocker(tenantId, { _id: next._id, doctor })) return null;
+    if (await findConsultBlocker(tid, { _id: next, doctor: doctorId })) return null;
 
     // Only while still waiting, so a desk clicking Call in at the same moment wins cleanly.
-    const now = new Date();
-    const called = await Queue.findOneAndUpdate(
-      { _id: next._id, tenantId, status: 'waiting' },
-      { $set: { status: 'in-progress', startedAt: now, calledAt: now, ...(doctor ? { doctor } : {}) } },
-      { new: true }
-    ).lean() as { _id: Types.ObjectId; patientName: string; queueNumber: string } | null;
+    const called = await callInWaiting(tid, next, doctorId);
     if (!called) return null;
 
     after(() =>
       import('@/lib/automations/queue-notifications')
-        .then(({ notifyQueuePatient }) => notifyQueuePatient({ queueId: called._id, tenantId, newStatus: 'in-progress' }))
+        .then(({ notifyQueuePatient }) => notifyQueuePatient({ queueId: called.id, tenantId: tid, newStatus: 'in-progress' }))
         .catch((error) => console.error('[queue-auto-call] Error sending the call-in notification:', error))
     );
 
-    return { name: called.patientName, number: shortQueueNumber(called.queueNumber) };
+    return { name: called.patientName ?? '', number: shortQueueNumber(called.queueNumber ?? '') };
   } catch (error) {
-    // Lost the race on uniq_tenant_doctor_in_consult: someone was called in first, which is fine.
-    if ((error as { code?: number }).code !== 11000) console.error('[queue-auto-call] Error calling the next patient:', error);
+    // Lost the race on the one-consult-per-doctor index: someone was called in first, which is fine.
+    if (!(error instanceof ConsultTakenError)) console.error('[queue-auto-call] Error calling the next patient:', error);
     return null;
   }
 }

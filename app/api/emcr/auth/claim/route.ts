@@ -6,6 +6,7 @@ import { applyAuthRateLimits, applyRateLimit, rateLimiters } from '@/lib/middlew
 import { FAMILY_RELATIONSHIPS } from '@/lib/patient-family';
 import { claimProfile, readClaimToken } from '@/lib/emcr/claim';
 import { accountSessionFields, accountView } from '@/lib/emcr/session';
+import { readJson } from '@/lib/api/validate';
 
 const ClaimSchema = z
   .object({
@@ -39,7 +40,7 @@ const MESSAGES: Record<string, string> = {
 export async function POST(request: NextRequest) {
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request format' }, { status: 400 });
   }

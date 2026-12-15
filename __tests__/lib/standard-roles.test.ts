@@ -49,6 +49,15 @@ describe('findOrCreateStandardRole', () => {
   it('accepts an ObjectId-like tenant from unported callers', async () => {
     vi.mocked(findTenantRoleByName).mockResolvedValue(row({ name: 'nurse' }));
     await findOrCreateStandardRole({ toString: () => TENANT }, 'nurse');
-    expect(findTenantRoleByName).toHaveBeenCalledWith(TENANT, 'nurse');
+    expect(findTenantRoleByName).toHaveBeenCalledWith(TENANT, 'nurse', undefined);
+  });
+
+  it("reads and creates in the caller's transaction", async () => {
+    const tx = {} as any;
+    vi.mocked(findTenantRoleByName).mockResolvedValue(null);
+    vi.mocked(createRoleWithGrants).mockResolvedValue({ role: row({ name: 'nurse' }), created: true });
+    await findOrCreateStandardRole(TENANT, 'nurse', tx);
+    expect(vi.mocked(findTenantRoleByName).mock.calls[0][2]).toBe(tx);
+    expect(vi.mocked(createRoleWithGrants).mock.calls[0][2]).toBe(tx);
   });
 });

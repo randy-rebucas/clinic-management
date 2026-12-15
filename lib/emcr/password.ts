@@ -1,7 +1,6 @@
 import 'server-only';
 import { randomInt } from 'crypto';
 import bcrypt from 'bcryptjs';
-import { Types } from 'mongoose';
 import { clearEmcrAccountPassword, findEmcrAccountWithPassword, saveEmcrAccountPassword } from '@/lib/data/emcr-accounts';
 import { replacePatientPasswords } from '@/lib/data/patient-auth';
 import { dummyPasswordHash, revokeAllPatientAccess } from '@/app/api/patients/auth/shared';
@@ -47,10 +46,10 @@ export function passwordProblem(password: unknown): string | null {
  * password must not be enough to turn it into a sign-in that reaches every clinic.
  */
 export async function setAccountPassword(
-  accountId: Types.ObjectId | string,
+  accountId: string,
   password: string,
   by: 'user' | 'staff',
-  tenantId?: Types.ObjectId | string,
+  tenantId?: string,
   options: { phoneProven?: boolean } = {}
 ): Promise<void> {
   if (by === 'staff' && !tenantId) throw new Error('A staff-set password needs its clinic');
@@ -132,7 +131,7 @@ export async function applyPatientPasswordChange(
  * reach more than that clinic, and whoever holds the old password must not come with it. The app
  * asks for a new password after this sign-in.
  */
-export async function cancelClinicPassword(accountId: Types.ObjectId | string): Promise<void> {
+export async function cancelClinicPassword(accountId: string): Promise<void> {
   await clearEmcrAccountPassword(String(accountId));
   // Every guardian session of the account ends here, not only those started with the clinic's
   // password (a token doesn't record how it began). It happens once: the clinic password is gone
@@ -142,7 +141,7 @@ export async function cancelClinicPassword(accountId: Types.ObjectId | string): 
 }
 
 /** Whether `password` is the account's. False when it has none. */
-export async function accountPasswordMatches(accountId: Types.ObjectId | string, password: string): Promise<boolean> {
+export async function accountPasswordMatches(accountId: string, password: string): Promise<boolean> {
   const found = await findEmcrAccountWithPassword({ id: String(accountId) });
   if (!found?.password) {
     await bcrypt.compare(password, dummyPasswordHash());

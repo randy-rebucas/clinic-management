@@ -1,12 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
-import RepDelivery from '@/models/RepDelivery';
+import {
+  deleteRepVisit,
+  getRepVisit,
+  getRepVisitCurrent,
+  repHasOpenBooking,
+  updateRepVisit,
+  visitDeliveryStatuses,
+  type RepVisitCurrent,
+  type VisitChange,
+} from '@/lib/data/rep-field';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { getClinicForReps, repMayBook, slotRemaining, notifyClinicOfVisit } from '@/lib/rep-visits';
-import { ACTIVE_CLINIC_STATUSES, parseVisitDay, type RepVisitStatus } from '@/lib/rep-visit-rules';
+import { ACTIVE_CLINIC_STATUSES, parseVisitDay } from '@/lib/rep-visit-rules';
 import { requireRepSession, isRepSessionError, type RepSession } from '../../_lib/rep-session';
 import { loadRepProfileForVisits, resolveLinkedClinic, resolveVisitProducts, repDisplayName, visitError } from '../../_lib/rep-visit-input';
 
@@ -38,14 +45,7 @@ const updateClinicVisitSchema = z.object({
   productIds: z.unknown().optional(),
 });
 
-type CurrentVisit = {
-  clinicId?: unknown;
-  linkedClinicId?: unknown;
-  productIds?: unknown[];
-  date?: Date;
-  time?: string;
-  status: RepVisitStatus;
-};
+type CurrentVisit = RepVisitCurrent;
 
 /**
  * GET /api/medical-representatives/visits/[id]
@@ -62,9 +62,7 @@ export async function GET(
     const { id: visitId } = await params;
     if (!isValidId(visitId)) return notFound('Visit');
 
-    await connectDB();
-
-    const visit = await MedicalRepresentativeVisit.findOne({ ...rep.ownerFilter, _id: visitId }).lean();
+    const visit = await getRepVisit(rep.owner, visitId);
     if (!visit) return notFound('Visit');
 
     return NextResponse.json({ success: true, data: visit });
@@ -92,11 +90,7 @@ export async function PUT(
     const { id: visitId } = await params;
     if (!isValidId(visitId)) return notFound('Visit');
 
-    await connectDB();
-
-    const current = await MedicalRepresentativeVisit.findOne({ ...rep.ownerFilter, _id: visitId })
-      .select('clinicId linkedClinicId productIds date time status')
-      .lean<CurrentVisit | null>();
+    const current = await getRepVisitCurrent(rep.owner, visitId);
     if (!current) return notFound('Visit');
 
     if (current.clinicId) return updateClinicVisit(request, rep, visitId, current);
@@ -114,27 +108,24 @@ export async function PUT(
     const rescheduled =
       current.date?.getTime() !== body.date.getTime() || current.time !== body.time;
 
-    const updatedVisit = await MedicalRepresentativeVisit.findOneAndUpdate(
-      { ...rep.ownerFilter, _id: visitId },
-      {
-        ...(rescheduled || linkedClinic === null
-          ? { $unset: { ...(rescheduled ? { reminderSentAt: 1 } : {}), ...(linkedClinic === null ? { linkedClinicId: 1 } : {}) } }
-          : {}),
-        $set: {
-          clinicName: linkedClinic ? linkedClinic.name : body.clinicName,
-          clinicLocation: linkedClinic ? linkedClinic.location : body.clinicLocation,
-          ...(linkedClinic ? { linkedClinicId: linkedClinic.id } : {}),
-          purpose: body.purpose,
-          date: body.date,
-          time: body.time,
-          duration: body.duration || 60,
-          status: body.status || 'scheduled',
-          notes: body.notes || '',
-          ...(productIds ? { productIds } : {}),
-        },
+    const unset: VisitChange['unset'] = [];
+    if (rescheduled) unset.push('reminderSentAt');
+    if (linkedClinic === null) unset.push('linkedClinicId');
+    const updatedVisit = await updateRepVisit(rep.owner, visitId, {
+      unset,
+      set: {
+        clinicName: linkedClinic ? linkedClinic.name : body.clinicName,
+        clinicLocation: linkedClinic ? linkedClinic.location : body.clinicLocation,
+        ...(linkedClinic ? { linkedClinicId: linkedClinic.id } : {}),
+        purpose: body.purpose,
+        date: body.date,
+        time: body.time,
+        duration: body.duration || 60,
+        status: body.status || 'scheduled',
+        notes: body.notes || '',
       },
-      { new: true, runValidators: true }
-    ).lean();
+      productIds,
+    });
 
     if (!updatedVisit) return notFound('Visit');
 
@@ -163,8 +154,8 @@ async function updateClinicVisit(
   const body = parsed.data;
   const active = ACTIVE_CLINIC_STATUSES.includes(current.status);
 
-  const set: Record<string, unknown> = {};
-  const unset: Record<string, 1> = {};
+  const set: VisitChange['set'] = {};
+  const unset: NonNullable<VisitChange['unset']> = [];
   if (body.notes !== undefined) set.notes = body.notes;
 
   // Anything beyond private notes needs the visit still open with the clinic.
@@ -179,7 +170,6 @@ async function updateClinicVisit(
   if (body.purpose) set.purpose = body.purpose;
   const productIds = await resolveVisitProducts(rep, body.productIds, current.productIds);
   if (productIds instanceof NextResponse) return productIds;
-  if (productIds) set.productIds = productIds;
 
   // The app may send back the stored ISO date; its first 10 characters are the day.
   const day = (body.date ?? current.date?.toISOString() ?? '').slice(0, 10);
@@ -197,32 +187,22 @@ async function updateClinicVisit(
     if (remaining === null) return visitError(400, 'The clinic does not take rep visits at that time.', 'SLOT_UNAVAILABLE');
     if (remaining <= 0) return visitError(409, 'That slot is full. Pick another time.', 'SLOT_FULL');
     // Same rule as booking: one open visit per clinic per day.
-    const duplicate = await MedicalRepresentativeVisit.exists({
-      ...rep.ownerFilter,
-      _id: { $ne: visitId },
-      clinicId: current.clinicId,
-      date: newDate,
-      status: { $in: ACTIVE_CLINIC_STATUSES },
-    });
+    const duplicate = await repHasOpenBooking(rep.owner, String(current.clinicId), newDate, visitId);
     if (duplicate) return visitError(409, 'You already have a visit with this clinic that day.', 'DUPLICATE_REQUEST');
     // The clinic answers again for the new time, and checks the rep in again on the day.
     Object.assign(set, { date: newDate, time, status: 'requested' });
-    Object.assign(unset, { reminderSentAt: 1, respondedAt: 1, respondedBy: 1, clinicNote: 1, checkedInAt: 1, checkedInBy: 1 });
+    unset.push('reminderSentAt', 'respondedAt', 'respondedBy', 'clinicNote', 'checkedInAt', 'checkedInBy');
   }
   if (cancelling) Object.assign(set, { status: 'cancelled', cancelledBy: 'rep' });
 
-  const updatedVisit = await MedicalRepresentativeVisit.findOneAndUpdate(
-    // The status guard stops a race with the clinic answering at the same moment.
-    { ...rep.ownerFilter, _id: visitId, status: current.status },
-    { ...(Object.keys(unset).length ? { $unset: unset } : {}), $set: set },
-    { new: true, runValidators: true }
-  ).lean<any>();
+  // The status guard stops a race with the clinic answering at the same moment.
+  const updatedVisit = await updateRepVisit(rep.owner, visitId, { set, unset, productIds }, current.status);
   if (!updatedVisit) return visitError(409, 'The clinic just updated this visit. Reload and try again.', 'VISIT_CHANGED');
 
   if (moved || cancelling) {
     const profile = await loadRepProfileForVisits(rep);
     if (profile) {
-      await notifyClinicOfVisit(updatedVisit, cancelling ? 'cancelled' : 'rescheduled', { name: repDisplayName(profile), company: profile.company });
+      await notifyClinicOfVisit(updatedVisit as any, cancelling ? 'cancelled' : 'rescheduled', { name: repDisplayName(profile), company: profile.company });
     }
   }
 
@@ -251,11 +231,9 @@ export async function DELETE(
     const { id: visitId } = await params;
     if (!isValidId(visitId)) return notFound('Visit');
 
-    await connectDB();
-
-    const deliveries = await RepDelivery.find({ ...rep.ownerFilter, visitId }).select('status').limit(50).lean<{ status: string }[]>();
+    const deliveries = await visitDeliveryStatuses(rep.owner, visitId);
     if (deliveries.length) {
-      const pending = deliveries.some((d) => d.status === 'pending');
+      const pending = deliveries.some((status) => status === 'pending');
       return visitError(
         409,
         pending ? 'This visit has deliveries. Cancel them first.' : 'This visit has delivery records, so it can’t be deleted.',
@@ -263,17 +241,9 @@ export async function DELETE(
       );
     }
 
-    const deletedVisit = await MedicalRepresentativeVisit.findOneAndDelete({
-      ...rep.ownerFilter,
-      _id: visitId,
-      $nor: [{ clinicId: { $exists: true }, status: { $in: ACTIVE_CLINIC_STATUSES } }],
-    }).lean();
-
-    if (!deletedVisit) {
-      const open = await MedicalRepresentativeVisit.exists({ ...rep.ownerFilter, _id: visitId });
-      if (open) return visitError(409, 'Cancel this visit first so the clinic knows.', 'VISIT_ACTIVE');
-      return notFound('Visit');
-    }
+    const outcome = await deleteRepVisit(rep.owner, visitId);
+    if (outcome === 'active') return visitError(409, 'Cancel this visit first so the clinic knows.', 'VISIT_ACTIVE');
+    if (outcome === 'missing') return notFound('Visit');
 
     return NextResponse.json({
       success: true,

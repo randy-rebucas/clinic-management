@@ -23,3 +23,6 @@ export const idPk = () =>
 
 /** Foreign-key column holding another row's 24-hex id. Add .references() at the call site. */
 export const idRef = (name: string) => char(name, { length: 24 });
+
+/** Any id value a caller may hold: a hex string, or an object that prints as one (old ObjectIds). */
+export type IdLike = string | { toString(): string };

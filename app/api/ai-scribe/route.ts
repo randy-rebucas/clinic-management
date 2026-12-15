@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Prescription from '@/models/Prescription';
+import { getClinicPatient } from '@/lib/data/patients';
+import { patientPrescriptions } from '@/lib/data/prescriptions';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 import { checkSubscriptionLimit } from '@/lib/subscription-limits';
 import { consumeRateLimit, getClientIp } from '@/lib/middleware/rate-limit';
@@ -60,12 +59,15 @@ export async function POST(request: NextRequest) {
   if (isValidationError(parsed)) return parsed;
   const { transcript, patientId, visitType } = parsed.data;
 
-  await connectDB();
   const context: ScribeContext = { visitType };
   if (patientId) {
-    const patient = await Patient.findOne(patientTenantFilter(tenantId, { _id: patientId }))
-      .select('dateOfBirth sex allergies')
-      .lean<{ dateOfBirth?: Date; sex?: string; allergies?: Array<string | { substance?: string }> } | null>();
+    const patient = isValidId(patientId)
+      ? ((await getClinicPatient(tenantId, patientId.toLowerCase())) as {
+          dateOfBirth?: Date;
+          sex?: string;
+          allergies?: Array<string | { substance?: string }>;
+        } | null)
+      : null;
     if (!patient) return NextResponse.json({ success: false, error: 'Patient not found' }, { status: 404 });
     context.ageYears = patient.dateOfBirth ? ageInYears(patient.dateOfBirth) : null;
     context.sex = patient.sex ?? null;
@@ -73,11 +75,7 @@ export async function POST(request: NextRequest) {
       .map((a) => (typeof a === 'string' ? a : a?.substance ?? ''))
       .map((a) => a.trim())
       .filter(Boolean);
-    const active = await Prescription.find({ tenantId, patient: patientId, status: { $in: ['active', 'partially-dispensed'] } })
-      .select('medications.name medications.strength')
-      .sort({ issuedAt: -1 })
-      .limit(3)
-      .lean<Array<{ medications?: Array<{ name?: string; strength?: string }> }>>();
+    const active = await patientPrescriptions(tenantId, patientId, { statuses: ['active', 'partially-dispensed'], limit: 3 });
     context.currentMedications = [
       ...new Set(active.flatMap((p) => (p.medications ?? []).map((m) => [m.name, m.strength].filter(Boolean).join(' '))).filter(Boolean)),
     ];

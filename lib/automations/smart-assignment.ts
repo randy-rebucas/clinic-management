@@ -1,30 +1,35 @@
 // Smart Appointment Assignment Automation
 // Auto-assigns doctors based on workload, specialization, availability, and patient preferences
 
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
-import Doctor from '@/models/Doctor';
-import User from '@/models/User';
-import Visit from '@/models/Visit';
 import { getSettings } from '@/lib/settings';
 import { combineDateAndTimeInTz, dayRangeInTz } from '@/lib/tz';
-import { Types } from 'mongoose';
+import { getAppointmentAnyClinic, getAppointmentRow } from '@/lib/data/appointments';
+import {
+  assignIfUnassigned,
+  assignableDoctors,
+  closedVisitsWithProviders,
+  dayBookingsOf,
+  unassignedUpcoming,
+  type AssignableDoctor,
+  type DayBooking,
+} from '@/lib/data/assignment';
 import { forEachTenant, automationEnabled, getTenantTimezone, errorMessage, type AutomationTenant } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface SmartAssignmentOptions {
-  appointmentId?: string | Types.ObjectId;
-  patientId?: string | Types.ObjectId;
+  appointmentId?: string | IdLike;
+  patientId?: string | IdLike;
   appointmentDate?: Date;
   appointmentTime?: string;
   reason?: string;
-  preferredDoctorId?: string | Types.ObjectId;
+  preferredDoctorId?: string | IdLike;
   specialization?: string;
-  tenantId?: string | Types.ObjectId;
+  tenantId?: string | IdLike;
 }
 
 export interface DoctorScore {
-  doctorId: Types.ObjectId;
-  doctor: any;
+  doctorId: string;
+  doctor: AssignableDoctor;
   score: number;
   reasons: string[];
 }
@@ -33,36 +38,21 @@ const MAX_DOCTORS = 100;
 const BATCH_SIZE = 50;
 
 /**
- * Calculate doctor workload score (lower is better)
+ * Calculate doctor workload score (lower is better) from that day's active bookings of the
+ * doctor (as doctor, or by the doctor's id as provider, as the Mongo query matched).
  */
-async function calculateWorkloadScore(
-  doctorId: Types.ObjectId,
-  appointmentDate: Date,
-  appointmentTime: string,
+function calculateWorkloadScore(
+  bookings: DayBooking[],
+  appointmentStart: Date,
   duration: number,
-  tenantId: Types.ObjectId,
   tz: string
-): Promise<{ workload: number; reasons: string[] }> {
+): { workload: number; reasons: string[] } {
   const reasons: string[] = [];
-
-  const appointmentStart = combineDateAndTimeInTz(appointmentDate, appointmentTime, tz);
   const appointmentEnd = new Date(appointmentStart.getTime() + duration * 60 * 1000);
-  const { start: dayStart, end: dayEnd } = dayRangeInTz(appointmentStart, tz);
-
-  const dayAppointments = await Appointment.find({
-    tenantId,
-    $and: [
-      { $or: [{ doctor: doctorId }, { provider: doctorId }] },
-      { $or: [{ appointmentDate: { $gte: dayStart, $lte: dayEnd } }, { scheduledAt: { $gte: dayStart, $lte: dayEnd } }] },
-    ],
-    status: { $in: ['pending', 'scheduled', 'confirmed'] },
-  })
-    .select('appointmentDate appointmentTime scheduledAt duration')
-    .lean<any[]>();
-  const dayCount = dayAppointments.length;
+  const dayCount = bookings.length;
 
   let overlappingCount = 0;
-  for (const apt of dayAppointments) {
+  for (const apt of bookings) {
     let aptStart: Date;
     if (apt.scheduledAt) {
       aptStart = new Date(apt.scheduledAt);
@@ -93,26 +83,44 @@ async function calculateWorkloadScore(
 /**
  * Score doctors for appointment assignment
  */
-async function scoreDoctors(options: SmartAssignmentOptions & { tenantId: Types.ObjectId }, tz: string): Promise<DoctorScore[]> {
-  const doctors = await Doctor.find({ tenantId: options.tenantId, status: 'active' })
-    .populate('specializationId', 'name')
-    .limit(MAX_DOCTORS)
-    .lean<any[]>();
+async function scoreDoctors(options: SmartAssignmentOptions & { tenantId: string }, tz: string): Promise<DoctorScore[]> {
+  const doctors = await assignableDoctors(options.tenantId, MAX_DOCTORS);
+  if (!doctors.length) return [];
 
   const wanted = options.specialization ? String(options.specialization).toLowerCase() : null;
-  const scores: DoctorScore[] = [];
 
+  // That day's bookings of every doctor, in one query.
+  let appointmentStart: Date | null = null;
+  const bookingsOf = new Map<string, DayBooking[]>();
+  if (options.appointmentDate && options.appointmentTime) {
+    appointmentStart = combineDateAndTimeInTz(options.appointmentDate, options.appointmentTime, tz);
+    const { start: dayStart, end: dayEnd } = dayRangeInTz(appointmentStart, tz);
+    const ids = doctors.map((d) => d._id);
+    const bookings = await dayBookingsOf(options.tenantId, ids, dayStart, dayEnd);
+    for (const id of ids) bookingsOf.set(id, bookings.filter((b) => b.doctorId === id || b.providerId === id));
+  }
+
+  // Continuity of care: visits reference the doctor's User account.
+  const visitsWith = options.patientId
+    ? await closedVisitsWithProviders(
+        options.tenantId,
+        String(options.patientId),
+        doctors.map((d) => d.userId).filter((v): v is string => !!v)
+      )
+    : new Map<string, number>();
+
+  const scores: DoctorScore[] = [];
   for (const doctor of doctors) {
     let score = 100;
     const reasons: string[] = [];
 
-    if (options.preferredDoctorId && String(doctor._id) === String(options.preferredDoctorId)) {
+    if (options.preferredDoctorId && doctor._id === String(options.preferredDoctorId).toLowerCase()) {
       score += 50;
       reasons.push('Preferred doctor');
     }
 
     if (wanted) {
-      const specName = String(doctor.specializationId?.name || '').toLowerCase();
+      const specName = String(doctor.specializationName || '').toLowerCase();
       if (specName && specName.includes(wanted)) {
         score += 30;
         reasons.push(`Specialization match: ${options.specialization}`);
@@ -122,34 +130,16 @@ async function scoreDoctors(options: SmartAssignmentOptions & { tenantId: Types.
       }
     }
 
-    if (options.appointmentDate && options.appointmentTime) {
-      const workloadResult = await calculateWorkloadScore(
-        doctor._id,
-        options.appointmentDate,
-        options.appointmentTime,
-        30,
-        options.tenantId,
-        tz
-      );
+    if (appointmentStart) {
+      const workloadResult = calculateWorkloadScore(bookingsOf.get(doctor._id) ?? [], appointmentStart, 30, tz);
       score -= workloadResult.workload;
       reasons.push(...workloadResult.reasons);
     }
 
-    // Continuity of care: visits reference the doctor's User account.
-    if (options.patientId) {
-      const doctorUser = await User.findOne({ tenantId: options.tenantId, doctorProfile: doctor._id }).select('_id').lean<any>();
-      if (doctorUser) {
-        const recentVisits = await Visit.countDocuments({
-          tenantId: options.tenantId,
-          patient: options.patientId,
-          provider: doctorUser._id,
-          status: 'closed',
-        });
-        if (recentVisits > 0) {
-          score += 20;
-          reasons.push(`Has ${recentVisits} previous visit(s) with patient`);
-        }
-      }
+    const recentVisits = doctor.userId ? visitsWith.get(doctor.userId) ?? 0 : 0;
+    if (recentVisits > 0) {
+      score += 20;
+      reasons.push(`Has ${recentVisits} previous visit(s) with patient`);
     }
 
     scores.push({ doctorId: doctor._id, doctor, score: Math.max(0, score), reasons });
@@ -166,32 +156,31 @@ export async function assignDoctorToAppointment(
 ): Promise<{
   success: boolean;
   assigned?: boolean;
-  doctorId?: Types.ObjectId;
-  doctor?: any;
+  doctorId?: string;
+  doctor?: AssignableDoctor;
   score?: number;
   error?: string;
 }> {
   try {
-    await connectDB();
-
     if (!options.appointmentId) {
       return { success: false, error: 'Appointment ID is required' };
     }
 
-    const filter: Record<string, unknown> = { _id: new Types.ObjectId(String(options.appointmentId)) };
-    if (options.tenantId) filter.tenantId = new Types.ObjectId(String(options.tenantId));
-    const appointment = await Appointment.findOne(filter);
+    const appointmentId = String(options.appointmentId);
+    const appointment = options.tenantId
+      ? await getAppointmentRow(String(options.tenantId), appointmentId)
+      : await getAppointmentAnyClinic(appointmentId);
     if (!appointment || !appointment.tenantId) {
       return { success: false, error: 'Appointment not found' };
     }
-    const tenantId = new Types.ObjectId(String(appointment.tenantId));
+    const tenantId = appointment.tenantId;
 
-    const settings = await getSettings(tenantId.toString());
+    const settings = await getSettings(tenantId);
     if (!automationEnabled(settings, 'autoSmartAssignment')) {
       return { success: false, error: 'Smart assignment is disabled' };
     }
 
-    if (appointment.doctor || appointment.provider) {
+    if (appointment.doctorId || appointment.providerId) {
       return { success: true, assigned: false, error: 'Appointment already has a doctor assigned' };
     }
 
@@ -199,7 +188,7 @@ export async function assignDoctorToAppointment(
     const scoringOptions = {
       ...options,
       tenantId,
-      patientId: appointment.patient,
+      patientId: appointment.patientId,
       appointmentDate: appointment.appointmentDate || appointment.scheduledAt || options.appointmentDate,
       appointmentTime: appointment.appointmentTime || options.appointmentTime || '09:00',
       reason: appointment.reason || options.reason,
@@ -211,24 +200,12 @@ export async function assignDoctorToAppointment(
     }
 
     const topDoctor = scores[0];
-    const doctorUser = await User.findOne({ tenantId, doctorProfile: topDoctor.doctorId }).select('_id').lean<any>();
-
     // Only fill the slot if it is still unassigned (a user may have assigned it meanwhile).
-    const res = await Appointment.updateOne(
-      {
-        _id: appointment._id,
-        tenantId,
-        $and: [
-          { $or: [{ doctor: { $exists: false } }, { doctor: null }] },
-          { $or: [{ provider: { $exists: false } }, { provider: null }] },
-        ],
-      },
-      { $set: { doctor: topDoctor.doctorId, ...(doctorUser ? { provider: doctorUser._id } : {}) } }
-    );
+    const assigned = await assignIfUnassigned(tenantId, appointment.id, topDoctor.doctorId, topDoctor.doctor.userId);
 
     return {
       success: true,
-      assigned: res.modifiedCount > 0,
+      assigned,
       doctorId: topDoctor.doctorId,
       doctor: topDoctor.doctor,
       score: topDoctor.score,
@@ -257,35 +234,23 @@ async function processTenant(tenant: AutomationTenant): Promise<UnassignedResult
   if (!automationEnabled(settings, 'autoSmartAssignment')) return out;
 
   const { start: todayStart } = dayRangeInTz(new Date(), tenant.timezone);
-  const unassigned = await Appointment.find({
-    tenantId: tenant.tenantObjectId,
-    $and: [
-      { $or: [{ doctor: { $exists: false } }, { doctor: null }] },
-      { $or: [{ provider: { $exists: false } }, { provider: null }] },
-    ],
-    status: { $in: ['pending', 'scheduled', 'confirmed'] },
-    appointmentDate: { $gte: todayStart },
-  })
-    .select('_id')
-    .sort({ appointmentDate: 1 })
-    .limit(BATCH_SIZE)
-    .lean();
+  const unassigned = await unassignedUpcoming(tenant.tenantId, todayStart, BATCH_SIZE);
 
-  for (const appointment of unassigned as any[]) {
+  for (const appointmentId of unassigned) {
     out.processed++;
     try {
-      const result = await assignDoctorToAppointment({ appointmentId: appointment._id, tenantId: tenant.tenantObjectId });
+      const result = await assignDoctorToAppointment({ appointmentId, tenantId: tenant.tenantId });
       out.results.push({
-        appointmentId: String(appointment._id),
+        appointmentId,
         success: result.success,
-        doctorId: result.doctorId?.toString(),
+        doctorId: result.doctorId,
         error: result.error,
       });
       if (result.success && result.assigned) out.assigned++;
       else if (!result.success) out.errors++;
     } catch (error) {
       out.errors++;
-      out.results.push({ appointmentId: String(appointment._id), success: false, error: errorMessage(error) });
+      out.results.push({ appointmentId, success: false, error: errorMessage(error) });
     }
   }
 
@@ -296,9 +261,8 @@ async function processTenant(tenant: AutomationTenant): Promise<UnassignedResult
  * Process unassigned upcoming appointments and assign doctors.
  * Without a tenantId every active tenant is processed.
  */
-export async function processUnassignedAppointments(tenantId?: string | Types.ObjectId): Promise<UnassignedResult> {
+export async function processUnassignedAppointments(tenantId?: string | IdLike): Promise<UnassignedResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoSmartAssignment' });
     const total: UnassignedResult = { success: runs.every((r) => r.success), processed: 0, assigned: 0, errors: 0, results: [] };
     for (const run of runs) {

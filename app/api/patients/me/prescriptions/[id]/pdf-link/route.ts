@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import Prescription from '@/models/Prescription';
+import { patientPrescriptionStatus } from '@/lib/data/patient-app-records';
 import logger from '@/lib/logger';
 import { ownedRecordContext, isOwnedRecordError, recordNotFound } from '../../../_lib/owned-record';
 import { createPrescriptionLinkToken } from '@/lib/prescription-link';
@@ -15,7 +15,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const ctx = await ownedRecordContext(request, id, 'Prescription');
     if (isOwnedRecordError(ctx)) return ctx;
 
-    const prescription = await Prescription.findOne(ctx.filter).select('_id status').lean<{ _id: unknown; status?: string } | null>();
+    const prescription = await patientPrescriptionStatus(ctx.scope, ctx.id);
     if (!prescription) return recordNotFound('Prescription');
     if (prescription.status === 'cancelled') {
       return NextResponse.json({ success: false, error: 'This prescription was cancelled.' }, { status: 409 });

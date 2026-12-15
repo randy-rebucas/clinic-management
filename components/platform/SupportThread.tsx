@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { formatApiError } from '../utils/apiError';
 import { FIELD, FOCUS_RING } from '../appointments/shared';
 import { SUPPORT_STATUS_LABEL } from './shared';
-import type { SupportStatus, SupportReplyAuthor } from '@/models/SupportRequest';
+import type { SupportStatus, SupportReplyAuthor } from '@/lib/data/support';
 
 export interface ThreadMessage {
   id: string;

@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
 import { sendSMS } from '@/lib/sms';
-import { Types } from 'mongoose';
 import { isValidId } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId, zEmail, zPhone, zPersonName, zIsoDate } from '@/lib/api/validate';
 import { normalizePhone } from '@/lib/phone';
@@ -37,6 +36,7 @@ import {
   slotRejection,
   type BookedTime,
 } from '@/lib/booking-slots';
+import { type IdLike } from '@/lib/db/ids';
 
 // Public endpoint for patient online booking (no authentication required)
 export async function GET(request: NextRequest) {
@@ -48,11 +48,11 @@ export async function GET(request: NextRequest) {
     const date = searchParams.get('date');
     const doctorId = searchParams.get('doctorId');
 
-    const tenantObjectId = await resolvePublicTenant(searchParams.get('tenantId'));
-    if (!tenantObjectId) {
+    const publicTenantId = await resolvePublicTenant(searchParams.get('tenantId'));
+    if (!publicTenantId) {
       return NextResponse.json({ success: false, error: 'Clinic not found' }, { status: 404 });
     }
-    const tenantId = String(tenantObjectId);
+    const tenantId = String(publicTenantId);
 
     const records = await listDoctorSummaries(tenantId, { statuses: ['active'], withHours: true });
     // Visitors get computed slots, never a doctor's raw schedule or time-off entries.
@@ -149,8 +149,8 @@ export async function POST(request: NextRequest) {
     if (isValidationError(parsed)) return parsed;
     const body = parsed.data;
 
-    const tenantObjectId = await resolvePublicTenant(body.tenantId);
-    if (!tenantObjectId) {
+    const publicTenantId = await resolvePublicTenant(body.tenantId);
+    if (!publicTenantId) {
       return NextResponse.json({ success: false, error: 'Clinic not found' }, { status: 404 });
     }
 
@@ -165,8 +165,8 @@ export async function POST(request: NextRequest) {
     }
 
     // A proven number already passed the captcha to get its code, and captcha tokens work once.
-    const tenantId = String(tenantObjectId);
-    const proven = phoneProofMatches(body.phoneProof, phone, tenantObjectId, 'booking');
+    const tenantId = String(publicTenantId);
+    const proven = phoneProofMatches(body.phoneProof, phone, publicTenantId, 'booking');
     if (!proven) {
       if (publicPhoneProofRequired()) return phoneProofRequiredResponse();
       const captchaRejected = await turnstileRejection(request, body.turnstileToken);
@@ -303,14 +303,14 @@ export async function POST(request: NextRequest) {
 
     if (proven && body.smsPromoConsent) {
       after(() =>
-        setSmsPreference({ phone, tenantId: tenantObjectId, promoOptIn: true, source: 'booking' }).catch(console.error)
+        setSmsPreference({ phone, tenantId: publicTenantId, promoOptIn: true, source: 'booking' }).catch(console.error)
       );
     }
 
     // Send only to the number submitted with this request, never to a stored number.
     after(() =>
       sendBookingConfirmation({
-        tenantId: tenantObjectId,
+        tenantId: publicTenantId,
         appointmentCode: appointment.appointmentCode ?? undefined,
         appointmentDate: body.appointmentDate,
         appointmentTime,
@@ -343,7 +343,7 @@ export async function POST(request: NextRequest) {
 }
 
 async function sendBookingConfirmation(info: {
-  tenantId: Types.ObjectId;
+  tenantId: IdLike;
   appointmentCode?: string;
   appointmentDate: string;
   appointmentTime: string;

@@ -1,5 +1,4 @@
 import 'server-only';
-import { Types } from 'mongoose';
 import { isHexId } from '@/lib/db/ids';
 import { pgError, UNIQUE_VIOLATION } from '@/lib/db/errors';
 import { emcrLoginIdsLike, findEmcrAccount, setEmcrLoginIdIfNone } from '@/lib/data/emcr-accounts';
@@ -80,7 +79,7 @@ export function fullLoginId(local: string | undefined | null): string | null {
  * clinic of that person with a location code: `preferTenantId` (e.g. the clinic that issued the
  * invite) first, then the record's clinics. Returns the local part, or null when none can be made.
  */
-export async function ensureLoginId(accountId: Types.ObjectId | string, preferTenantId?: Types.ObjectId | string): Promise<string | null> {
+export async function ensureLoginId(accountId: string, preferTenantId?: string): Promise<string | null> {
   const account = await findEmcrAccount({ id: String(accountId) });
   if (!account) return null;
   if (account.loginId) return account.loginId;

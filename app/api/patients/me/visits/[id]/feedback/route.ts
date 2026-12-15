@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import Visit from '@/models/Visit';
 import logger from '@/lib/logger';
 import { createAuditLog } from '@/lib/audit';
 import { applyRateLimit, getClientIp, rateLimiters } from '@/lib/middleware/rate-limit';
 import { feedbackExpired, parseFeedbackInput, submitVisitFeedback } from '@/lib/visit-feedback';
 import { ownedRecordContext, isOwnedRecordError, recordNotFound } from '../../../_lib/owned-record';
-import { PATIENT_VISIT_VISIBLE } from '../../../_lib/visit-fields';
+import { feedbackRequestedVisit } from '@/lib/data/patient-app-records';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * POST /api/patients/me/visits/[id]/feedback
@@ -27,12 +27,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const limited = await applyRateLimit(request, rateLimiters.api, `patient-feedback:${session.guardianId ?? session.patientId}`);
     if (limited) return limited;
 
-    const visit = await Visit.findOne({ ...ctx.filter, ...PATIENT_VISIT_VISIBLE, feedbackRequested: true })
-      .select('_id tenantId patient date')
-      .lean<{ _id: unknown; tenantId?: unknown; patient?: unknown; date?: Date } | null>();
+    const visit = await feedbackRequestedVisit(ctx.scope, ctx.id);
     if (!visit || feedbackExpired(visit.date)) return recordNotFound('Visit');
 
-    const parsed = parseFeedbackInput(await request.json().catch(() => ({})));
+    const parsed = parseFeedbackInput(await readJson(request).catch(() => ({})));
     if (!parsed.ok) return NextResponse.json({ success: false, error: parsed.error }, { status: 400 });
 
     const result = await submitVisitFeedback(visit, parsed.input, { ipAddress: getClientIp(request.headers) });
@@ -48,7 +46,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       action: 'create',
       resource: 'visit',
       resourceId: String(visit._id),
-      dataSubject: visit.patient as any,
+      dataSubject: visit.patient,
       description: `Patient gave visit feedback from the app${session.guardianId ? ' (for a family member)' : ''}: ${parsed.input.overallRating}/5`,
       metadata: { channel: 'app' },
     });

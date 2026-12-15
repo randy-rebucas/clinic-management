@@ -1,8 +1,7 @@
 import { NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
-import { OPEN_CLAIMS_LIMIT, listDrafts, listOpenClaims } from '@/lib/hmo-claims';
+import { OPEN_CLAIMS_LIMIT, listDrafts, listOpenClaims } from '@/lib/data/hmo-claims';
 
 /**
  * GET: claims billed to a payer and not yet sent (oldest first, at most OPEN_CLAIMS_LIMIT), and
@@ -15,7 +14,6 @@ export async function GET() {
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const [claims, drafts] = await Promise.all([listOpenClaims(ctx.tenantId), listDrafts(ctx.tenantId)]);
     return NextResponse.json({ success: true, data: { claims, drafts, limited: claims.length >= OPEN_CLAIMS_LIMIT } });
   } catch (error) {

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { countTeamMembers } from '@/lib/data/reps';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { createTeamCheckout, RepCheckoutError } from '@/lib/rep-billing';
 import { requireRepSession, isRepSessionError } from '../../_lib/rep-session';
@@ -25,7 +25,7 @@ export async function POST(request: NextRequest) {
     const ctx = await requireTeamManager(rep);
     if (isTeamError(ctx)) return ctx;
 
-    const members = await MedicalRepresentative.countDocuments({ teamId: ctx.team._id });
+    const members = await countTeamMembers(ctx.team._id);
     if (parsed.data.seats < members) {
       return teamError(400, `The team has ${members} members; buy at least ${members} seats.`, 'TOO_FEW_SEATS');
     }

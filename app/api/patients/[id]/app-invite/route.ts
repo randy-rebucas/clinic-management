@@ -21,6 +21,7 @@ import {
 } from '@/lib/emcr/invite';
 import { generateTempPassword, setAccountPassword } from '@/lib/emcr/password';
 import { fullLoginId } from '@/lib/emcr/login-id';
+import { readJson } from '@/lib/api/validate';
 
 type PatientRow = PatientContact;
 
@@ -136,7 +137,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request format' }, { status: 400 });
   }

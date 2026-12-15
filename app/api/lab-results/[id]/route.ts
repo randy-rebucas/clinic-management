@@ -1,13 +1,22 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import LabResult from '@/models/LabResult';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
-import User from '@/models/User';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { logRecordOpened } from '@/lib/audit';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
-import { parseBody, isValidationError, escapeRegex } from '@/lib/api/validate';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
+import { parseBody, isValidationError } from '@/lib/api/validate';
+import { patientAtClinic } from '@/lib/data/appointments';
+import { visitExists } from '@/lib/data/visits';
+import { findTenantAccount } from '@/lib/data/users';
+import {
+  LabInputError,
+  getLab,
+  getLabRow,
+  labDocs,
+  labHistory,
+  orderTests,
+  populateLabs,
+  updateLab,
+  type LabChanges,
+} from '@/lib/data/lab-results';
 import { updateLabResultSchema } from '@/lib/lab-result-schema';
 import { LAB_STAFF_FIELDS, LAB_STAFF_TRANSITIONS, RESULT_FIELDS, canReviewLabs, isLabRole } from '@/lib/lab-results';
 
@@ -17,7 +26,7 @@ export async function GET(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'lab-results', 'read');
   if (permissionCheck) {
@@ -25,55 +34,42 @@ export async function GET(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Lab result');
 
     // File contents (inline data URLs) are not sent; files open through ./files/[fileId].
-    const labResult = await LabResult.findOne(tenantFilter(tenantId, { _id: id }))
-      .select('-thirdPartyLab.apiKey -attachments.url')
-      .populate({ path: 'patient', select: 'firstName lastName patientCode email phone dateOfBirth', match: { tenantIds: tenantObjectId } })
-      .populate({ path: 'visit', select: 'visitCode date visitType', match: { tenantId: tenantObjectId } })
-      .populate({ path: 'orderedBy', select: 'name email', match: { tenantId: tenantObjectId } })
-      .populate('receivedBy', 'name email')
-      .populate('performedBy', 'name email')
-      .populate('reviewedBy', 'name email');
-
+    const labResult = await getLab(tenantId, id, {
+      attachments: true,
+      populate: {
+        patientFields: ['firstName', 'lastName', 'patientCode', 'email', 'phone', 'dateOfBirth'],
+        visitFields: ['visitCode', 'date', 'visitType'],
+        users: ['orderedBy', 'receivedBy', 'performedBy', 'reviewedBy'],
+      },
+    });
     if (!labResult) return notFound('Lab result');
+    const patientId = String(labResult.patient?._id ?? (await getLabRow(tenantId, id))?.patientId ?? '');
 
     // The patient's earlier results for the same test, so each value can be read against the last.
     const testType = String(labResult.request?.testType ?? '').trim();
-    const history = testType
-      ? await LabResult.find(
-          tenantFilter(tenantId, {
-            _id: { $ne: labResult._id },
-            patient: labResult.patient?._id ?? labResult.patient,
-            'request.testType': new RegExp(`^${escapeRegex(testType)}$`, 'i'),
-            status: { $in: ['completed', 'reviewed'] },
-            results: { $exists: true },
-            orderDate: { $lte: labResult.orderDate ?? new Date() },
-          })
-        )
-          .select('requestCode orderDate resultDate results abnormalFlags')
-          .sort({ resultDate: -1, orderDate: -1 })
-          .limit(6)
-          .lean()
-      : [];
+    const history = testType && patientId ? await labHistory(tenantId, { _id: labResult._id, patient: patientId, testType, orderDate: labResult.orderDate }) : [];
 
     // Every test placed in the same order (this one included), so staff can move between them.
-    const orderTests = labResult.orderCode
-      ? await LabResult.find(tenantFilter(tenantId, { orderCode: labResult.orderCode }))
-          // Values too: results for the whole order are entered on one screen.
-          .select('requestCode request.testType request.urgency status results referenceRanges abnormalFlags interpretation resultDate')
-          .sort({ requestCode: 1 })
-          .limit(50)
-          .lean()
+    // Values too: results for the whole order are entered on one screen.
+    const orderTestDocs = labResult.orderCode
+      ? (await orderTests(tenantId, labResult.orderCode)).map((t) =>
+          Object.fromEntries(
+            ['_id', 'requestCode', 'status', 'results', 'referenceRanges', 'abnormalFlags', 'interpretation', 'resultDate']
+              .filter((k) => t[k] !== undefined)
+              .map((k) => [k, t[k]])
+              .concat([['request', { testType: t.request?.testType, urgency: t.request?.urgency }]])
+          )
+        )
       : [];
 
     after(() =>
-      logRecordOpened({ session, tenantId, resource: 'lab_result', resourceId: id, patientId: (labResult.patient as any)?._id, request })
+      logRecordOpened({ session, tenantId, resource: 'lab_result', resourceId: id, patientId: patientId || undefined, request })
     );
-    return NextResponse.json({ success: true, data: labResult, history, orderTests: orderTests.length > 1 ? orderTests : [] });
+    return NextResponse.json({ success: true, data: labResult, history, orderTests: orderTestDocs.length > 1 ? orderTestDocs : [] });
   } catch (error: any) {
     console.error('Error fetching lab result:', error);
     return NextResponse.json(
@@ -89,7 +85,7 @@ export async function PUT(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'lab-results', 'update');
   if (permissionCheck) {
@@ -97,7 +93,6 @@ export async function PUT(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Lab result');
 
@@ -113,23 +108,22 @@ export async function PUT(
       return NextResponse.json({ success: false, error: 'Lab staff can only update progress and results' }, { status: 403 });
     }
 
-    if (body.patient && !(await Patient.exists({ _id: body.patient, tenantIds: tenantObjectId }))) {
+    if (body.patient && !(await patientAtClinic(tenantId, body.patient))) {
       return NextResponse.json({ success: false, error: 'Invalid patient' }, { status: 400 });
     }
-    if (body.visit && !(await Visit.exists({ _id: body.visit, tenantId: tenantObjectId }))) {
+    if (body.visit && !(await visitExists(tenantId, body.visit))) {
       return NextResponse.json({ success: false, error: 'Invalid visit' }, { status: 400 });
     }
-    if (body.orderedBy && body.orderedBy !== session.userId && !(await User.exists({ _id: body.orderedBy, tenantId: tenantObjectId }))) {
+    if (body.orderedBy && body.orderedBy !== session.userId && !(await findTenantAccount(tenantId, { id: body.orderedBy.toLowerCase() }))) {
       return NextResponse.json({ success: false, error: 'Invalid staff member' }, { status: 400 });
     }
 
-    const update: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(body)) {
-      if (value !== undefined) update[key] = value;
+    // The reviewer is always the current user; never taken from the body.
+    const { reviewedBy: _rb, reviewedAt: _ra, ...given } = body;
+    const update: LabChanges = {};
+    for (const [key, value] of Object.entries(given)) {
+      if (value !== undefined) (update as Record<string, unknown>)[key] = value;
     }
-    // reviewer is always the current user; never taken from the body
-    delete update.reviewedBy;
-    delete update.reviewedAt;
     if ((body.results || body.status === 'completed') && !body.resultDate) {
       update.resultDate = new Date();
     }
@@ -137,21 +131,13 @@ export async function PUT(
       update.reviewedBy = session.userId;
       update.reviewedAt = new Date();
     }
-    // thirdPartyLab is a subdocument: only set the provided descriptive fields.
-    if (body.thirdPartyLab) {
-      delete update.thirdPartyLab;
-      for (const [key, value] of Object.entries(body.thirdPartyLab)) {
-        if (value !== undefined) update[`thirdPartyLab.${key}`] = value;
-      }
-    }
 
-    const query = tenantFilter(tenantId, { _id: id });
-    const oldLabResult = await LabResult.findOne(query).select('status receivedBy performedBy').lean() as any;
-    if (!oldLabResult) return notFound('Lab result');
+    const old = await getLabRow(tenantId, id);
+    if (!old) return notFound('Lab result');
 
     const labStaff = isLabRole(session.role);
     if (labStaff) {
-      const allowed = LAB_STAFF_TRANSITIONS[oldLabResult.status];
+      const allowed = LAB_STAFF_TRANSITIONS[old.status];
       if (!allowed) {
         return NextResponse.json(
           { success: false, error: 'This result has been reviewed or cancelled; changes now go through the clinician' },
@@ -166,50 +152,42 @@ export async function PUT(
       }
     }
 
-    const unset: Record<string, ''> = {};
+    const unset: NonNullable<LabChanges['unset']> = [];
     const changesResult = RESULT_FIELDS.some((f) => body[f as keyof typeof body] !== undefined);
-    if (oldLabResult.status === 'reviewed' && changesResult && body.status !== 'reviewed') {
+    if (old.status === 'reviewed' && changesResult && body.status !== 'reviewed') {
       // The sign-off covered the old values: changed results go back for review.
       update.status = 'completed';
-      unset.reviewedBy = '';
-      unset.reviewedAt = '';
+      unset.push('reviewedBy', 'reviewedAt');
     }
-    const newStatus = (update.status as string | undefined) ?? oldLabResult.status;
-    const statusChangedToCompleted = oldLabResult.status !== 'completed' && newStatus === 'completed';
-    const statusChangedToReviewed = oldLabResult.status !== 'reviewed' && newStatus === 'reviewed';
+    const newStatus = update.status ?? old.status;
+    const statusChangedToCompleted = old.status !== 'completed' && newStatus === 'completed';
+    const statusChangedToReviewed = old.status !== 'reviewed' && newStatus === 'reviewed';
     // A result the lab completes is only shared with the patient after a clinician reviews it.
     if (labStaff && statusChangedToCompleted) update.awaitingReview = true;
-    if (statusChangedToReviewed) unset.awaitingReview = '';
+    if (statusChangedToReviewed) unset.push('awaitingReview');
 
     // Who took the request in, and who entered the results: the first person to do each.
-    if (body.status === 'in-progress' && !oldLabResult.receivedBy) {
+    if (body.status === 'in-progress' && !old.receivedById) {
       update.receivedBy = session.userId;
       update.receivedAt = new Date();
     }
-    if ((body.results || body.status === 'completed') && !oldLabResult.performedBy) {
+    if ((body.results || body.status === 'completed') && !old.performedById) {
       update.performedBy = session.userId;
     }
+    update.unset = unset;
 
-    const labResult = await LabResult.findOneAndUpdate(query, { $set: update, ...(Object.keys(unset).length ? { $unset: unset } : {}) }, {
-      new: true,
-      runValidators: true,
-    }).select('-thirdPartyLab.apiKey -attachments.url');
+    const saved = await updateLab(tenantId, id, update);
+    if (!saved) return notFound('Lab result');
 
-    if (!labResult) return notFound('Lab result');
-
-    await labResult.populate({ path: 'patient', select: 'firstName lastName patientCode email phone', match: { tenantIds: tenantObjectId } });
-    await labResult.populate({ path: 'visit', select: 'visitCode date', match: { tenantId: tenantObjectId } });
-    await labResult.populate({ path: 'orderedBy', select: 'name email', match: { tenantId: tenantObjectId } });
-    await labResult.populate('receivedBy', 'name email');
-    await labResult.populate('performedBy', 'name email');
-    await labResult.populate('reviewedBy', 'name email');
+    const [labResult] = await labDocs([saved], { attachments: true });
+    await populateLabs(tenantId, [labResult], { users: ['orderedBy', 'receivedBy', 'performedBy', 'reviewedBy'] });
 
     if (labStaff && statusChangedToCompleted) {
-      const held = { _id: labResult._id, orderedBy: labResult.orderedBy, request: labResult.request };
+      const held = { _id: saved.id, orderedBy: saved.orderedById, request: { testType: saved.requestTestType ?? undefined } };
       after(async () => {
         try {
           const { notifyDoctorToReview } = await import('@/lib/automations/lab-notifications');
-          await notifyDoctorToReview(held, tenantObjectId);
+          await notifyDoctorToReview(held, tenantId);
         } catch (error) {
           console.error('Error asking for lab result review:', error);
         }
@@ -217,22 +195,22 @@ export async function PUT(
         // order, sent once the rest of it, saved right after this, has had a moment to land.
         try {
           const { sendResultsInNotice, RESULTS_IN_SETTLE_MS } = await import('@/lib/automations/lab-notifications');
-          await sendResultsInNotice(held._id, tenantObjectId, { settleMs: RESULTS_IN_SETTLE_MS });
+          await sendResultsInNotice(held._id, tenantId, { settleMs: RESULTS_IN_SETTLE_MS });
         } catch (error) {
           console.error('Error telling the patient their lab results are in:', error);
         }
       });
     }
 
-    const tellPatient = statusChangedToReviewed || (statusChangedToCompleted && !labResult.awaitingReview);
-    if (tellPatient && !labResult.notificationSent) {
-      const labResultId = labResult._id;
+    const tellPatient = statusChangedToReviewed || (statusChangedToCompleted && !saved.awaitingReview);
+    if (tellPatient && !saved.notificationSent) {
+      const labResultId = saved.id;
       after(async () => {
         try {
           const { sendLabResultNotification } = await import('@/lib/automations/lab-notifications');
           await sendLabResultNotification({
             labResultId,
-            tenantId: tenantObjectId,
+            tenantId,
             sendSMS: true,
             sendEmail: true,
             sendNotification: true,
@@ -246,7 +224,7 @@ export async function PUT(
     return NextResponse.json({ success: true, data: labResult });
   } catch (error: any) {
     console.error('Error updating lab result:', error);
-    if (error.name === 'ValidationError' || error.name === 'CastError') {
+    if (error instanceof LabInputError) {
       return NextResponse.json(
         { success: false, error: 'Invalid lab result data' },
         { status: 400 }

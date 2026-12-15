@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
+import { setBillingProfile } from '@/lib/data/subscriptions';
 import { refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
@@ -29,8 +28,7 @@ export async function PUT(request: NextRequest) {
   const parsed = await parseBody(request, Schema);
   if (isValidationError(parsed)) return parsed;
 
-  await connectDB();
-  await Tenant.updateOne({ _id: ctx.tenantObjectId }, { $set: { billingProfile: parsed.data } });
+  await setBillingProfile(ctx.tenantId, parsed.data);
   await createAuditLog({
     userId: ctx.session.userId,
     userEmail: ctx.session.email,

@@ -1,9 +1,7 @@
 import { after } from 'next/server';
 import 'server-only';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import SupportRequest, { type SupportReplyAuthor, type SupportStatus } from '@/models/SupportRequest';
+import { appendSupportReply, type SupportReplyAuthor, type SupportStatus } from '@/lib/data/support';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { platformAdminEmails } from '@/lib/platform-auth';
 import { supportReference } from '@/lib/platform-console';
@@ -136,9 +134,8 @@ export async function notifyRequesterInApp(
 
 /** Push the stored notification to the rep's phone, opening Support, unless they switched push off. */
 async function pushRepSupport(userId: string, id: string, title: string, message: string, tag: string, notificationId: string | null) {
-  const MedicalRepresentative = (await import('@/models/MedicalRepresentative')).default;
-  const profile = await MedicalRepresentative.findOne({ userId }).select('notificationsEnabled').lean<{ notificationsEnabled?: boolean } | null>();
-  if (profile?.notificationsEnabled === false) return;
+  const { repPushEnabledForUser } = await import('@/lib/data/reps');
+  if ((await repPushEnabledForUser(userId)) === false) return;
   const { pushRepNotice } = await import('@/lib/rep-notify');
   await pushRepNotice(
     userId,
@@ -161,30 +158,28 @@ export async function addSupportReply(opts: {
   tenantId?: string;
   clinicName?: string;
 }) {
-  if (!Types.ObjectId.isValid(opts.id)) return null;
-  await connectDB();
-  const filter: Record<string, unknown> = { _id: opts.id };
-  if (opts.tenantId) filter.tenantId = new Types.ObjectId(opts.tenantId);
-  const ticket = await SupportRequest.findOne(filter).select('status email subject tenantId userId source').lean<any>();
-  if (!ticket) return null;
-
-  let status: SupportStatus = opts.status ?? ticket.status;
-  if (!opts.status) {
-    if (opts.authorType === 'requester' && (ticket.status === 'resolved' || ticket.status === 'closed')) status = 'open';
-    if (opts.authorType === 'platform' && ticket.status === 'open') status = 'in-progress';
-  }
-  const now = new Date();
-  await SupportRequest.updateOne(filter, {
-    $push: { replies: { authorType: opts.authorType, authorEmail: opts.authorEmail, message: opts.message, createdAt: now } },
-    $set: { status, lastActivityAt: now, lastReplyBy: opts.authorType },
+  const result = await appendSupportReply({
+    id: opts.id,
+    tenantId: opts.tenantId,
+    authorType: opts.authorType,
+    authorEmail: opts.authorEmail,
+    message: opts.message,
+    nextStatus: (current) => {
+      if (opts.status) return opts.status;
+      if (opts.authorType === 'requester' && (current === 'resolved' || current === 'closed')) return 'open';
+      if (opts.authorType === 'platform' && current === 'open') return 'in-progress';
+      return current;
+    },
   });
+  if (!result) return null;
+  const { ticket, status } = result;
 
   if (opts.authorType === 'platform') {
     // Patient requests from phone-only accounts have no email: the team replies by text or call.
-    if (ticket.email) after(() => notifyRequester(ticket.email, opts.id, ticket.subject, opts.message, status));
-    await notifyRequesterInApp(ticket, opts.id, `Support replied: ${ticket.subject}`, opts.message);
+    if (ticket.email) after(() => notifyRequester(ticket.email!, ticket.id, ticket.subject, opts.message, status));
+    await notifyRequesterInApp(ticket, ticket.id, `Support replied: ${ticket.subject}`, opts.message);
   } else {
-    after(() => notifyPlatformTeam(opts.id, ticket.subject, opts.clinicName ?? 'a clinic', opts.authorEmail, opts.message, false));
+    after(() => notifyPlatformTeam(ticket.id, ticket.subject, opts.clinicName ?? 'a clinic', opts.authorEmail, opts.message, false));
   }
   return { status };
 }

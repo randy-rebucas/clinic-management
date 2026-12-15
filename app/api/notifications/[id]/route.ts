@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Notification from '@/models/Notification';
+import { deleteOwnNotification, getOwnNotification, notificationDoc, setOwnNotificationRead } from '@/lib/data/notifications';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { requireNotificationScope, isNotificationScopeError } from '../_lib/scope';
@@ -17,14 +16,13 @@ export async function GET(
   if (isNotificationScopeError(scope)) return scope;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Notification');
 
-    const notification = await Notification.findOne({ ...scope.ownFilter, _id: id });
+    const notification = await getOwnNotification(scope.owner, id);
     if (!notification) return notFound('Notification');
 
-    return NextResponse.json({ success: true, data: notification });
+    return NextResponse.json({ success: true, data: notificationDoc(notification) });
   } catch (error: any) {
     console.error('Error fetching notification:', error);
     return NextResponse.json(
@@ -42,7 +40,6 @@ export async function PUT(
   if (isNotificationScopeError(scope)) return scope;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Notification');
 
@@ -50,20 +47,10 @@ export async function PUT(
     if (isValidationError(parsed)) return parsed;
     const { read } = parsed.data;
 
-    const query = { ...scope.ownFilter, _id: id };
-    const notification = await Notification.findOne(query);
-    if (!notification) return notFound('Notification');
+    const updated = await setOwnNotificationRead(scope.owner, id, read);
+    if (!updated) return notFound('Notification');
 
-    const update = read
-      ? { $set: { read: true, readAt: notification.read ? notification.readAt : new Date() } }
-      : { $set: { read: false }, $unset: { readAt: 1 } };
-
-    const updatedNotification = await Notification.findOneAndUpdate(query, update, {
-      new: true,
-      runValidators: true,
-    });
-
-    return NextResponse.json({ success: true, data: updatedNotification });
+    return NextResponse.json({ success: true, data: notificationDoc(updated) });
   } catch (error: any) {
     console.error('Error updating notification:', error);
     return NextResponse.json(
@@ -81,11 +68,10 @@ export async function DELETE(
   if (isNotificationScopeError(scope)) return scope;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Notification');
 
-    const deleted = await Notification.findOneAndDelete({ ...scope.ownFilter, _id: id });
+    const deleted = await deleteOwnNotification(scope.owner, id);
     if (!deleted) return notFound('Notification');
 
     return NextResponse.json({ success: true, data: {} });

@@ -1,7 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { Types } from 'mongoose';
 
-const TENANT = new Types.ObjectId('507f1f77bcf86cd799439001');
+const TENANT = '507f1f77bcf86cd799439001';
 const REYES = '507f1f77bcf86cd799439041';
 const CRUZ = '507f1f77bcf86cd799439042';
 const JUAN = '507f1f77bcf86cd799439051';
@@ -9,23 +8,28 @@ const VISIT = '507f1f77bcf86cd799439061';
 
 vi.mock('server-only', () => ({}));
 vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
-const rows = (list: unknown[]) => ({ find: vi.fn(() => ({ select: () => ({ lean: async () => list }) })) });
-vi.mock('@/models/Doctor', () => ({
-  default: rows([
-    { _id: REYES, title: 'Dr.', firstName: 'Ana', lastName: 'Reyes' },
-    { _id: CRUZ, title: 'Dra.', firstName: 'Liza', lastName: 'Cruz' },
-  ]),
+const DOCTORS = [
+  { _id: REYES, title: 'Dr.', firstName: 'Ana', lastName: 'Reyes' },
+  { _id: CRUZ, title: 'Dra.', firstName: 'Liza', lastName: 'Cruz' },
+];
+const PATIENTS = [{ _id: JUAN, firstName: 'Juan', lastName: 'Dela Cruz' }];
+const VISITS = [{ _id: VISIT, visitCode: 'V-0042' }];
+vi.mock('@/lib/data/specializations', () => ({ specializationNames: vi.fn(async () => new Map()) }));
+vi.mock('@/lib/data/referrals', () => ({
+  referralPartyRecords: vi.fn(async (_t: string, ids: { doctors?: string[]; patients?: string[]; visits?: string[] }) => ({
+    doctors: DOCTORS.filter((d) => ids.doctors?.includes(d._id)),
+    patients: PATIENTS.filter((p) => ids.patients?.includes(p._id)),
+    visits: VISITS.filter((v) => ids.visits?.includes(v._id)),
+  })),
 }));
-vi.mock('@/models/Patient', () => ({ default: rows([{ _id: JUAN, firstName: 'Juan', lastName: 'Dela Cruz' }]) }));
-vi.mock('@/models/Visit', () => ({ default: rows([{ _id: VISIT, visitCode: 'V-0042' }]) }));
 
 const { referralChanges, changedSentence, partiesWords } = await import('@/app/api/referrals/_lib/referral-audit');
 
 const TZ = 'Asia/Manila';
 const internal = {
   type: 'doctor_to_doctor',
-  referringDoctor: new Types.ObjectId(REYES),
-  receivingDoctor: new Types.ObjectId(CRUZ),
+  referringDoctor: String(REYES),
+  receivingDoctor: String(CRUZ),
   reason: 'Persistent chest pain',
   diagnosis: 'Angina?',
   urgency: 'routine',
@@ -35,7 +39,7 @@ const internal = {
 
 describe('referralChanges', () => {
   it('names doctors instead of their ids', async () => {
-    const changes = await referralChanges(TENANT, { ...internal, receivingDoctor: new Types.ObjectId(REYES), referringDoctor: undefined }, internal, ['receivingDoctor'], TZ);
+    const changes = await referralChanges(TENANT, { ...internal, receivingDoctor: String(REYES), referringDoctor: undefined }, internal, ['receivingDoctor'], TZ);
     expect(changes).toEqual([{ field: 'receivingDoctor', oldValue: 'Dr. Ana Reyes', newValue: 'Dra. Liza Cruz' }]);
   });
 
@@ -59,7 +63,7 @@ describe('referralChanges', () => {
 
   it('logs a status change with the date seen in the clinic’s time zone and the visit by its code', async () => {
     // 7 PM UTC on the 29th is already the 30th in Manila.
-    const seen = { ...internal, status: 'completed', completedDate: new Date('2026-10-29T19:00:00Z'), visit: new Types.ObjectId(VISIT) };
+    const seen = { ...internal, status: 'completed', completedDate: new Date('2026-10-29T19:00:00Z'), visit: String(VISIT) };
     const changes = await referralChanges(TENANT, internal, seen, ['status', 'completedDate', 'visit', 'acceptedDate'], TZ);
     expect(changes).toEqual([
       { field: 'status', oldValue: 'Waiting for a reply', newValue: 'Seen' },
@@ -87,7 +91,7 @@ describe('wording', () => {
     expect(await partiesWords(TENANT, internal)).toBe('Referred the patient to Dra. Liza Cruz');
     expect(await partiesWords(TENANT, { type: 'external', receivingClinic: 'St. Luke’s' })).toBe('Referred the patient to St. Luke’s');
     expect(await partiesWords(TENANT, { type: 'external', referringClinic: 'Mercy Clinic' })).toBe('Recorded a referral from Mercy Clinic');
-    expect(await partiesWords(TENANT, { type: 'patient_to_patient', referringPatient: new Types.ObjectId(JUAN) })).toBe(
+    expect(await partiesWords(TENANT, { type: 'patient_to_patient', referringPatient: String(JUAN) })).toBe(
       'Recorded a patient’s recommendation from Juan Dela Cruz'
     );
   });

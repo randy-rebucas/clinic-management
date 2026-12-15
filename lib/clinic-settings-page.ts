@@ -1,12 +1,9 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
+import { isHexId } from '@/lib/db/ids';
 import { ensureSettings } from '@/lib/data/settings';
 import { getTenantZoneAndCode } from '@/lib/data/tenants';
-import AuditLog from '@/models/AuditLog';
-import Counter from '@/models/Counter';
-import Invoice from '@/models/Invoice';
-import { COUNTER_KEY, highestIssuedByPrefix } from '@/lib/bir-issue';
+import { lastSettingsChange } from '@/lib/data/admin-overview';
+import { COUNTER_KEY, birCounters, highestIssuedByPrefix, lastIssuedSerial } from '@/lib/bir-issue';
 import { checkSubscriptionStatus } from '@/lib/subscription';
 import { hasFeature } from '@/lib/subscription-packages';
 import { getDefaultSettings } from '@/lib/settings';
@@ -40,25 +37,18 @@ function timezones(current: string) {
  * outside services this server has and the last settings change from the audit log.
  */
 export async function loadClinicSettingsPage(tenantIdInput: string): Promise<ClinicSettingsPageData> {
-  if (!Types.ObjectId.isValid(tenantIdInput)) throw new Error('No clinic on this session');
-  const tenantId = new Types.ObjectId(tenantIdInput);
-  await connectDB();
+  if (!isHexId(tenantIdInput)) throw new Error('No clinic on this session');
+  const tenantId = tenantIdInput.toLowerCase();
 
   const [doc, tenant, last, teleconsult, counter, lastSerial] = await Promise.all([
     // Created from defaults if this clinic has none.
     ensureSettings(tenantIdInput) as Promise<Record<string, any>>,
     getTenantZoneAndCode(tenantIdInput),
-    AuditLog.findOne({ tenantId, resource: 'settings' }).sort({ timestamp: -1, createdAt: -1 }).populate('userId', 'name email').lean<any>(),
+    lastSettingsChange(tenantId),
     // The plan's feature only: an ended plan is the subscription page's business, not this switch's.
     checkSubscriptionStatus(tenantId).then((s) => hasFeature(s.plan || 'trial', 'teleconsult'), () => true),
-    Promise.all([
-      Counter.find({ tenantId, key: new RegExp(`^${COUNTER_KEY}(:|$)`) }).select('key seq').lean<{ key: string; seq?: number }[]>(),
-      highestIssuedByPrefix(tenantId),
-    ]),
-    Invoice.findOne({ tenantId, 'bir.serialNo': { $exists: true } })
-      .sort({ 'bir.issuedAt': -1 })
-      .select('bir.serialNo bir.issuedAt')
-      .lean<{ bir?: { serialNo?: string; issuedAt?: Date } } | null>(),
+    Promise.all([birCounters(tenantIdInput), highestIssuedByPrefix(tenantIdInput)]),
+    lastIssuedSerial(tenantIdInput).then((r) => (r ? { bir: r } : null)),
   ]);
   // Per prefix, the number its next serial follows: its counter, or what was printed under it before it had one.
   const [counters, printed] = counter;
@@ -135,8 +125,8 @@ export async function loadClinicSettingsPage(tenantIdInput: string): Promise<Cli
     },
     lastChange: last
       ? {
-          who: last.userId?.name || last.userEmail || 'Someone',
-          at: new Date(last.timestamp ?? last.createdAt).toISOString(),
+          who: last.userName || last.userEmail || 'Someone',
+          at: last.timestamp.toISOString(),
           what: settingsAreasOf(changedPaths).join(', '),
         }
       : null,

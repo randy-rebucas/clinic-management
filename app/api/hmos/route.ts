@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Hmo from '@/models/Hmo';
+import { createHmo, hmoDoc, listHmos } from '@/lib/data/payers';
+import { UNIQUE_VIOLATION, pgError } from '@/lib/db/errors';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { createAuditLog } from '@/lib/audit';
-import { HMO_FIELDS, hmoCreateSchema } from './schema';
+import { hmoCreateSchema } from './schema';
 
 /** GET: the clinic's HMOs, insurers and company accounts, by name. `active=true` for billing pickers. */
 export async function GET(request: NextRequest) {
@@ -15,10 +15,7 @@ export async function GET(request: NextRequest) {
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
-    const query: Record<string, unknown> = { tenantId: ctx.tenantObjectId };
-    if (request.nextUrl.searchParams.get('active') === 'true') query.active = true;
-    const hmos = await Hmo.find(query).select(HMO_FIELDS).collation({ locale: 'en', strength: 2 }).sort({ name: 1 }).limit(500).lean();
+    const hmos = await listHmos(ctx.tenantId, { activeOnly: request.nextUrl.searchParams.get('active') === 'true' });
     return NextResponse.json({ success: true, data: hmos });
   } catch (error) {
     console.error('Error fetching HMOs:', error);
@@ -37,8 +34,8 @@ export async function POST(request: NextRequest) {
   if (isValidationError(parsed)) return parsed;
 
   try {
-    await connectDB();
-    const hmo = await Hmo.create({ ...parsed.data, tenantId: ctx.tenantObjectId });
+    const row = await createHmo(ctx.tenantId, parsed.data);
+    const hmo: Record<string, any> = { ...hmoDoc(row), tenantId: row.tenantId, createdAt: row.createdAt, updatedAt: row.updatedAt };
     await createAuditLog({
       userId: ctx.session.userId,
       userEmail: ctx.session.email,
@@ -51,7 +48,7 @@ export async function POST(request: NextRequest) {
     });
     return NextResponse.json({ success: true, data: hmo }, { status: 201 });
   } catch (error: any) {
-    if (error?.code === 11000) return NextResponse.json({ success: false, error: `${parsed.data.name} is already on the list.` }, { status: 409 });
+    if (pgError(error)?.code === UNIQUE_VIOLATION) return NextResponse.json({ success: false, error: `${parsed.data.name} is already on the list.` }, { status: 409 });
     console.error('Error creating HMO:', error);
     return NextResponse.json({ success: false, error: 'Failed to add the HMO' }, { status: 500 });
   }

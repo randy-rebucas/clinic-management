@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Queue from '@/models/Queue';
 import QRCode from 'qrcode';
-import { Types } from 'mongoose';
+import { getQueueRow } from '@/lib/data/queue';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 import { escapeHtml as e } from '@/lib/document-protection';
@@ -21,11 +19,8 @@ export async function GET(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id } = await params;
-    const queue = isValidId(id)
-      ? await Queue.findOne({ _id: new Types.ObjectId(id), tenantId: ctx.tenantObjectId })
-      : null;
+    const queue = isValidId(id) ? await getQueueRow(ctx.tenantId, id) : null;
 
     if (!queue) {
       return NextResponse.json(
@@ -98,13 +93,13 @@ export async function GET(
       <body>
         <div class="container">
           <h1>Check-in QR Code</h1>
-          <div class="queue-number">${e(queue.queueNumber)}</div>
+          <div class="queue-number">${e(queue.queueNumber ?? '')}</div>
           <div class="qr-code">
             <img src="${qrCodeImage}" alt="QR Code" />
           </div>
           <div class="instructions">
             <p>Scan this QR code at the clinic reception to check in</p>
-            <p>Queue Number: <strong>${e(queue.queueNumber)}</strong></p>
+            <p>Queue Number: <strong>${e(queue.queueNumber ?? '')}</strong></p>
           </div>
         </div>
       </body>

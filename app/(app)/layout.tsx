@@ -13,8 +13,7 @@ import { clinicHostRedirect } from "@/lib/subdomain";
 import { verifySession } from "@/app/lib/dal";
 import TenantNotFound from "@/components/TenantNotFound";
 import ServiceWorkerRegistration from "@/components/ServiceWorkerRegistration";
-import connectDB from "@/lib/mongodb";
-import User from "@/models/User";
+import { userNames } from "@/lib/data/users";
 
 /**
  * The header's account info, read on the server so the header never renders without it.
@@ -24,9 +23,7 @@ import User from "@/models/User";
 async function loadHeaderUser(session: { userId: string; email: string; role: string }) {
   let name = '';
   try {
-    await connectDB();
-    const doc = (await User.findById(session.userId).select('name').lean()) as { name?: string } | null;
-    name = doc?.name?.trim() || '';
+    name = (await userNames([session.userId])).get(session.userId)?.trim() || '';
   } catch (err) {
     console.error('Error loading header user:', err);
   }

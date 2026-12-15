@@ -1,9 +1,9 @@
 import { z } from 'zod';
-import { Types } from 'mongoose';
-import PhilhealthCaseRate from '@/models/PhilhealthCaseRate';
+import { getCaseRateRow } from '@/lib/data/payers';
 import { zObjectId, zShortText } from '@/lib/api/validate';
 import { isPin, formatPin, philhealthBenefit } from '@/lib/philhealth';
 import { roundMoney } from '@/lib/invoice-totals';
+import type { InvoicePhilhealthInput as PhilhealthBlock } from '@/lib/data/invoices';
 
 export const invoicePhilhealthSchema = z.object({
   pin: z.string().trim().refine(isPin, 'A PhilHealth number has 12 digits.'),
@@ -22,10 +22,8 @@ export async function resolvePhilhealth(
   tenantId: string,
   input: InvoicePhilhealthInput,
   bill: { services: number; professionalFee: number }
-): Promise<{ ok: true; value: Record<string, unknown>; benefit: number } | { ok: false; error: string }> {
-  const rate = await PhilhealthCaseRate.findOne({ _id: new Types.ObjectId(input.caseRate), tenantId: new Types.ObjectId(tenantId), active: true })
-    .select('code description amount hciShare pfShare')
-    .lean<{ _id: Types.ObjectId; code: string; description: string; amount: number; hciShare: number; pfShare: number } | null>();
+): Promise<{ ok: true; value: PhilhealthBlock & Record<string, unknown>; benefit: number } | { ok: false; error: string }> {
+  const rate = await getCaseRateRow(tenantId, input.caseRate, { activeOnly: true });
   if (!rate) return { ok: false, error: 'That case rate isn’t on the clinic’s PhilHealth list.' };
   const b = philhealthBenefit(rate, bill);
   return {
@@ -35,20 +33,20 @@ export async function resolvePhilhealth(
       pin: formatPin(input.pin),
       relationship: input.relationship,
       memberName: input.memberName,
-      caseRate: rate._id,
+      caseRate: rate.id,
       caseRateCode: rate.code,
       caseRateDescription: rate.description,
       hciAmount: b.hciAmount,
       pfAmount: b.pfAmount,
       amount: b.total,
       servedOn: input.servedOn,
-      status: 'draft',
+      status: 'draft' as const,
     },
   };
 }
 
 /** Never claim more from PhilHealth than the bill comes to after discounts. */
-export function capBenefit(value: Record<string, unknown>, total: number) {
+export function capBenefit<T extends Record<string, unknown>>(value: T, total: number): T {
   const amount = Number(value.amount) || 0;
   if (amount <= total) return value;
   const scale = total > 0 ? total / amount : 0;

@@ -2,12 +2,14 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 vi.mock('bcryptjs', () => ({ default: { compare: vi.fn(async () => true), hashSync: () => 'x' } }));
-vi.mock('@/models/User', () => ({ default: { findOne: vi.fn(), findById: vi.fn() } }));
-vi.mock('@/models/Role', () => ({ default: { findById: vi.fn() } }));
-vi.mock('@/models/MedicalRepresentative', () => ({ default: { findById: vi.fn(), findOne: vi.fn(), updateOne: vi.fn() } }));
+vi.mock('@/lib/data/reps', () => ({
+  findRepUserForSignIn: vi.fn(),
+  getRepUser: vi.fn(),
+  repProfileOfUser: vi.fn(),
+  touchRepLogin: vi.fn(),
+}));
 vi.mock('@/app/lib/dal', () => ({
   issueSessionToken: vi.fn(),
   SESSION_TTL_SECONDS: 3600,
@@ -29,8 +31,7 @@ vi.mock('@/app/api/medical-representatives/_lib/rep-otp', () => ({ findRepsByVer
 vi.mock('@/lib/medrep-app-signup', () => ({ issueActivationToken: vi.fn(async () => ({ token: 'pass', expiresAt: new Date() })) }));
 vi.mock('@/app/api/auth/2fa/totp', () => ({ verifyUserTotp: vi.fn() }));
 
-import User from '@/models/User';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { findRepUserForSignIn, getRepUser, repProfileOfUser } from '@/lib/data/reps';
 import { consumeOtp } from '@/lib/otp';
 import { verifyPending2faToken } from '@/app/lib/dal';
 import { verifyUserTotp } from '@/app/api/auth/2fa/totp';
@@ -40,19 +41,29 @@ import { verifyRepCredentials } from '@/app/api/medical-representatives/_lib/rep
 import { POST as verifyCode } from '@/app/api/medical-representatives/auth/otp/verify/route';
 import { POST as twoFactor } from '@/app/api/medical-representatives/auth/2fa/route';
 
-const ROLE = { _id: 'role1', name: 'medical-representative' };
-const user = { _id: 'u1', email: 'rep@x.y', password: 'hash', status: 'active', role: ROLE, medicalRepresentativeProfile: 'p1', totpEnabled: true };
+const user = {
+  _id: 'u1',
+  email: 'rep@x.y',
+  tenantId: null,
+  status: 'active',
+  roleId: 'role1',
+  roleName: 'medical-representative',
+  medicalRepresentativeProfile: 'p1',
+  totpEnabled: true,
+  sessionVersion: 0,
+  mustSetPassword: false,
+} as const;
 const DEACTIVATED = { success: false, error: 'Your account has been deactivated. Contact support.', code: 'MEDREP_DEACTIVATED' };
 const post = (body: unknown) => new NextRequest('http://x/api', { method: 'POST', body: JSON.stringify(body) });
 
 function profile(p: Record<string, unknown>) {
-  vi.mocked(MedicalRepresentative.findById).mockResolvedValue({ _id: 'p1', userId: 'u1', ...p } as any);
+  vi.mocked(repProfileOfUser).mockResolvedValue({ id: 'p1', userId: 'u1', ...p } as any);
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.mocked(User.findOne).mockReturnValue({ select: () => ({ populate: async () => user }) } as any);
-  vi.mocked(User.findById).mockReturnValue({ populate: async () => user } as any);
+  vi.mocked(findRepUserForSignIn).mockResolvedValue({ ...user, password: 'hash' });
+  vi.mocked(getRepUser).mockResolvedValue(user);
 });
 
 describe('email + password sign-in', () => {

@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import HmoClaimBatch from '@/models/HmoClaimBatch';
-import Hmo from '@/models/Hmo';
+import { getBatch } from '@/lib/data/hmo-claims';
+import { getHmoRow, hmoDoc } from '@/lib/data/payers';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { getSettings } from '@/lib/settings';
@@ -24,11 +22,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   if (!isValidId(id)) return notFound('Transmittal');
 
   try {
-    await connectDB();
-    const batch = await HmoClaimBatch.findOne({ _id: new Types.ObjectId(id), tenantId: ctx.tenantObjectId }).lean<any>();
+    const batch = await getBatch(ctx.tenantId, id);
     if (!batch) return notFound('Transmittal');
     const [hmo, settings, tz] = await Promise.all([
-      Hmo.findOne({ _id: batch.hmo, tenantId: ctx.tenantObjectId }).lean<any>(),
+      getHmoRow(ctx.tenantId, batch.hmo).then((h) => (h ? hmoDoc(h) : null)),
       getSettings(ctx.tenantId),
       getTenantTimezone(ctx.tenantId),
     ]);

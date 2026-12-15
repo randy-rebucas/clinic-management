@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import PushSubscription from '@/models/PushSubscription';
 import { verifySession } from '@/app/lib/dal';
-import { Types } from 'mongoose';
+import { isHexId } from '@/lib/db/ids';
+import { savePushSubscription } from '@/lib/data/notifications';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 
 // web-push POSTs to the endpoint from our server, so only accept real push services.
@@ -41,7 +40,7 @@ const subscribeSchema = z.object({
 
 export async function POST(request: NextRequest) {
   const session = await verifySession();
-  if (!session || !Types.ObjectId.isValid(session.userId)) {
+  if (!session || !isHexId(session.userId)) {
     return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
   }
 
@@ -55,23 +54,15 @@ export async function POST(request: NextRequest) {
     }
     const { endpoint, keys, userAgent } = parsed.data;
 
-    await connectDB();
-    const tenantId = session.tenantId && Types.ObjectId.isValid(session.tenantId) ? session.tenantId : null;
+    const tenantId = session.tenantId && isHexId(session.tenantId) ? session.tenantId : null;
 
-    await PushSubscription.findOneAndUpdate(
-      { endpoint },
-      {
-        $set: {
-          endpoint,
-          keys: { p256dh: keys.p256dh, auth: keys.auth },
-          userId: new Types.ObjectId(session.userId),
-          ...(userAgent ? { userAgent } : {}),
-          ...(tenantId ? { tenantId: new Types.ObjectId(tenantId) } : {}),
-        },
-        ...(tenantId ? {} : { $unset: { tenantId: 1 } }),
-      },
-      { upsert: true, new: true }
-    );
+    await savePushSubscription({
+      endpoint,
+      keys: { p256dh: keys.p256dh, auth: keys.auth },
+      userId: session.userId,
+      tenantId,
+      userAgent: userAgent || undefined,
+    });
 
     return NextResponse.json({ success: true });
   } catch (error: any) {

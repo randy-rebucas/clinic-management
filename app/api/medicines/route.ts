@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Medicine from '@/models/Medicine';
-import { sanitizeSearch } from '@/lib/utils';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter } from '@/lib/api/tenant-session';
-import { parseBody, isValidationError, escapeRegex } from '@/lib/api/validate';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
+import { createMedicine, listMedicines, medicineNamed } from '@/lib/data/medicines';
+import { parseBody, isValidationError } from '@/lib/api/validate';
 import { createAuditLog } from '@/lib/audit';
 import { isMedicineForm, unitOf } from '@/lib/medicines';
 import { medicineCreateSchema } from './schema';
@@ -19,33 +17,14 @@ export async function GET(request: NextRequest) {
   if (isTenantSessionError(ctx)) return ctx;
 
   try {
-    await connectDB();
-
     const searchParams = request.nextUrl.searchParams;
-    const search = searchParams.get('search');
-    const category = searchParams.get('category');
     const form = searchParams.get('form');
-    const active = searchParams.get('active');
-
-    const query: Record<string, unknown> = tenantFilter(ctx.tenantId);
-
-    if (active === 'false') query.active = false;
-    else if (active !== 'all') query.active = true;
-    if (category) query.category = String(category);
-    if (isMedicineForm(form)) query.form = form;
-    if (search) {
-      const safeSearch = sanitizeSearch(search);
-      query.$or = [
-        { name: { $regex: safeSearch, $options: 'i' } },
-        { genericName: { $regex: safeSearch, $options: 'i' } },
-        { brandNames: { $in: [new RegExp(safeSearch, 'i')] } },
-      ];
-    }
-
-    const medicines = await Medicine.find(query)
-      .sort({ name: 1 })
-      .limit(100)
-      .lean();
+    const medicines = await listMedicines(ctx.tenantId, {
+      active: searchParams.get('active'),
+      category: searchParams.get('category'),
+      form: isMedicineForm(form) ? form : null,
+      search: searchParams.get('search')?.trim().slice(0, 100),
+    });
 
     return NextResponse.json({ success: true, data: medicines });
   } catch (error: any) {
@@ -78,13 +57,7 @@ export async function POST(request: NextRequest) {
   if (!parsed.data.controlledSubstance) delete body.schedule;
 
   try {
-    await connectDB();
-
-    const existing = await Medicine.findOne(
-      tenantFilter(ctx.tenantId, { name: new RegExp(`^${escapeRegex(parsed.data.name)}$`, 'i') })
-    )
-      .select('_id name active')
-      .lean<{ _id: unknown; name: string; active: boolean } | null>();
+    const existing = await medicineNamed(ctx.tenantId, parsed.data.name);
     if (existing) {
       return NextResponse.json(
         {
@@ -92,13 +65,13 @@ export async function POST(request: NextRequest) {
           error: existing.active
             ? `${existing.name} is already on the list.`
             : `${existing.name} was taken off the list. Put it back instead of adding it again.`,
-          existingId: String(existing._id),
+          existingId: existing.id,
         },
         { status: 409 }
       );
     }
 
-    const medicine = await Medicine.create({ ...body, tenantId: ctx.tenantObjectId });
+    const medicine = await createMedicine(ctx.tenantId, body);
 
     await createAuditLog({
       userId: session.userId,
@@ -118,12 +91,6 @@ export async function POST(request: NextRequest) {
     }, { status: 201 });
   } catch (error: any) {
     console.error('Error creating medicine:', error);
-    if (error.name === 'ValidationError' || error.name === 'CastError') {
-      return NextResponse.json(
-        { success: false, error: 'Invalid medicine data' },
-        { status: 400 }
-      );
-    }
     return NextResponse.json(
       { success: false, error: 'Failed to create medicine' },
       { status: 500 }

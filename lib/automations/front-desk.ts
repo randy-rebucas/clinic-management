@@ -2,37 +2,36 @@
 // The patient is on the way out: the receptionist records the payment and hands over the
 // medicines while they're still at the desk.
 
-import connectDB from '@/lib/mongodb';
-import Invoice from '@/models/Invoice';
-import Visit from '@/models/Visit';
-import Prescription from '@/models/Prescription';
+import { invoiceForVisit } from '@/lib/data/invoices';
+import { getVisitRow, populateVisits, visitDocs } from '@/lib/data/visits';
+import { prescriptionsOfVisit } from '@/lib/data/prescriptions';
 import { dispensedPerMedication } from '@/lib/prescription-dispense';
 import type { NotifyStaffOptions } from '@/lib/notify';
-import { Types } from 'mongoose';
+import { type IdLike } from '@/lib/db/ids';
 
 /** Who works the desk; admins stand in where a clinic has no receptionist. */
 const FRONT_DESK_ROLES = ['receptionist'];
 const FRONT_DESK_FALLBACK_ROLES = ['admin', 'owner'];
 
 export interface ClosedVisitNoticeOptions {
-  visitId: string | Types.ObjectId;
-  tenantId: string | Types.ObjectId;
+  visitId: string | IdLike;
+  tenantId: string | IdLike;
   /** Whoever closed the visit; they aren't told about their own action. */
   closedBy?: string;
 }
 
 type VisitForNotice = {
   visitCode?: string;
-  patient?: { _id: Types.ObjectId; firstName?: string; lastName?: string; allergies?: Array<string | { substance?: string }> };
+  patient?: { _id: string; firstName?: string; lastName?: string; allergies?: Array<string | { substance?: string }> } | null;
   provider?: { name?: string };
 };
 
-async function loadVisit(tenantId: Types.ObjectId, visitId: Types.ObjectId) {
-  return Visit.findOne({ _id: visitId, tenantId })
-    .select('visitCode patient provider')
-    .populate('patient', 'firstName lastName allergies')
-    .populate('provider', 'name')
-    .lean<VisitForNotice>();
+async function loadVisit(tenantId: IdLike, visitId: IdLike): Promise<VisitForNotice | null> {
+  const tid = String(tenantId);
+  const row = await getVisitRow(tid, String(visitId));
+  if (!row) return null;
+  const [visit] = await populateVisits(tid, await visitDocs([row]), { patientFields: ['firstName', 'lastName', 'allergies'], providerFields: ['name'] });
+  return visit as VisitForNotice;
 }
 
 const patientNameOf = (visit: VisitForNotice) =>
@@ -41,7 +40,7 @@ const visitLabelOf = (visit: VisitForNotice) => (visit.visitCode ? `visit ${visi
 
 /** A high-priority notice (pushed) to the front desk, or to admins where there's no receptionist. */
 export async function notifyFrontDesk(
-  tenantId: Types.ObjectId,
+  tenantId: IdLike,
   notice: Pick<NotifyStaffOptions, 'title' | 'message' | 'actionUrl' | 'type' | 'metadata' | 'excludeUserId'>
 ): Promise<number> {
   const { notifyStaff, resolveStaffAudience } = await import('@/lib/notify');
@@ -64,17 +63,15 @@ export async function notifyFrontDesk(
  */
 export async function notifyFrontDeskOfClosedVisit(options: ClosedVisitNoticeOptions): Promise<{ recipients: number }> {
   try {
-    await connectDB();
-    const tenantId = new Types.ObjectId(String(options.tenantId));
-    const visitId = new Types.ObjectId(String(options.visitId));
+    const tenantId = String(options.tenantId).toLowerCase();
+    const visitId = String(options.visitId).toLowerCase();
 
-    const [visit, invoice] = await Promise.all([
+    const [visit, found] = await Promise.all([
       loadVisit(tenantId, visitId),
-      Invoice.findOne({ visit: visitId, tenantId })
-        .select('invoiceNumber status outstandingBalance')
-        .lean<{ _id: Types.ObjectId; invoiceNumber: string; status: string; outstandingBalance?: number }>(),
+      invoiceForVisit(String(tenantId), String(visitId)),
     ]);
     if (!visit) return { recipients: 0 };
+    const invoice = found ? { _id: found.id, invoiceNumber: found.invoiceNumber ?? '', status: found.status, outstandingBalance: found.outstandingBalance ?? undefined } : null;
     if (invoice && (invoice.status === 'paid' || invoice.status === 'refunded')) return { recipients: 0 };
 
     const patientName = patientNameOf(visit);
@@ -133,23 +130,23 @@ const allergiesOf = (visit: VisitForNotice) =>
  */
 export async function notifyFrontDeskToDispense(options: ClosedVisitNoticeOptions): Promise<{ recipients: number }> {
   try {
-    await connectDB();
-    const tenantId = new Types.ObjectId(String(options.tenantId));
-    const visitId = new Types.ObjectId(String(options.visitId));
+    const tenantId = String(options.tenantId).toLowerCase();
+    const visitId = String(options.visitId).toLowerCase();
 
     const [visit, prescriptions] = await Promise.all([
       loadVisit(tenantId, visitId),
-      Prescription.find({ visit: visitId, tenantId, status: { $in: ['active', 'partially-dispensed'] } })
-        .select('prescriptionCode medications pharmacyDispenses status')
-        .lean<
-          {
-            _id: Types.ObjectId;
-            prescriptionCode: string;
-            status: string;
-            medications: MedicationForNotice[];
-            pharmacyDispenses?: { items?: { medicationIndex: number; quantity: number }[]; quantityDispensed?: number }[];
-          }[]
-        >(),
+      prescriptionsOfVisit(String(tenantId), String(visitId), { statuses: ['active', 'partially-dispensed'] }).then((rows) =>
+        rows
+          .slice()
+          .reverse()
+          .map((rx) => ({
+            _id: rx._id,
+            prescriptionCode: String(rx.prescriptionCode ?? ''),
+            status: rx.status,
+            medications: rx.medications as MedicationForNotice[],
+            pharmacyDispenses: rx.pharmacyDispenses as { items?: { medicationIndex: number; quantity: number }[]; quantityDispensed?: number }[],
+          }))
+      ),
     ]);
     if (!visit || !prescriptions.length) return { recipients: 0 };
 

@@ -11,8 +11,14 @@ interface EnvConfig {
 }
 
 const envConfig: EnvConfig = {
-  required: ['MONGODB_URI', 'SESSION_SECRET', 'CRON_SECRET', 'ENCRYPTION_KEY'],
+  required: ['DATABASE_URL', 'SESSION_SECRET', 'CRON_SECRET', 'ENCRYPTION_KEY'],
   optional: [
+    'MAINTENANCE_MODE',
+    'MAINTENANCE_UNTIL',
+    'MAINTENANCE_MESSAGE',
+    'MAINTENANCE_BYPASS_TOKEN',
+    'PG_STATEMENT_TIMEOUT',
+    'MONGODB_URI', // Old MongoDB, read only by scripts/pg-migrate and the Mongo maintenance scripts until the cutover copy
     'ROOT_DOMAIN', // Root domain for multi-tenant subdomain detection and the CSRF origin check
     'INSTALL_SECRET', // Bearer secret for /api/install/* (all environments); routes are disabled when unset
     'UPSTASH_REDIS_REST_URL', // Shared rate-limit store (falls back to per-instance memory when unset)
@@ -93,9 +99,9 @@ export function validateEnv(): { valid: boolean; errors: string[] } {
     errors.push('DOCUMENT_SEAL_SECRET must be at least 32 characters long');
   }
 
-  // Validate MONGODB_URI format if set
-  if (process.env.MONGODB_URI && !process.env.MONGODB_URI.startsWith('mongodb://') && !process.env.MONGODB_URI.startsWith('mongodb+srv://')) {
-    errors.push('MONGODB_URI must be a valid MongoDB connection string');
+  // Validate DATABASE_URL format if set
+  if (process.env.DATABASE_URL && !/^postgres(ql)?:\/\//.test(process.env.DATABASE_URL)) {
+    errors.push('DATABASE_URL must be a PostgreSQL connection string (postgres:// or postgresql://)');
   }
 
   // Not fatal, but each leaves a protection off in production; say so at every start.

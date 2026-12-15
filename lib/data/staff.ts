@@ -1,9 +1,20 @@
 import 'server-only';
 
-import { and, asc, eq } from 'drizzle-orm';
+import { and, asc, eq, inArray } from 'drizzle-orm';
 import { getDb, type DbOrTx } from '@/lib/db';
 import { isHexId, newId } from '@/lib/db/ids';
-import { accountants, medicalTechnologists, nurses, receptionists, users } from '@/lib/db/schema';
+import {
+  accountants,
+  conversationMembers,
+  conversations,
+  medicalTechnologists,
+  messages,
+  nurses,
+  permissions,
+  receptionists,
+  userPermissions,
+  users,
+} from '@/lib/db/schema';
 import { ensureProfileAccount, sendAccountInvite, type PresetPassword, type ProfileAccountResult } from './profile-accounts';
 import type { ProfileColumnKey } from './users';
 
@@ -96,7 +107,11 @@ export async function updateStaffProfile(
   return row ? strip(row) : null;
 }
 
-/** Remove a profile added by mistake, with its never-used account (the caller checked that). */
+/**
+ * Remove a profile added by mistake, with its never-used account (the caller checked that) and
+ * what others attached to that account: personal permissions, chat memberships, and the support
+ * thread only it was in. Anything else naming the account throws a foreign key violation.
+ */
 export async function deleteStaffProfile(
   tenantId: string,
   kind: StaffKind,
@@ -107,7 +122,34 @@ export async function deleteStaffProfile(
   const t = STAFF_TABLES[kind];
   await db.transaction(async (tx) => {
     // The account points at the profile (FK), so it goes first.
-    if (accountId) await tx.delete(users).where(and(eq(users.tenantId, tenantId), eq(users.id, accountId)));
+    if (accountId) {
+      // Held first, so nobody can add her to a chat or grant her a permission meanwhile.
+      const [account] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.tenantId, tenantId), eq(users.id, accountId)))
+        .for('update');
+      if (account) {
+        await tx.delete(userPermissions).where(eq(userPermissions.userId, account.id));
+        await tx.delete(permissions).where(eq(permissions.userId, account.id));
+        const left = await tx
+          .delete(conversationMembers)
+          .where(eq(conversationMembers.userId, account.id))
+          .returning({ id: conversationMembers.conversationId });
+        if (left.length) {
+          const threads = await tx
+            .select({ id: conversations.id })
+            .from(conversations)
+            .where(and(inArray(conversations.id, left.map((m) => m.id)), eq(conversations.kind, 'support')));
+          const threadIds = threads.map((c) => c.id);
+          if (threadIds.length) {
+            await tx.delete(messages).where(inArray(messages.conversationId, threadIds));
+            await tx.delete(conversations).where(inArray(conversations.id, threadIds));
+          }
+        }
+        await tx.delete(users).where(eq(users.id, account.id));
+      }
+    }
     await tx.delete(t).where(and(eq(t.tenantId, tenantId), eq(t.id, id)));
   });
 }

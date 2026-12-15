@@ -1,7 +1,6 @@
 import 'server-only';
 import type { NextRequest } from 'next/server';
-import { Types } from 'mongoose';
-import User from '@/models/User';
+import { clinicUserName } from '@/lib/data/chat';
 import { createAuditLog } from '@/lib/audit';
 import type { TenantSession } from '@/lib/api/tenant-session';
 
@@ -13,9 +12,9 @@ import type { TenantSession } from '@/lib/api/tenant-session';
  */
 
 /** The other member's name, for "with Maria Santos". */
-export async function memberName(tenantObjectId: Types.ObjectId, userId: unknown): Promise<string> {
-  const user = await User.findOne({ _id: userId, tenantId: tenantObjectId }).select('name').lean<{ name?: string } | null>();
-  return user?.name?.trim() || 'a former staff member';
+export async function memberName(tenantId: string, userId: string): Promise<string> {
+  const name = await clinicUserName(tenantId, userId);
+  return name?.trim() || 'a former staff member';
 }
 
 export async function logChatChange(

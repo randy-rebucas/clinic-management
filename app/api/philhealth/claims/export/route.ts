@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getSettings } from '@/lib/settings';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { createAuditLog } from '@/lib/audit';
 import { PHILHEALTH_STATUS, philhealthSettingsOf } from '@/lib/philhealth';
-import { exportClaims } from '@/lib/philhealth-claims';
+import { exportClaims } from '@/lib/data/philhealth-claims';
 import { csvCell as cell } from '@/lib/csv';
 
 /**
@@ -20,7 +19,6 @@ export async function GET(request: NextRequest) {
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const [settings, tz] = await Promise.all([getSettings(ctx.tenantId), getTenantTimezone(ctx.tenantId)]);
     const { filingDays } = philhealthSettingsOf(settings.philhealthSettings);
     const rows = await exportClaims(ctx.tenantId, filingDays);

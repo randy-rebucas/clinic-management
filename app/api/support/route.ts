@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import SupportRequest from '@/models/SupportRequest';
-import Tenant from '@/models/Tenant';
+import { clinicSupportRequests, createSupportRequest } from '@/lib/data/support';
+import { clinicDisplayNames } from '@/lib/data/tenants';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { NewTicketSchema, notifyPlatformTeam } from '@/lib/support';
 import { supportReference } from '@/lib/platform-console';
@@ -14,21 +13,16 @@ export async function GET() {
   if (isTenantSessionError(ctx)) return ctx;
   if (!isAdmin(ctx.session)) return refuseAccess(ctx.session, 'Only clinic administrators can contact support');
 
-  await connectDB();
-  const rows = await SupportRequest.find(tenantFilter(ctx.tenantId))
-    .select('subject category status lastReplyBy lastActivityAt createdAt replies._id')
-    .sort({ lastActivityAt: -1, createdAt: -1 })
-    .limit(100)
-    .lean<any[]>();
+  const rows = await clinicSupportRequests(ctx.tenantId, 100);
   return NextResponse.json({
     success: true,
     data: rows.map((r) => ({
-      id: String(r._id),
-      reference: supportReference(String(r._id)),
+      id: r.id,
+      reference: supportReference(r.id),
       subject: r.subject,
       category: r.category,
       status: r.status,
-      replies: r.replies?.length ?? 0,
+      replies: r.replies,
       lastReplyBy: r.lastReplyBy ?? 'requester',
       lastActivityAt: r.lastActivityAt ?? r.createdAt,
     })),
@@ -44,26 +38,21 @@ export async function POST(request: NextRequest) {
   const parsed = await parseBody(request, NewTicketSchema);
   if (isValidationError(parsed)) return parsed;
 
-  await connectDB();
-  const now = new Date();
-  const ticket = await SupportRequest.create({
-    tenantId: ctx.tenantObjectId,
+  const ticket = await createSupportRequest({
+    tenantId: ctx.tenantId,
     userId: ctx.session.userId,
     email: ctx.session.email,
     subject: parsed.data.subject,
     category: parsed.data.category,
     message: parsed.data.message,
-    status: 'open',
     source: 'clinic',
-    lastActivityAt: now,
-    lastReplyBy: 'requester',
   });
 
-  const tenant = await Tenant.findById(ctx.tenantId).select('name displayName').lean<any>();
-  after(() => notifyPlatformTeam(String(ticket._id), parsed.data.subject, tenant?.displayName || tenant?.name || 'a clinic', ctx.session.email, parsed.data.message, true));
+  const clinicName = (await clinicDisplayNames([ctx.tenantId])).get(ctx.tenantId);
+  after(() => notifyPlatformTeam(ticket.id, parsed.data.subject, clinicName || 'a clinic', ctx.session.email, parsed.data.message, true));
 
   return NextResponse.json(
-    { success: true, data: { id: String(ticket._id), reference: supportReference(String(ticket._id)) } },
+    { success: true, data: { id: ticket.id, reference: supportReference(ticket.id) } },
     { status: 201 }
   );
 }

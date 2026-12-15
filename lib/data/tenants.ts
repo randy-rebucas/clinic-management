@@ -172,3 +172,25 @@ export async function tenantLocationCodes(ids: unknown[], db: DbOrTx = getDb()):
     .where(and(inArray(tenants.id, wanted), sql`${tenants.locationCode} is not null`));
   return new Map(rows.map((t) => [t.id, t.locationCode!]));
 }
+
+export type TenantZoneRow = { id: string; name: string; displayName: string | null; timezone: string | null };
+
+const zoneColumns = {
+  id: tenants.id,
+  name: tenants.name,
+  displayName: tenants.displayName,
+  timezone: sql<string | null>`${tenants.settings}->>'timezone'`,
+};
+
+/** Every active clinic with its name and time zone (the automation runs). */
+export async function listActiveTenantZones(db: DbOrTx = getDb()): Promise<TenantZoneRow[]> {
+  return db.select(zoneColumns).from(tenants).where(eq(tenants.status, 'active')).orderBy(tenants.id);
+}
+
+/** One clinic's name and time zone, whatever its status. */
+export async function getTenantZone(tenantId: string, db: DbOrTx = getDb()): Promise<TenantZoneRow | null> {
+  const id = tenantId.toLowerCase();
+  if (!isHexId(id)) return null;
+  const [row] = await db.select(zoneColumns).from(tenants).where(eq(tenants.id, id)).limit(1);
+  return row ?? null;
+}

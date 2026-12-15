@@ -1,17 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { logDataExport } from '@/lib/audit';
 import { patientRecordForClinic } from '@/lib/patient-attachments';
-import {
-  requireTenantSession,
-  isTenantSessionError,
-  patientTenantFilter,
-  tenantFilter,
-  notFound,
-} from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, notFound } from '@/lib/api/tenant-session';
+import { getClinicPatientForExport } from '@/lib/data/patients';
+import { exportPatientVisits } from '@/lib/data/visits';
+import { listAppointments } from '@/lib/data/appointments';
+import { patientPrescriptions } from '@/lib/data/prescriptions';
+import { patientLabs } from '@/lib/data/lab-results';
+import { listInvoices } from '@/lib/data/invoices';
+import { patientDocumentsForExport } from '@/lib/data/patient-erasure';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 
 const exportSchema = z.object({
@@ -31,12 +30,12 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
     const parsed = await parseBody(request, exportSchema);
     if (isValidationError(parsed)) return parsed;
     const { patientId } = parsed.data;
 
-    const patient = await Patient.findOne(patientTenantFilter(tenantId, { _id: patientId })).lean() as any;
+    const pid = patientId.toLowerCase();
+    const patient = (await getClinicPatientForExport(tenantId, pid)) as Record<string, any> | null;
 
     if (!patient) {
       return notFound('Patient');
@@ -44,22 +43,14 @@ export async function POST(request: NextRequest) {
     // Only this clinic's files and family links, and no list of the other clinics they attend.
     const ownRecord = patientRecordForClinic(patient, tenantId);
 
-    const Visit = (await import('@/models/Visit')).default;
-    const Appointment = (await import('@/models/Appointment')).default;
-    const Prescription = (await import('@/models/Prescription')).default;
-    const LabResult = (await import('@/models/LabResult')).default;
-    const Invoice = (await import('@/models/Invoice')).default;
-    const Document = (await import('@/models/Document')).default;
-
-    const scoped = (extra: Record<string, unknown> = {}) => tenantFilter(tenantId, { patient: patientId, ...extra });
-
+    // Oldest first, as the records were stored. Documents leave out file URLs and OCR text.
     const [visits, appointments, prescriptions, labResults, invoices, documents] = await Promise.all([
-      Visit.find(scoped()).lean(),
-      Appointment.find(scoped()).lean(),
-      Prescription.find(scoped()).lean(),
-      LabResult.find(scoped()).lean(),
-      Invoice.find(scoped()).lean(),
-      Document.find(scoped({ status: 'active' })).lean(),
+      exportPatientVisits(tenantId, pid),
+      listAppointments(tenantId, { patientId: pid, limit: 100_000, offset: 0 }).then((r) => r.rows),
+      patientPrescriptions(tenantId, pid, { oldestFirst: true, limit: 100_000 }),
+      patientLabs(tenantId, pid, { oldestFirst: true, limit: 100_000 }),
+      listInvoices(tenantId, { patientId: pid }, { limit: 100_000 }).then((rows) => rows.reverse()),
+      patientDocumentsForExport(tenantId, pid),
     ]);
 
     const exportData = {
@@ -70,10 +61,7 @@ export async function POST(request: NextRequest) {
       prescriptions,
       labResults,
       invoices,
-      documents: documents.map(doc => ({
-        ...doc,
-        url: undefined, // Don't include file URLs in export
-      })),
+      documents,
     };
 
     await logDataExport(

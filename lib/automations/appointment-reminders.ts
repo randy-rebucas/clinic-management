@@ -1,15 +1,14 @@
 // Day-before appointment and follow-up visit reminders (used by /api/cron/reminders)
 
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
-import Visit from '@/models/Visit';
+import { appointmentsDueReminder, claimAppointmentReminder, settleAppointmentReminder } from '@/lib/data/appointments';
+import { claimFollowUpReminder, followUpsDue, settleFollowUpReminder } from '@/lib/data/visits';
 import { getSettings } from '@/lib/settings';
 import { sendSMS, smsSettled, type SMSResult } from '@/lib/sms';
 import { sendPushToPatientDevices, type PushPayload } from '@/lib/push-notifications';
 import { buildAppointmentActionUrl } from '@/lib/appointment-links';
 import { dayRangeOffsetInTz } from '@/lib/tz';
-import { Types } from 'mongoose';
-import { forEachTenant, delivered, displayDate, displayTime, errorMessage, claimForSend, releaseClaim, BATCH_LIMIT, type AutomationTenant } from './shared';
+import { forEachTenant, displayDate, displayTime, errorMessage, BATCH_LIMIT, type AutomationTenant } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 type ReminderRow = { id: string; code?: string; success: boolean; sid?: string; error?: string; pushed?: boolean };
 
@@ -17,7 +16,7 @@ type ReminderRow = { id: string; code?: string; success: boolean; sid?: string; 
 async function smsIfPhone(
   phone: string | undefined,
   message: string,
-  tenantId: Types.ObjectId,
+  tenantId: IdLike,
   template: string
 ): Promise<SMSResult | null> {
   if (!phone) return null;
@@ -25,7 +24,7 @@ async function smsIfPhone(
 }
 
 /** Push to the patient's app (and their family managers'). Never throws; true when a device got it. */
-async function pushReminder(patientId: unknown, payload: PushPayload, tenantId: Types.ObjectId): Promise<boolean> {
+async function pushReminder(patientId: unknown, payload: PushPayload, tenantId: IdLike): Promise<boolean> {
   try {
     return (await sendPushToPatientDevices(String(patientId), payload, { tenantId })).sent;
   } catch (error) {
@@ -46,15 +45,7 @@ async function sendTenantAppointmentReminders(tenant: AutomationTenant): Promise
   if (settings?.communicationSettings?.appointmentReminders === false) return [];
 
   const { start, end } = dayRangeOffsetInTz(1, new Date(), tenant.timezone);
-  const appointments = await Appointment.find({
-    tenantId: tenant.tenantObjectId,
-    status: { $in: ['pending', 'scheduled', 'confirmed'] },
-    reminderSentAt: { $exists: false },
-    $or: [{ appointmentDate: { $gte: start, $lte: end } }, { scheduledAt: { $gte: start, $lte: end } }],
-  })
-    .populate('patient', 'firstName lastName phone')
-    .populate('doctor', 'firstName lastName')
-    .limit(BATCH_LIMIT);
+  const appointments = await appointmentsDueReminder(tenant.tenantId, start, end, BATCH_LIMIT);
 
   const clinicName = settings?.clinicName || tenant.name || 'the clinic';
   const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://your-clinic.com';
@@ -67,8 +58,8 @@ async function sendTenantAppointmentReminders(tenant: AutomationTenant): Promise
       if (!patient?._id) continue;
 
       const doctor = appointment.doctor as any;
-      const dateText = displayDate(appointment.appointmentDate || appointment.scheduledAt, tenant.timezone);
-      const timeText = displayTime(appointment.appointmentTime);
+      const dateText = displayDate((appointment.appointmentDate || appointment.scheduledAt) as Date, tenant.timezone);
+      const timeText = displayTime(appointment.appointmentTime as string | undefined);
       let message =
         `Reminder from ${clinicName}: you have an appointment with ${doctor ? `Dr. ${doctor.firstName} ${doctor.lastName}` : 'your doctor'} ` +
         `tomorrow (${dateText}) at ${timeText}.` +
@@ -78,27 +69,22 @@ async function sendTenantAppointmentReminders(tenant: AutomationTenant): Promise
         message += ` Confirm: ${buildAppointmentActionUrl(baseUrl, id, 'yes')}`;
       }
 
-      const own = { _id: appointment._id, tenantId: tenant.tenantObjectId };
-      if (!(await claimForSend(Appointment, { ...own, reminderSentAt: { $exists: false } }, 'reminderClaimedAt'))) continue;
-      const smsResult = await smsIfPhone(patient.phone, message, tenant.tenantObjectId, 'appointment-reminder');
+      if (!(await claimAppointmentReminder(tenant.tenantId, id))) continue;
+      const smsResult = await smsIfPhone(patient.phone, message, tenant.tenantId, 'appointment-reminder');
       // Lock-screen text: when, never who or why.
       const pushed = await pushReminder(patient._id, {
         title: 'Appointment Tomorrow',
         body: `${dateText} at ${timeText}. Tap for details.`,
         tag: `appointment-reminder-${id}`,
         url: `/appointments/${id}`,
-      }, tenant.tenantObjectId);
+      }, tenant.tenantId);
 
-      if (smsSettled(smsResult) || pushed) {
-        await Appointment.updateOne(own, { $set: { reminderSentAt: new Date() }, $unset: { reminderClaimedAt: '' } });
-      } else {
-        await releaseClaim(Appointment, own, 'reminderClaimedAt');
-      }
+      await settleAppointmentReminder(tenant.tenantId, id, smsSettled(smsResult) || pushed);
       // No phone and no app to reach: nothing was attempted, as before.
       if (!smsResult && !pushed) continue;
       results.push({
         id,
-        code: appointment.appointmentCode,
+        code: appointment.appointmentCode as string | undefined,
         success: !!smsResult?.success || pushed,
         sid: smsResult?.sid,
         error: pushed ? undefined : smsResult?.error,
@@ -121,14 +107,7 @@ async function sendTenantVisitReminders(tenant: AutomationTenant): Promise<Remin
   if (settings?.communicationSettings?.appointmentReminders === false) return [];
 
   const { start, end } = dayRangeOffsetInTz(1, new Date(), tenant.timezone);
-  const visits = await Visit.find({
-    tenantId: tenant.tenantObjectId,
-    followUpDate: { $gte: start, $lte: end },
-    followUpReminderSent: { $ne: true },
-    status: { $ne: 'cancelled' },
-  })
-    .populate('patient', 'firstName lastName phone')
-    .limit(BATCH_LIMIT);
+  const visits = await followUpsDue(tenant.tenantId, start, end, BATCH_LIMIT);
 
   const clinicName = settings?.clinicName || tenant.name || 'the clinic';
   const results: ReminderRow[] = [];
@@ -137,33 +116,30 @@ async function sendTenantVisitReminders(tenant: AutomationTenant): Promise<Remin
     const id = String(visit._id);
     try {
       const patient = visit.patient as any;
-      if (!patient?._id || !visit.followUpDate) continue;
+      const followUpDate = visit.followUpDate as Date | undefined;
+      if (!patient?._id || !followUpDate) continue;
+      const visitCode = visit.visitCode as string | undefined;
 
       const message =
-        `Reminder from ${clinicName}: you have a follow-up visit tomorrow (${displayDate(visit.followUpDate, tenant.timezone)}).` +
-        (visit.visitCode ? ` Visit Code: ${visit.visitCode}.` : '') +
+        `Reminder from ${clinicName}: you have a follow-up visit tomorrow (${displayDate(followUpDate, tenant.timezone)}).` +
+        (visitCode ? ` Visit Code: ${visitCode}.` : '') +
         ' Please contact the clinic if you need to reschedule.';
 
-      const own = { _id: visit._id, tenantId: tenant.tenantObjectId };
-      if (!(await claimForSend(Visit, { ...own, followUpReminderSent: { $ne: true } }, 'followUpReminderClaimedAt'))) continue;
-      const smsResult = await smsIfPhone(patient.phone, message, tenant.tenantObjectId, 'followup-reminder');
+      if (!(await claimFollowUpReminder(tenant.tenantId, id))) continue;
+      const smsResult = await smsIfPhone(patient.phone, message, tenant.tenantId, 'followup-reminder');
       const appointmentId = visit.followUpAppointmentId ? String(visit.followUpAppointmentId) : null;
       const pushed = await pushReminder(patient._id, {
         title: 'Follow-up Visit Tomorrow',
-        body: `${displayDate(visit.followUpDate, tenant.timezone)}. ${appointmentId ? 'Tap for details.' : 'Tap to book a time.'}`,
+        body: `${displayDate(followUpDate, tenant.timezone)}. ${appointmentId ? 'Tap for details.' : 'Tap to book a time.'}`,
         tag: `followup-${id}`,
         ...(appointmentId ? { data: { appointmentId } } : {}),
-      }, tenant.tenantObjectId);
+      }, tenant.tenantId);
 
-      if (smsSettled(smsResult) || pushed) {
-        await Visit.updateOne(own, { $set: { followUpReminderSent: true }, $unset: { followUpReminderClaimedAt: '' } });
-      } else {
-        await releaseClaim(Visit, own, 'followUpReminderClaimedAt');
-      }
+      await settleFollowUpReminder(tenant.tenantId, id, smsSettled(smsResult) || pushed);
       if (!smsResult && !pushed) continue;
       results.push({
         id,
-        code: visit.visitCode,
+        code: visitCode,
         success: !!smsResult?.success || pushed,
         sid: smsResult?.sid,
         error: pushed ? undefined : smsResult?.error,
@@ -177,12 +153,11 @@ async function sendTenantVisitReminders(tenant: AutomationTenant): Promise<Remin
   return results;
 }
 
-export async function processDayBeforeReminders(tenantId?: string | Types.ObjectId): Promise<{
+export async function processDayBeforeReminders(tenantId?: string | IdLike): Promise<{
   appointmentReminders: ReminderRow[];
   visitReminders: ReminderRow[];
   errors: string[];
 }> {
-  await connectDB();
   const out = { appointmentReminders: [] as ReminderRow[], visitReminders: [] as ReminderRow[], errors: [] as string[] };
 
   const runs = await forEachTenant(tenantId, async (tenant) => ({

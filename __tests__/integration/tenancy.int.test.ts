@@ -7,9 +7,17 @@ vi.mock('@/lib/email', () => ({
   generateSetPasswordEmail: vi.fn(() => ({ subject: '', html: '', text: '' })),
 }));
 
+vi.mock('@/lib/api/tenant-session', async (orig) => ({
+  ...(await orig<typeof import('@/lib/api/tenant-session')>()),
+  requireTenantSession: vi.fn(),
+}));
+vi.mock('@/app/lib/dal', async (orig) => ({ ...(await orig<typeof import('@/app/lib/dal')>()), revokeUserSessions: vi.fn() }));
+vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
+
+import { NextRequest } from 'next/server';
 import { closeDb, getDb } from '@/lib/db';
 import { newId } from '@/lib/db/ids';
-import { auditLogs, nurses, roles, tenants, users } from '@/lib/db/schema';
+import { auditLogs, conversationMembers, conversations, messages, nurses, patientNotes, patients, permissions, roles, tenants, users } from '@/lib/db/schema';
 import { createStaffMember, deleteStaffProfile, getStaffProfile, listStaffProfiles, updateStaffProfile } from '@/lib/data/staff';
 import {
   countOpenTenantUsers,
@@ -24,6 +32,10 @@ import {
   updateTenantAccount,
 } from '@/lib/data/users';
 import { getOwnPassword, listOwnSignInActivity, loadAccountRow, saveOwnProfile, setOwnPassword } from '@/lib/data/account';
+import { createSupportBroadcast, deliverBroadcastToClinic, sendStaffMessage, startDirectConversation } from '@/lib/data/chat';
+import { createTenantPermission } from '@/lib/data/roles';
+import { requireTenantSession } from '@/lib/api/tenant-session';
+import { DELETE as removeStaff } from '@/app/api/staff/[id]/route';
 import { createStandardRole } from '@/lib/standard-roles';
 import { resetDb } from './db';
 
@@ -114,6 +126,50 @@ describe('staff profiles', () => {
     await deleteStaffProfile(t, 'nurse', a.profile.id, a.account!.id);
     expect(await getStaffProfile(t, 'nurse', a.profile.id)).toBeNull();
     expect(await findTenantAccount(t, { id: a.account!.id })).toBeNull();
+  });
+});
+
+describe('removing staff added by mistake', () => {
+  async function remove(tenantId: string, adminId: string, profileId: string) {
+    vi.mocked(requireTenantSession).mockResolvedValue({ tenantId, session: { userId: adminId, email: 'admin@x.dev', role: 'admin', tenantId } } as any);
+    return removeStaff(new NextRequest(`http://x/api/staff/${profileId}?type=nurse`, { method: 'DELETE' }), { params: Promise.resolve({ id: profileId }) });
+  }
+
+  it('removes an unused account that has a support thread, a chat and a personal permission', async () => {
+    const t = await tenant('mistake');
+    const colleague = (await createStaffMember(t, 'nurse', nurse('c@x.dev'))).account!.id;
+    const { profile, account } = await createStaffMember(t, 'nurse', nurse('m@x.dev'));
+    const her = account!.id;
+    const broadcast = await createSupportBroadcast({ body: 'Hello', audience: 'all-staff', tenantIds: [t], sentByEmail: 's@x.dev' });
+    expect(await deliverBroadcastToClinic(broadcast, t, [colleague, her], { body: 'Hello', agentEmail: 's@x.dev' }, { clinics: 0, recipients: 0 })).toBe(2);
+    const { conversation } = await startDirectConversation(t, colleague, her);
+    await sendStaffMessage(conversation, colleague, 'Welcome');
+    await createTenantPermission(t, { userId: her }, { resource: 'invoices', actions: ['read'] });
+
+    expect((await remove(t, colleague, profile.id)).status).toBe(200);
+    expect(await findTenantAccount(t, { id: her })).toBeNull();
+    expect(await getStaffProfile(t, 'nurse', profile.id)).toBeNull();
+    expect(await db().select().from(permissions).where(eq(permissions.userId, her))).toHaveLength(0);
+    expect(await db().select().from(conversationMembers).where(eq(conversationMembers.userId, her))).toHaveLength(0);
+    // Her support thread goes; the colleague's own thread and their side of the chat stay.
+    const left = await db().select().from(conversations);
+    expect(left.map((c) => c.kind ?? 'direct').sort()).toEqual(['direct', 'support']);
+    expect(await db().select().from(messages)).toHaveLength(2);
+  });
+
+  it('answers 409 and removes nothing when a record still names the account', async () => {
+    const t = await tenant('named');
+    const admin = (await createStaffMember(t, 'nurse', nurse('adm@x.dev'))).account!.id;
+    const { profile, account } = await createStaffMember(t, 'nurse', nurse('n@x.dev'));
+    await createTenantPermission(t, { userId: account!.id }, { resource: 'invoices', actions: ['read'] });
+    const patientId = newId();
+    await db().insert(patients).values({ id: patientId, firstName: 'Ana', lastName: 'Reyes', dateOfBirth: new Date('1990-05-01T00:00:00Z'), sex: 'female', phone: '09171234567' });
+    await db().insert(patientNotes).values({ tenantId: t, patientId, authorUserId: account!.id, authorName: 'N', authorRole: 'nurse', content: 'x' });
+    const res = await remove(t, admin, profile.id);
+    expect(res.status).toBe(409);
+    expect((await res.json()).error).toMatch(/is named on records/);
+    expect(await findTenantAccount(t, { id: account!.id })).not.toBeNull();
+    expect(await db().select().from(permissions).where(eq(permissions.userId, account!.id))).toHaveLength(1);
   });
 });
 

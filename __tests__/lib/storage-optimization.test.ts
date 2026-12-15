@@ -1,67 +1,64 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { Types } from 'mongoose';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Document', () => ({
-  default: { find: vi.fn(), updateOne: vi.fn(), deleteOne: vi.fn(), deleteMany: vi.fn() },
+vi.mock('@/lib/data/documents', () => ({
+  pendingFileRemovals: vi.fn(),
+  setDocumentFileFields: vi.fn(),
+  documentsToDelete: vi.fn(),
+  storageBreakdown: vi.fn(),
 }));
 vi.mock('@/lib/document-file', () => ({
-  PENDING_FILE_REMOVAL: { status: 'deleted', 'metadata.cloudinaryPublicId': { $exists: true }, 'metadata.fileRemovedAt': { $exists: false } },
   removeDocumentFile: vi.fn(),
   softDeleteDocument: vi.fn(),
 }));
 
-import Document from '@/models/Document';
+import { documentsToDelete, pendingFileRemovals, setDocumentFileFields } from '@/lib/data/documents';
 import { removeDocumentFile, softDeleteDocument } from '@/lib/document-file';
 import { bulkDeleteFiles, retryPendingFileRemovals } from '@/lib/storage-optimization';
 
-const tenantId = new Types.ObjectId();
-const userId = new Types.ObjectId().toString();
-const found = (rows: unknown[]) => ({ select: () => ({ limit: () => ({ lean: async () => rows }), lean: async () => rows }) }) as any;
+const tenantId = '507f1f77bcf86cd799439011';
+const userId = '507f1f77bcf86cd799439012';
+const id = (n: number) => `507f1f77bcf86cd7994390${String(n).padStart(2, '0')}`;
 
 beforeEach(() => vi.clearAllMocks());
 
 describe('retryPendingFileRemovals', () => {
   it('only looks at deleted documents whose file is still marked, and never erases a record', async () => {
-    const a = { _id: new Types.ObjectId(), metadata: { cloudinaryPublicId: 'a' } };
-    const b = { _id: new Types.ObjectId(), metadata: { cloudinaryPublicId: 'b' } };
-    vi.mocked(Document.find).mockReturnValue(found([a, b]));
+    const a = { _id: id(21), url: 'removed:', metadata: { cloudinaryPublicId: 'a' } };
+    const b = { _id: id(22), url: 'removed:', metadata: { cloudinaryPublicId: 'b' } };
+    vi.mocked(pendingFileRemovals).mockResolvedValue([a, b]);
     vi.mocked(removeDocumentFile)
       .mockResolvedValueOnce({ gone: true, fields: { 'metadata.fileRemovedAt': new Date() } })
       .mockResolvedValueOnce({ gone: false, fields: {} });
 
     const res = await retryPendingFileRemovals(tenantId);
 
-    const filter = (vi.mocked(Document.find).mock.calls[0] as any[])[0] as any;
-    expect(filter).toMatchObject({ tenantId, status: 'deleted', 'metadata.fileRemovedAt': { $exists: false } });
+    expect(pendingFileRemovals).toHaveBeenCalledWith(tenantId, 500);
     expect(res).toMatchObject({ filesRemoved: 1, filesPending: 1, success: false });
-    expect(Document.updateOne).toHaveBeenCalledTimes(1);
-    expect(Document.deleteOne).not.toHaveBeenCalled();
-    expect(Document.deleteMany).not.toHaveBeenCalled();
+    expect(setDocumentFileFields).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(setDocumentFileFields).mock.calls[0][0]).toBe(a._id);
   });
 
   it('changes nothing on a dry run', async () => {
-    vi.mocked(Document.find).mockReturnValue(found([{ _id: new Types.ObjectId() }]));
+    vi.mocked(pendingFileRemovals).mockResolvedValue([{ _id: id(23), url: 'removed:', metadata: null }]);
     const res = await retryPendingFileRemovals(tenantId, { dryRun: true });
     expect(res.filesPending).toBe(1);
     expect(removeDocumentFile).not.toHaveBeenCalled();
-    expect(Document.updateOne).not.toHaveBeenCalled();
+    expect(setDocumentFileFields).not.toHaveBeenCalled();
   });
 });
 
 describe('bulkDeleteFiles', () => {
   it('soft-deletes each of the clinic’s documents and reports a file left behind', async () => {
-    const doc = { _id: new Types.ObjectId(), size: 2048, documentCode: 'DOC-1', metadata: { cloudinaryPublicId: 'x' } };
-    vi.mocked(Document.find).mockReturnValue(found([doc]));
+    const doc = { _id: id(31), url: 'https://res.cloudinary.com/x', size: 2048, documentCode: 'DOC-1', patient: null, metadata: { cloudinaryPublicId: 'x' } };
+    vi.mocked(documentsToDelete).mockResolvedValue([doc]);
     vi.mocked(softDeleteDocument).mockResolvedValue({ deleted: { _id: doc._id, status: 'deleted' }, fileGone: false });
 
-    const res = await bulkDeleteFiles(tenantId, [String(doc._id)], userId);
+    const res = await bulkDeleteFiles(tenantId, [doc._id], userId);
 
-    expect((vi.mocked(Document.find).mock.calls[0] as any[])[0]).toMatchObject({ tenantId, status: { $ne: 'deleted' } });
-    expect(vi.mocked(softDeleteDocument).mock.calls[0][0]).toEqual({ _id: doc._id, tenantId });
+    expect(documentsToDelete).toHaveBeenCalledWith(tenantId, [doc._id]);
+    expect(vi.mocked(softDeleteDocument).mock.calls[0][0]).toEqual({ tenantId, id: doc._id });
     expect(res).toMatchObject({ deletedDocuments: 1, filesPending: 1, freedBytes: 2048 });
-    expect(res.deleted).toEqual([{ _id: String(doc._id), documentCode: 'DOC-1', patient: undefined, size: 2048 }]);
-    expect(Document.deleteOne).not.toHaveBeenCalled();
+    expect(res.deleted).toEqual([{ _id: doc._id, documentCode: 'DOC-1', patient: undefined, size: 2048 }]);
   });
 });
