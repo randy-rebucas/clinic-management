@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { validateRequest } from 'twilio/lib/webhooks/webhooks';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import SmsMessage from '@/models/SmsMessage';
+import { isHexId } from '@/lib/db/ids';
+import { markSmsFailed } from '@/lib/data/sms';
 import { signedTwilioUrl } from '@/lib/twilio-webhook';
 
 const FAILED_STATUSES = new Set(['failed', 'undelivered']);
@@ -27,9 +26,8 @@ export async function POST(request: NextRequest) {
 
   const status = params.MessageStatus ?? '';
   const id = request.nextUrl.searchParams.get('id') ?? '';
-  if (FAILED_STATUSES.has(status) && Types.ObjectId.isValid(id)) {
-    await connectDB();
-    await SmsMessage.updateOne({ _id: id }, { $set: { status, errorCode: params.ErrorCode || undefined } });
+  if (FAILED_STATUSES.has(status) && isHexId(id)) {
+    await markSmsFailed(id, status as 'failed' | 'undelivered', params.ErrorCode || null);
   }
   return new NextResponse(null, { status: 204 });
 }

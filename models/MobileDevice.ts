@@ -8,17 +8,8 @@ import mongoose, { Schema, Document, Types } from 'mongoose';
  * Distinct from PushSubscription, which stores browser web-push (VAPID)
  * subscriptions for staff users — different payload shape, different channel.
  */
-/** Push categories a patient can mute on one device. A missing or true value means "send". */
-export const PUSH_CATEGORIES = [
-  'appointments',
-  'labResults',
-  'queue',
-  'messages',
-  'billing',
-  'prescriptions',
-  'followUps',
-] as const;
-export type PushCategory = (typeof PUSH_CATEGORIES)[number];
+import { PUSH_CATEGORIES, type PushCategory } from '@/lib/push-categories';
+export { PUSH_CATEGORIES, type PushCategory };
 
 export interface IMobileDevice extends Document {
   patientId?: Types.ObjectId;

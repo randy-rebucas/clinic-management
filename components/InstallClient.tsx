@@ -355,10 +355,10 @@ export default function InstallClient({ enabled }: { enabled: boolean }) {
                     </div>
                     <dl className="rounded-lg border border-gray-200 divide-y divide-gray-100 text-sm">
                       <div className="p-4">
-                        <dt className="font-mono font-semibold text-gray-900">MONGODB_URI</dt>
+                        <dt className="font-mono font-semibold text-gray-900">DATABASE_URL</dt>
                         <dd className="text-gray-600 mt-1">
-                          A MongoDB connection string, e.g. <Code>mongodb://localhost:27017/myclinicsoft</Code> or a MongoDB
-                          Atlas URI.
+                          A PostgreSQL connection string, e.g. <Code>postgres://user:password@localhost:5432/clinic_management</Code>{' '}
+                          or a Neon pooled URI. Create the tables first with <Code>pnpm db:migrate</Code>.
                         </dd>
                       </div>
                       <div className="p-4">
@@ -379,7 +379,7 @@ export default function InstallClient({ enabled }: { enabled: boolean }) {
                       {!checks.environmentConfigured &&
                         (checks.envLocalExists ? (
                           <>
-                            <Code>.env.local</Code> exists but needs valid <Code>MONGODB_URI</Code> and{' '}
+                            <Code>.env.local</Code> exists but needs valid <Code>DATABASE_URL</Code> and{' '}
                             <Code>SESSION_SECRET</Code> values.
                           </>
                         ) : (
@@ -397,7 +397,7 @@ export default function InstallClient({ enabled }: { enabled: boolean }) {
                     >
                       {!checks.databaseConnected && (
                         <>
-                          Check <Code>MONGODB_URI</Code> and that MongoDB is reachable from this server.
+                          Check <Code>DATABASE_URL</Code> and that PostgreSQL is reachable from this server.
                         </>
                       )}
                     </StatusRow>

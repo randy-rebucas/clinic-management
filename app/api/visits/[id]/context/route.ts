@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
-import Prescription from '@/models/Prescription';
-import LabResult from '@/models/LabResult';
-import Invoice from '@/models/Invoice';
-import Queue from '@/models/Queue';
+import { labFields, labsOfVisit } from '@/lib/data/lab-results';
+import { invoiceForVisit } from '@/lib/data/invoices';
+import { entryForVisit } from '@/lib/data/queue';
+import { getVisitRow, patientVisits, pickFields, visitOrderLinks } from '@/lib/data/visits';
+import { prescriptionsOfVisit } from '@/lib/data/prescriptions';
 import { getPermissionChecker, refuseAccess } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 
 /** How many earlier visits feed the vital-sign trends (plus this one). */
 const HISTORY = 7;
@@ -28,74 +27,65 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Visit');
 
-    const visit = (await Visit.findOne(tenantFilter(tenantId, { _id: id }))
-      .select('patient date status prescriptions labsOrdered')
-      .lean()) as { _id: unknown; patient?: unknown; date?: Date; status?: string; prescriptions?: unknown[]; labsOrdered?: unknown[] } | null;
-    if (!visit) return notFound('Visit');
+    const row = await getVisitRow(tenantId, id);
+    if (!row) return notFound('Visit');
+    const links = await visitOrderLinks(row.id);
+    const visit = { _id: row.id, patient: row.patientId, date: row.date, status: row.status, prescriptions: links.prescriptions, labsOrdered: links.labs };
 
     const [history, prescriptions, labs, invoice, queue] = await Promise.all([
-      visit.patient
-        ? Visit.find(
-            tenantFilter(tenantId, {
-              patient: visit.patient,
-              _id: { $ne: visit._id },
-              date: { $lte: visit.date ?? new Date() },
-              status: { $ne: 'cancelled' },
-              vitals: { $exists: true },
-            })
-          )
-            .sort({ date: -1 })
-            .limit(HISTORY)
-            .select('visitCode date vitals')
-            .lean()
-        : [],
+      patientVisits(tenantId, visit.patient, {
+        excludeId: visit._id,
+        onOrBefore: visit.date,
+        statusNotIn: ['cancelled'],
+        withVitals: true,
+        limit: HISTORY,
+      }).then((rows) => rows.map((v) => pickFields(v, ['visitCode', 'date', 'vitals']))),
       can('prescriptions', 'read')
-        ? Prescription.find(tenantFilter(tenantId, { $or: [{ visit: visit._id }, { _id: { $in: visit.prescriptions ?? [] } }] }))
-            .sort({ issuedAt: -1 })
-            .limit(10)
-            .select('prescriptionCode issuedAt status medications.name')
-            .lean()
+        ? prescriptionsOfVisit(tenantId, visit._id, { alsoIds: visit.prescriptions, limit: 10 }).then((rows) =>
+            rows.map((rx) => ({
+              _id: rx._id,
+              prescriptionCode: rx.prescriptionCode,
+              issuedAt: rx.issuedAt,
+              status: rx.status,
+              medications: rx.medications.map((m) => ({ name: m.name })),
+            }))
+          )
         : null,
       can('lab-results', 'read')
-        ? LabResult.find(tenantFilter(tenantId, { $or: [{ visit: visit._id }, { _id: { $in: visit.labsOrdered ?? [] } }] }))
-            .sort({ orderDate: -1 })
-            .limit(20)
-            .select('requestCode orderDate status request.testType request.urgency')
-            .lean()
+        ? labsOfVisit(tenantId, visit._id, { alsoIds: visit.labsOrdered, limit: 20 }).then((rows) =>
+            rows.map((l) => labFields(l, ['requestCode', 'orderDate', 'status'], ['testType', 'urgency']))
+          )
         : null,
       can('invoices', 'read')
-        ? Invoice.findOne(tenantFilter(tenantId, { visit: visit._id }))
-            .select('invoiceNumber status total outstandingBalance createdAt')
-            .lean()
+        ? invoiceForVisit(tenantId, visit._id).then((i) =>
+            i
+              ? Object.fromEntries(
+                  Object.entries({
+                    _id: i.id,
+                    invoiceNumber: i.invoiceNumber,
+                    status: i.status,
+                    total: i.total,
+                    outstandingBalance: i.outstandingBalance,
+                    createdAt: i.createdAt,
+                  }).filter(([, v]) => v !== null && v !== undefined)
+                )
+              : null
+          )
         : null,
       // The patient's queue entry for this visit, while the visit is still being written: in
       // consult (can be sent to the lab from here) or away. It is the entry linked to this visit
       // (set when the patient was sent out), or one not yet linked that was queued in the hours
       // before this visit began; an older visit left open never picks up today's entry.
-      can('queue', 'read') && visit.patient && (visit.status === 'open' || visit.status === 'draft')
-        ? Queue.findOne(
-            tenantFilter(tenantId, {
-              patient: visit.patient,
-              status: { $in: ['in-progress', 'away'] },
-              $or: [
-                { visit: visit._id },
-                {
-                  visit: { $exists: false },
-                  queuedAt: {
-                    $gte: new Date(new Date(visit.date ?? Date.now()).getTime() - 16 * 3_600_000),
-                    $lte: new Date(new Date(visit.date ?? Date.now()).getTime() + 3_600_000),
-                  },
-                },
-              ],
-            })
-          )
-            .sort({ queuedAt: -1 })
-            .select('queueNumber status awayReason')
-            .lean()
+      can('queue', 'read') && (visit.status === 'open' || visit.status === 'draft')
+        ? entryForVisit(tenantId, {
+            patientId: String(visit.patient),
+            visitId: String(visit._id),
+            from: new Date(new Date(visit.date ?? Date.now()).getTime() - 16 * 3_600_000),
+            to: new Date(new Date(visit.date ?? Date.now()).getTime() + 3_600_000),
+          })
         : null,
     ]);
 

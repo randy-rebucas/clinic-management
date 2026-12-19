@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
 import logger from '@/lib/logger';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import User from '@/models/User';
+import { getRepUser, spendActivationToken } from '@/lib/data/reps';
 import { issuePending2faToken } from '@/app/lib/dal';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { hashInviteToken } from '@/lib/user-invite';
@@ -10,6 +8,7 @@ import { findRepByActivationToken } from '@/lib/medrep-app-signup';
 import { paidTotal, retrieveCheckoutSession } from '@/lib/paymongo';
 import { applyPaidCheckout } from '@/lib/paymongo-apply';
 import { repTokenResponse } from '../../../_lib/rep-login';
+import { readJson } from '@/lib/api/validate';
 
 const expired = () =>
   NextResponse.json(
@@ -32,13 +31,12 @@ export async function POST(request: NextRequest) {
 
   let body: { activationToken?: unknown };
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request body.' }, { status: 400 });
   }
 
   try {
-    await connectDB();
     let rep = await findRepByActivationToken(body.activationToken);
     if (!rep) return expired();
 
@@ -66,14 +64,11 @@ export async function POST(request: NextRequest) {
     }
 
     // Spend the pass in the same step that finds it, so it signs in once.
-    const spent = await MedicalRepresentative.findOneAndUpdate(
-      { _id: rep._id, activationTokenHash: hashInviteToken(String(body.activationToken)) },
-      { $unset: { activationTokenHash: 1, activationTokenExpiresAt: 1 } }
-    );
+    const spent = await spendActivationToken(rep._id, hashInviteToken(String(body.activationToken)));
     if (!spent) return expired();
 
-    const user = rep.userId ? await User.findById(rep.userId).populate('role') : null;
-    if (!user || (user.role as any)?.name !== 'medical-representative' || user.status !== 'active') {
+    const user = rep.userId ? await getRepUser(rep.userId) : null;
+    if (!user || user.roleName !== 'medical-representative' || user.status !== 'active') {
       return NextResponse.json(
         { success: false, error: 'Your account is active. Sign in with your email and password.', code: 'SIGN_IN_REQUIRED' },
         { status: 409 }
@@ -81,7 +76,7 @@ export async function POST(request: NextRequest) {
     }
 
     if (user.totpEnabled) {
-      const pendingToken = await issuePending2faToken(user._id.toString(), undefined);
+      const pendingToken = await issuePending2faToken(user._id, undefined);
       return NextResponse.json(
         { success: false, requires2fa: true, pendingToken, error: 'Two-factor authentication required.' },
         { status: 401 }
@@ -91,7 +86,7 @@ export async function POST(request: NextRequest) {
     return await repTokenResponse(request, {
       user,
       medicalRep: rep,
-      roleId: (user.role as any)?._id?.toString(),
+      roleId: user.roleId,
       tenantId: null,
       email: String(user.email),
     });

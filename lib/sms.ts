@@ -4,8 +4,8 @@
 // or TWILIO_PHONE_NUMBER.
 
 import twilio from 'twilio';
-import { Types } from 'mongoose';
-import SmsMessage from '@/models/SmsMessage';
+import { newId } from '@/lib/db/ids';
+import { insertSmsLog, type SmsLogInsert } from '@/lib/data/sms';
 import { decideSms, isFinalBlock, refundSmsQuota, smsSegments, type SmsBlockReason, type SmsCategory, type SmsDecision } from './sms-policy';
 import { maskPhone, normalizePhone, smsCountryAllowed } from './phone';
 
@@ -33,12 +33,12 @@ export interface SMSOptions {
   message: string;
   from?: string;
   /** The clinic sending. Null for platform messages, which skip the clinic's policy and quota. */
-  tenantId: Types.ObjectId | string | null | undefined;
+  tenantId: string | { toString(): string } | null | undefined;
   /** `auth` is for sign-in codes only: never blocked, never counted against a clinic. */
   category: SmsCategory;
   /** Short name of the message, for the delivery log. */
   template: string;
-  patientId?: Types.ObjectId | string;
+  patientId?: string | { toString(): string };
 }
 
 export interface SMSResult {
@@ -52,15 +52,15 @@ export interface SMSResult {
 }
 
 /** The public URL for delivery callbacks; Twilio can't reach local addresses. */
-function statusCallback(id: Types.ObjectId): string | undefined {
+function statusCallback(id: string): string | undefined {
   const base = (process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || '').replace(/\/+$/, '');
   return base.startsWith('https://') ? `${base}/api/webhooks/twilio/status?id=${id}` : undefined;
 }
 
 /** A log failure must never fail the text, which has already gone out. */
-async function logSms(fields: Record<string, unknown>) {
+async function logSms(fields: SmsLogInsert) {
   try {
-    await SmsMessage.create(fields);
+    await insertSmsLog(fields);
   } catch (error) {
     console.error('Error logging SMS:', error);
   }
@@ -117,11 +117,11 @@ export async function sendSMS(options: SMSOptions): Promise<SMSResult> {
     reservation = decision.reservation;
   }
 
-  const logId = new Types.ObjectId();
+  const logId = newId();
   const log = {
-    _id: logId,
-    tenantId: options.tenantId || undefined,
-    patientId: options.patientId,
+    id: logId,
+    tenantId: options.tenantId ? String(options.tenantId) : null,
+    patientId: options.patientId ? String(options.patientId) : null,
     template: options.template,
     category: options.category,
     phoneMasked: maskPhone(to),
@@ -144,7 +144,7 @@ export async function sendSMS(options: SMSOptions): Promise<SMSResult> {
     };
   } catch (error: any) {
     console.error('Error sending SMS:', error);
-    await logSms({ ...log, status: 'failed', errorCode: error.code ? String(error.code) : undefined });
+    await logSms({ ...log, status: 'failed', errorCode: error.code ? String(error.code) : null });
     if (reservation) {
       await refundSmsQuota(reservation.tenantId, reservation.month, reservation.segments).catch((refundError) =>
         console.error('Error refunding SMS quota:', refundError)

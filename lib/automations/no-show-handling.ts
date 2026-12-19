@@ -1,15 +1,14 @@
 // No-Show Handling Automation
 // Automatically handles appointments marked as no-show
 
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
-import Queue from '@/models/Queue';
-import Visit from '@/models/Visit';
+import { getAppointment, openAppointmentsInRange, setAppointmentStatusIf } from '@/lib/data/appointments';
+import { attendedInQueue } from '@/lib/data/queue';
+import { hadVisitBetween } from '@/lib/data/visits';
+import { appointmentStatusWebhook } from '@/lib/webhook-model-hooks';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
 import { combineDateAndTimeInTz, dayRangeInTz, dayRangeOffsetInTz } from '@/lib/tz';
-import { Types } from 'mongoose';
 import {
   forEachTenant,
   automationEnabled,
@@ -20,10 +19,11 @@ import {
   BATCH_LIMIT,
   type AutomationTenant,
 } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface NoShowHandlingOptions {
-  appointmentId: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId;
+  appointmentId: string | IdLike;
+  tenantId?: string | IdLike;
   autoReschedule?: boolean;
   sendNotification?: boolean;
   sendEmail?: boolean;
@@ -43,21 +43,17 @@ export async function handleNoShow(options: NoShowHandlingOptions): Promise<{
   error?: string;
 }> {
   try {
-    await connectDB();
-
     if (!options.tenantId) {
       return { success: false, handled: false, error: 'Tenant is required' };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
+    const tenantId = String(options.tenantId);
 
-    const settings = await getSettings(tenantId.toString());
+    const settings = await getSettings(tenantId);
     if (!automationEnabled(settings, 'autoNoShowHandling')) {
       return { success: true, handled: false };
     }
 
-    const appointment = await Appointment.findOne({ _id: options.appointmentId, tenantId })
-      .populate('patient', 'firstName lastName email phone')
-      .populate('doctor', 'firstName lastName');
+    const appointment = (await getAppointment(tenantId, String(options.appointmentId), { doctorSpecialty: false, provider: false })) as any;
 
     if (!appointment) {
       return { success: false, handled: false, error: 'Appointment not found' };
@@ -124,22 +120,18 @@ async function processTenant(tenant: AutomationTenant): Promise<NoShowResult> {
   // so patients are never messaged about long-past appointments.
   const windowStart = dayRangeOffsetInTz(-1, now, tz).start;
 
-  const appointments = await Appointment.find({
-    tenantId: tenant.tenantObjectId,
-    status: { $in: ['scheduled', 'confirmed'] },
-    $or: [
-      { scheduledAt: { $gte: windowStart, $lt: now } },
-      { appointmentDate: { $gte: windowStart, $lt: now }, appointmentTime: { $exists: true, $ne: '' } },
-    ],
-  })
-    .select('_id patient scheduledAt appointmentDate appointmentTime duration')
-    .limit(BATCH_LIMIT);
+  const appointments = await openAppointmentsInRange(
+    tenant.tenantId,
+    { start: windowStart, end: now, endExclusive: true, requireTime: true },
+    ['scheduled', 'confirmed'],
+    BATCH_LIMIT
+  );
 
   for (const appointment of appointments) {
     try {
       const startsAt: Date = appointment.scheduledAt
         ? new Date(appointment.scheduledAt)
-        : combineDateAndTimeInTz(appointment.appointmentDate!, appointment.appointmentTime, tz);
+        : combineDateAndTimeInTz(appointment.appointmentDate!, appointment.appointmentTime!, tz);
       const graceMs = Math.max(GRACE_MINUTES, appointment.duration || 0) * 60 * 1000;
       if (startsAt.getTime() + graceMs > now.getTime()) {
         continue;
@@ -149,35 +141,29 @@ async function processTenant(tenant: AutomationTenant): Promise<NoShowResult> {
       // A patient who checked in or was seen is not a no-show, even if staff never updated the appointment.
       const { start, end } = dayRangeInTz(startsAt, tz);
       const [inQueue, visit] = await Promise.all([
-        Queue.exists({
-          tenantId: tenant.tenantObjectId,
-          status: { $nin: ['cancelled', 'no-show'] },
-          $or: [{ appointment: appointment._id }, { patient: appointment.patient, queuedAt: { $gte: start, $lte: end } }],
-        }),
-        Visit.exists({ tenantId: tenant.tenantObjectId, patient: appointment.patient, date: { $gte: start, $lte: end } }),
+        attendedInQueue(tenant.tenantId, { appointmentId: appointment.id, patientId: appointment.patientId, start, end }),
+        hadVisitBetween(tenant.tenantId, appointment.patientId, start, end),
       ]);
       if (inQueue || visit) continue;
 
-      const marked = await Appointment.updateOne(
-        { _id: appointment._id, tenantId: tenant.tenantObjectId, status: { $in: ['scheduled', 'confirmed'] } },
-        { $set: { status: 'no-show' } }
-      );
-      if (marked.modifiedCount === 0) continue;
+      const previous = await setAppointmentStatusIf(tenant.tenantId, appointment.id, ['scheduled', 'confirmed'], 'no-show');
+      if (!previous) continue;
+      appointmentStatusWebhook([{ id: appointment.id, previous }]);
 
       const result = await handleNoShow({
-        appointmentId: appointment._id,
-        tenantId: tenant.tenantObjectId,
+        appointmentId: appointment.id,
+        tenantId: tenant.tenantId,
         autoReschedule: false,
         sendEmail: true,
         sendSMS: true,
       });
 
-      out.results.push({ appointmentId: String(appointment._id), success: result.success, error: result.error });
+      out.results.push({ appointmentId: appointment.id, success: result.success, error: result.error });
       if (result.success && result.handled) out.handled++;
       else if (!result.success) out.errors++;
     } catch (error) {
       out.errors++;
-      out.results.push({ appointmentId: String(appointment._id), success: false, error: errorMessage(error) });
+      out.results.push({ appointmentId: appointment.id, success: false, error: errorMessage(error) });
     }
   }
 
@@ -188,9 +174,8 @@ async function processTenant(tenant: AutomationTenant): Promise<NoShowResult> {
  * Mark unattended appointments as no-show and notify the patients.
  * Without a tenantId every active tenant is processed.
  */
-export async function processNoShows(tenantId?: string | Types.ObjectId): Promise<NoShowResult> {
+export async function processNoShows(tenantId?: string | IdLike): Promise<NoShowResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoNoShowHandling' });
     const total: NoShowResult = { success: runs.every((r) => r.success), processed: 0, handled: 0, errors: 0, results: [] };
     for (const run of runs) {

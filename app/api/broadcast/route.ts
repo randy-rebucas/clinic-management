@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { patientContacts } from '@/lib/data/patients';
 import { sendBroadcastMessage } from '@/lib/automations/broadcast-messaging';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, patientTenantFilter } from '@/lib/api/tenant-session';
-import { parseBody, isValidationError, zObjectId, escapeRegex } from '@/lib/api/validate';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
+import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 import { checkSubscriptionLimit } from '@/lib/subscription-limits';
 import { consumeRateLimit } from '@/lib/middleware/rate-limit';
 
@@ -62,14 +61,9 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
     let targetGroup = body.targetGroup;
     if (targetGroup) {
       targetGroup = { ...targetGroup };
-      if (targetGroup.condition) {
-        targetGroup.condition = escapeRegex(targetGroup.condition);
-      }
       if (targetGroup.type === 'custom') {
         if (!targetGroup.patientIds || targetGroup.patientIds.length === 0) {
           return NextResponse.json(
@@ -77,9 +71,7 @@ export async function POST(request: NextRequest) {
             { status: 400 }
           );
         }
-        const owned = await Patient.find(patientTenantFilter(ctx.tenantId, { _id: { $in: targetGroup.patientIds } }))
-          .select('_id')
-          .lean<{ _id: unknown }[]>();
+        const owned = await patientContacts(targetGroup.patientIds, { tenantId: ctx.tenantId });
         if (owned.length === 0) {
           return NextResponse.json(
             { success: false, error: 'No patients found' },
@@ -94,7 +86,7 @@ export async function POST(request: NextRequest) {
       message: body.message,
       subject: body.subject,
       targetGroup,
-      tenantId: ctx.tenantObjectId,
+      tenantId: ctx.tenantId,
       sendSMS: body.sendSMS !== false,
       sendEmail: body.sendEmail !== false,
       sendNotification: body.sendNotification !== false,

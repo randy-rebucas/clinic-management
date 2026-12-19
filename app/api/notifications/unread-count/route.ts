@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Notification from '@/models/Notification';
+import { countOwnNotifications } from '@/lib/data/notifications';
 import { requireNotificationScope, isNotificationScopeError } from '../_lib/scope';
 
 export async function GET(request: NextRequest) {
@@ -8,9 +7,7 @@ export async function GET(request: NextRequest) {
   if (isNotificationScopeError(scope)) return scope;
 
   try {
-    await connectDB();
-
-    const unreadCount = await Notification.countDocuments({ ...scope.ownFilter, read: false });
+    const unreadCount = await countOwnNotifications(scope.owner, { read: false });
 
     return NextResponse.json({
       success: true,

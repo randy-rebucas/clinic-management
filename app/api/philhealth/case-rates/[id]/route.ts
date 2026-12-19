@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import PhilhealthCaseRate from '@/models/PhilhealthCaseRate';
+import { caseRateDoc, getCaseRateRow, updateCaseRate } from '@/lib/data/payers';
+import { UNIQUE_VIOLATION, pgError } from '@/lib/db/errors';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
@@ -19,16 +18,15 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
   const parsed = await parseBody(request, caseRateUpdateSchema);
   if (isValidationError(parsed)) return parsed;
   try {
-    await connectDB();
-    const query = { _id: new Types.ObjectId(id), tenantId: ctx.tenantObjectId };
-    const current = await PhilhealthCaseRate.findOne(query).lean<{ amount: number; hciShare: number; pfShare: number } | null>();
+    const current = await getCaseRateRow(ctx.tenantId, id);
     if (!current) return notFound('Case rate');
     const next = { ...current, ...parsed.data };
     if ((next.hciShare ?? 0) + (next.pfShare ?? 0) > next.amount + 0.005) {
       return NextResponse.json({ success: false, error: 'The facility and professional-fee shares add up to more than the case rate.' }, { status: 400 });
     }
-    const row = await PhilhealthCaseRate.findOneAndUpdate(query, { $set: parsed.data }, { new: true, runValidators: true }).lean<{ code: string } | null>();
-    if (!row) return notFound('Case rate');
+    const updated = await updateCaseRate(ctx.tenantId, id, parsed.data);
+    if (!updated) return notFound('Case rate');
+    const row = caseRateDoc(updated, true);
     await createAuditLog({
       userId: ctx.session.userId,
       userEmail: ctx.session.email,
@@ -41,7 +39,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     });
     return NextResponse.json({ success: true, data: row });
   } catch (error: any) {
-    if (error?.code === 11000) return NextResponse.json({ success: false, error: 'Another case rate already has that code.' }, { status: 409 });
+    if (pgError(error)?.code === UNIQUE_VIOLATION) return NextResponse.json({ success: false, error: 'Another case rate already has that code.' }, { status: 409 });
     console.error('Error updating case rate:', error);
     return NextResponse.json({ success: false, error: 'Failed to save the case rate' }, { status: 500 });
   }

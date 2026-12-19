@@ -3,15 +3,14 @@
  * Automatically verifies patient insurance eligibility
  */
 
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Appointment from '@/models/Appointment';
+import { appointmentsAwaitingInsuranceCheck, markInsuranceChecked } from '@/lib/data/appointments';
+import { patientContacts } from '@/lib/data/patients';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { dayRangeOffsetInTz } from '@/lib/tz';
 import logger from '@/lib/logger';
-import { Types } from 'mongoose';
 import { forEachTenant, getTenantTimezone, errorMessage, BATCH_LIMIT, type AutomationTenant } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface InsuranceVerificationResult {
   verified: boolean;
@@ -31,8 +30,13 @@ export interface InsuranceVerificationResult {
   noInsurance?: boolean;
 }
 
-function toObjectId(id: string | Types.ObjectId): Types.ObjectId {
-  return typeof id === 'string' ? new Types.ObjectId(id) : id;
+/**
+ * The patient's insurance on file. The patient record has no insurance field (Mongo had none in
+ * its schema and nothing wrote one; insurance lives on invoices), so there is none yet.
+ */
+function insuranceOnFile(_patientId: string): { provider?: string; policyNumber?: string | number } | null {
+  void _patientId;
+  return null;
 }
 
 /**
@@ -40,16 +44,11 @@ function toObjectId(id: string | Types.ObjectId): Types.ObjectId {
  * This is a placeholder implementation - integrate with actual insurance API
  */
 export async function verifyInsurance(
-  patientId: string | Types.ObjectId,
-  tenantId: string | Types.ObjectId
+  patientId: string | IdLike,
+  tenantId: string | IdLike
 ): Promise<InsuranceVerificationResult> {
   try {
-    await connectDB();
-
-    // Patient uses a tenantIds array. `insurance` is not a schema path, so read the raw document.
-    const patient = await Patient.findOne({ _id: patientId, tenantIds: toObjectId(tenantId) })
-      .select('insurance firstName lastName email phone')
-      .lean<any>();
+    const [patient] = await patientContacts([patientId], { tenantId: String(tenantId) });
 
     if (!patient) {
       return {
@@ -58,7 +57,8 @@ export async function verifyInsurance(
       };
     }
 
-    if (!patient.insurance || !patient.insurance.provider || !patient.insurance.policyNumber) {
+    const insurance = insuranceOnFile(patient._id);
+    if (!insurance || !insurance.provider || !insurance.policyNumber) {
       return {
         verified: false,
         noInsurance: true,
@@ -68,7 +68,7 @@ export async function verifyInsurance(
 
     // No eligibility provider is integrated yet; nothing is written back to the patient
     // so simulated coverage never becomes part of the record.
-    return await simulateInsuranceVerification(patient.insurance.provider, String(patient.insurance.policyNumber));
+    return await simulateInsuranceVerification(insurance.provider, String(insurance.policyNumber));
   } catch (error: any) {
     logger.error('Error verifying insurance', error as Error, { patientId: String(patientId), tenantId: String(tenantId) });
     return {
@@ -109,33 +109,27 @@ async function simulateInsuranceVerification(
  * Called when appointment is created or updated
  */
 export async function autoVerifyInsuranceForAppointment(
-  appointmentId: string | Types.ObjectId,
-  tenantId: string | Types.ObjectId
+  appointmentId: string | IdLike,
+  tenantId: string | IdLike
 ): Promise<InsuranceVerificationResult | null> {
   try {
-    await connectDB();
-
     const settings = await getSettings(tenantId.toString());
     if (!settings?.automationSettings?.autoInsuranceVerification) {
       return null; // Feature disabled
     }
 
-    const tid = toObjectId(tenantId);
-    const appointment = await Appointment.findOne({ _id: appointmentId, tenantId: tid }).select('patient insuranceCheckedAt');
-    if (!appointment || !appointment.patient) {
-      return null;
-    }
-    if ((appointment as any).insuranceCheckedAt) {
+    const tid = String(tenantId);
+    // Marked first, so overlapping runs check (and email) once.
+    const patientId = await markInsuranceChecked(tid, String(appointmentId));
+    if (!patientId) {
       return null;
     }
 
-    const result = await verifyInsurance(appointment.patient, tid);
-
-    await Appointment.updateOne({ _id: appointment._id, tenantId: tid }, { $set: { insuranceCheckedAt: new Date() } });
+    const result = await verifyInsurance(patientId, tid);
 
     // Only tell patients who actually have insurance on file that it couldn't be verified.
     if (!result.verified && !result.noInsurance) {
-      const patient = await Patient.findOne({ _id: appointment.patient, tenantIds: tid }).select('firstName lastName email');
+      const [patient] = await patientContacts([patientId], { tenantId: tid });
       if (patient?.email) {
         await sendEmail({
           to: patient.email,
@@ -162,8 +156,8 @@ export async function autoVerifyInsuranceForAppointment(
  * Useful for periodic verification or before appointments
  */
 export async function batchVerifyInsurance(
-  patientIds: (string | Types.ObjectId)[],
-  tenantId: string | Types.ObjectId
+  patientIds: (string | IdLike)[],
+  tenantId: string | IdLike
 ): Promise<{
   success: boolean;
   verified: number;
@@ -171,8 +165,6 @@ export async function batchVerifyInsurance(
   results: InsuranceVerificationResult[];
 }> {
   try {
-    await connectDB();
-
     const results: InsuranceVerificationResult[] = [];
     let verified = 0;
     let failed = 0;
@@ -230,20 +222,12 @@ async function processTenant(tenant: AutomationTenant): Promise<UpcomingResult> 
   const start = dayRangeOffsetInTz(1, new Date(), tz).start;
   const end = dayRangeOffsetInTz(2, new Date(), tz).end;
 
-  const appointments = await Appointment.find({
-    tenantId: tenant.tenantObjectId,
-    appointmentDate: { $gte: start, $lte: end },
-    status: { $in: ['pending', 'scheduled', 'confirmed'] },
-    insuranceCheckedAt: { $exists: false },
-  })
-    .select('_id')
-    .limit(BATCH_LIMIT)
-    .lean();
+  const appointments = await appointmentsAwaitingInsuranceCheck(tenant.tenantId, start, end, BATCH_LIMIT);
 
-  for (const appointment of appointments as any[]) {
+  for (const appointmentId of appointments) {
     out.appointmentsChecked++;
     try {
-      const result = await autoVerifyInsuranceForAppointment(appointment._id, tenant.tenantObjectId);
+      const result = await autoVerifyInsuranceForAppointment(appointmentId, tenant.tenantId);
       if (result?.verified) out.verified++;
       else if (result && !result.noInsurance) out.failed++;
     } catch (error) {
@@ -260,10 +244,9 @@ async function processTenant(tenant: AutomationTenant): Promise<UpcomingResult> 
  * Without a tenantId every active tenant is processed.
  */
 export async function verifyInsuranceForUpcomingAppointments(
-  tenantId?: string | Types.ObjectId
+  tenantId?: string | IdLike
 ): Promise<UpcomingResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoInsuranceVerification' });
     const total: UpcomingResult = { success: runs.every((r) => r.success), appointmentsChecked: 0, verified: 0, failed: 0 };
     for (const run of runs) {

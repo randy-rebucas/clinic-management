@@ -4,10 +4,19 @@ import https from 'https';
 import net from 'net';
 import { lookup as dnsLookup } from 'dns/promises';
 import { after } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import WebhookEndpoint, { type WebhookEvent } from '@/models/WebhookEndpoint';
-import WebhookDelivery from '@/models/WebhookDelivery';
+import type { WebhookEvent } from '@/lib/domain/WebhookEndpoint';
+import {
+  claimDelivery,
+  deliveryOutcome,
+  dueDeliveryIds,
+  endpointForSend,
+  insertDeliveries,
+  recordDeliveryAttempt,
+  recordEndpointFailure,
+  requeueDelivery,
+  resetEndpointFailures,
+  subscribedEndpointIds,
+} from '@/lib/data/developer';
 import { createPinnedLookup, isPrivateAddress } from '@/lib/lab-integration';
 import { encryptData, decryptData } from '@/lib/encryption';
 import { tenantHasApiAccess } from '@/lib/api-keys';
@@ -125,20 +134,12 @@ const FIRST_SEND_GRACE_MS = 2 * 60_000;
  * claimed by pushing nextAttemptAt out by a lease, so the in-request send and the cron, or two
  * cron runs, never send it twice. `dueBy` is the latest nextAttemptAt this caller may claim.
  */
-export async function attemptDelivery(
-  deliveryId: string | Types.ObjectId,
-  dueBy: Date = new Date()
-): Promise<'succeeded' | 'pending' | 'failed' | 'skipped'> {
-  await connectDB();
-  const delivery = await WebhookDelivery.findOneAndUpdate(
-    { _id: deliveryId, status: 'pending', nextAttemptAt: { $lte: dueBy } },
-    { $set: { nextAttemptAt: new Date(Date.now() + LEASE_MS) } },
-    { new: true }
-  ).lean<any>();
+export async function attemptDelivery(deliveryId: string, dueBy: Date = new Date()): Promise<'succeeded' | 'pending' | 'failed' | 'skipped'> {
+  const delivery = await claimDelivery(String(deliveryId), dueBy, new Date(Date.now() + LEASE_MS));
   if (!delivery) return 'skipped';
-  const endpoint = await WebhookEndpoint.findById(delivery.endpointId).select('+secretEnc url enabled consecutiveFailures').lean<any>();
+  const endpoint = await endpointForSend(delivery.endpointId);
   if (!endpoint || !endpoint.enabled) {
-    await WebhookDelivery.updateOne({ _id: delivery._id }, { $set: { status: 'failed', error: 'Endpoint removed or disabled', nextAttemptAt: null } });
+    await recordDeliveryAttempt(delivery.id, { status: 'failed', error: 'Endpoint removed or disabled', nextAttemptAt: null });
     return 'failed';
   }
 
@@ -146,7 +147,7 @@ export async function attemptDelivery(
   const result = await postSigned(endpoint.url, delivery.body, {
     'User-Agent': 'MyClinicSoft-Webhooks/1.0',
     'MCS-Event': delivery.event,
-    'MCS-Delivery': String(delivery._id),
+    'MCS-Delivery': delivery.id,
     'MCS-Signature': signPayload(decryptSecret(endpoint.secretEnc), delivery.body, timestamp),
   });
 
@@ -156,34 +157,20 @@ export async function attemptDelivery(
   const status: 'succeeded' | 'pending' | 'failed' = ok ? 'succeeded' : attempts >= MAX_ATTEMPTS ? 'failed' : 'pending';
   const nextAttemptAt = status === 'pending' ? new Date(now.getTime() + RETRY_BACKOFF_MIN[attempts - 1] * 60_000) : null;
 
-  await WebhookDelivery.updateOne(
-    { _id: delivery._id },
-    {
-      $set: {
-        status,
-        attempts,
-        lastAttemptAt: now,
-        nextAttemptAt,
-        responseStatus: 'status' in result ? result.status : undefined,
-        error: ok ? undefined : 'error' in result ? result.error.slice(0, 500) : `HTTP ${result.status}`,
-      },
-    }
-  );
+  await recordDeliveryAttempt(delivery.id, {
+    status,
+    attempts,
+    lastAttemptAt: now,
+    nextAttemptAt,
+    responseStatus: 'status' in result ? result.status : null,
+    error: ok ? null : 'error' in result ? result.error.slice(0, 500) : `HTTP ${result.status}`,
+  });
 
   if (ok) {
-    if (endpoint.consecutiveFailures) await WebhookEndpoint.updateOne({ _id: endpoint._id }, { $set: { consecutiveFailures: 0 } });
+    if (endpoint.consecutiveFailures) await resetEndpointFailures(endpoint.id);
   } else {
-    const updated = await WebhookEndpoint.findOneAndUpdate(
-      { _id: endpoint._id },
-      { $inc: { consecutiveFailures: 1 } },
-      { new: true, projection: { consecutiveFailures: 1 } }
-    ).lean<any>();
-    if (updated && updated.consecutiveFailures >= DISABLE_AFTER_FAILURES) {
-      await WebhookEndpoint.updateOne(
-        { _id: endpoint._id },
-        { $set: { enabled: false, disabledReason: `Turned off after ${DISABLE_AFTER_FAILURES} failed deliveries in a row` } }
-      );
-    }
+    // Counts the failure and, at the limit, switches the endpoint off in the same statement.
+    await recordEndpointFailure(endpoint.id, DISABLE_AFTER_FAILURES, `Turned off after ${DISABLE_AFTER_FAILURES} failed deliveries in a row`);
   }
   return status;
 }
@@ -202,79 +189,68 @@ function runSoon(task: () => Promise<unknown>) {
  * Queue a delivery to every endpoint of the clinic subscribed to this event and make the
  * first attempt. Never throws. Inside a request, call it through emitWebhookEventSoon.
  */
-export async function emitWebhookEvent(tenantId: string | Types.ObjectId, type: WebhookEvent, object: Record<string, unknown>): Promise<void> {
+export async function emitWebhookEvent(tenantId: string | { toString(): string }, type: WebhookEvent, object: Record<string, unknown>): Promise<void> {
   try {
-    await connectDB();
-    const tid = new Types.ObjectId(String(tenantId));
-    const endpoints = await WebhookEndpoint.find({ tenantId: tid, enabled: true, events: type }).select('_id').lean<any[]>();
+    const tid = String(tenantId);
+    const endpoints = await subscribedEndpointIds(tid, type);
     if (!endpoints.length) return;
     if (!(await tenantHasApiAccess(tid, 'webhooks'))) return;
 
     const eventId = `evt_${randomUUID().replace(/-/g, '')}`;
     const body = JSON.stringify({ id: eventId, type, created_at: new Date().toISOString(), data: { object } });
     const firstSendBy = new Date(Date.now() + FIRST_SEND_GRACE_MS);
-    const deliveries = await WebhookDelivery.insertMany(
-      endpoints.map((e) => ({ tenantId: tid, endpointId: e._id, eventId, event: type, body, status: 'pending', attempts: 0, nextAttemptAt: firstSendBy }))
+    const deliveries = await insertDeliveries(
+      endpoints.map((endpointId) => ({ tenantId: tid.toLowerCase(), endpointId, eventId, event: type, body, attempts: 0, nextAttemptAt: firstSendBy }))
     );
     // Callers run this after the response (see emitWebhookEventSoon and the model hooks),
     // so the first attempt is awaited here; anything it misses the cron sends.
-    await Promise.all(deliveries.map((d) => attemptDelivery(d._id, firstSendBy)));
+    await Promise.all(deliveries.map((id) => attemptDelivery(id, firstSendBy)));
   } catch (error) {
     console.error(`[webhooks] Failed to queue ${type}:`, error);
   }
 }
 
 /** Fire-and-forget form for call sites that must not wait on the event being queued. */
-export function emitWebhookEventSoon(tenantId: string | Types.ObjectId, type: WebhookEvent, object: Record<string, unknown>): void {
+export function emitWebhookEventSoon(tenantId: string | { toString(): string }, type: WebhookEvent, object: Record<string, unknown>): void {
   runSoon(() => emitWebhookEvent(tenantId, type, object));
 }
 
 /** Send a `ping` event to one endpoint now and report how it went. */
 export async function sendTestEvent(tenantId: string, endpointId: string) {
-  await connectDB();
   const eventId = `evt_${randomUUID().replace(/-/g, '')}`;
   const body = JSON.stringify({ id: eventId, type: 'ping', created_at: new Date().toISOString(), data: { object: { message: 'Test event from MyClinicSoft' } } });
   const now = new Date();
-  const delivery = await WebhookDelivery.create({
-    tenantId: new Types.ObjectId(tenantId),
-    endpointId: new Types.ObjectId(endpointId),
-    eventId,
-    event: 'ping',
-    body,
-    status: 'pending',
-    attempts: MAX_ATTEMPTS - 1, // one try, no retries
-    nextAttemptAt: now,
-  });
-  await attemptDelivery(delivery._id, now);
-  return WebhookDelivery.findById(delivery._id).select('status responseStatus error').lean<any>();
+  const [id] = await insertDeliveries([
+    {
+      tenantId: tenantId.toLowerCase(),
+      endpointId: endpointId.toLowerCase(),
+      eventId,
+      event: 'ping',
+      body,
+      attempts: MAX_ATTEMPTS - 1, // one try, no retries
+      nextAttemptAt: now,
+    },
+  ]);
+  await attemptDelivery(id, now);
+  return deliveryOutcome(id);
 }
 
 /** Send a past delivery once more, now. */
 export async function redeliver(tenantId: string, deliveryId: string) {
-  await connectDB();
   const now = new Date();
-  const updated = await WebhookDelivery.findOneAndUpdate(
-    { _id: deliveryId, tenantId: new Types.ObjectId(tenantId), status: { $in: ['failed', 'succeeded'] } },
-    { $set: { status: 'pending', attempts: MAX_ATTEMPTS - 1, nextAttemptAt: now } },
-    { new: true, projection: { _id: 1 } }
-  ).lean<any>();
-  if (!updated) return null;
-  await attemptDelivery(updated._id, now);
-  return WebhookDelivery.findById(updated._id).select('status responseStatus error').lean<any>();
+  const id = await requeueDelivery(deliveryId.toLowerCase(), tenantId, MAX_ATTEMPTS - 1, now);
+  if (!id) return null;
+  await attemptDelivery(id, now);
+  return deliveryOutcome(id);
 }
 
 /** Cron: send every delivery that is due. Bounded so one run stays inside its time limit. */
 export async function processDueDeliveries(limit = 200): Promise<{ attempted: number; succeeded: number; failed: number }> {
-  await connectDB();
-  const due = await WebhookDelivery.find({ status: 'pending', nextAttemptAt: { $lte: new Date() } })
-    .sort({ nextAttemptAt: 1 })
-    .limit(limit)
-    .select('_id')
-    .lean<any[]>();
+  const due = await dueDeliveryIds(new Date(), limit);
   let succeeded = 0;
   let failed = 0;
   for (let i = 0; i < due.length; i += 10) {
-    const results = await Promise.all(due.slice(i, i + 10).map((d) => attemptDelivery(d._id)));
+    const results = await Promise.all(due.slice(i, i + 10).map((id) => attemptDelivery(id)));
     succeeded += results.filter((r) => r === 'succeeded').length;
     failed += results.filter((r) => r === 'failed').length;
   }

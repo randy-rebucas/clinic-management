@@ -1,17 +1,25 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Notification', () => ({ default: { create: vi.fn() } }));
+vi.mock('@/lib/data/notifications', () => ({ insertNotifications: vi.fn() }));
 vi.mock('@/lib/push-notifications', () => ({ sendPushToUserDevices: vi.fn() }));
-vi.mock('@/models/MedicalRepresentative', () => ({ default: { find: vi.fn() } }));
-vi.mock('@/models/MedicalRepresentativeVisit', () => ({ default: { find: vi.fn(), updateMany: vi.fn() } }));
-vi.mock('@/models/Product', () => ({ default: { find: vi.fn(), updateMany: vi.fn() } }));
+vi.mock('@/lib/data/reps', () => ({ repMutedForUser: vi.fn() }));
+vi.mock('@/lib/data/rep-field', () => ({
+  visitsDueReminder: vi.fn(),
+  markVisitsReminded: vi.fn(),
+  productsDueExpiryAlert: vi.fn(),
+  markProductsAlerted: vi.fn(),
+  mutedRepUserIds: vi.fn(),
+}));
 
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
-import Product from '@/models/Product';
-import Notification from '@/models/Notification';
+import {
+  markProductsAlerted,
+  markVisitsReminded,
+  mutedRepUserIds,
+  productsDueExpiryAlert,
+  visitsDueReminder,
+} from '@/lib/data/rep-field';
+import { insertNotifications } from '@/lib/data/notifications';
 import { sendPushToUserDevices } from '@/lib/push-notifications';
 import {
   expiryAlertMessage,
@@ -23,10 +31,6 @@ import {
 const NOW = new Date('2026-10-18T10:00:00Z');
 const REP_A = '507f1f77bcf86cd7994390aa';
 const REP_B = '507f1f77bcf86cd7994390bb';
-
-const query = (rows: unknown[]) => ({
-  select: vi.fn().mockReturnValue({ limit: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(rows) }) }),
-});
 
 describe('medrep reminder messages', () => {
   it('labels visit days relative to now', () => {
@@ -69,21 +73,20 @@ describe('processMedrepReminders', () => {
     vi.clearAllMocks();
     vi.mocked(sendPushToUserDevices).mockResolvedValue({ sent: true });
     let n = 0;
-    vi.mocked(Notification.create).mockImplementation((async () => ({ _id: `n${++n}` })) as any);
+    vi.mocked(insertNotifications).mockImplementation(async () => [`n${++n}`]);
+    vi.mocked(mutedRepUserIds).mockResolvedValue(new Set());
   });
 
   it('sends one push per rep per kind, skips muted reps, and marks every row handled', async () => {
-    vi.mocked(MedicalRepresentativeVisit.find).mockReturnValue(query([
+    vi.mocked(visitsDueReminder).mockResolvedValue([
       { _id: 'v1', userId: REP_A, clinicName: 'A1', date: new Date('2026-10-19T00:00:00Z'), time: '09:00' },
       { _id: 'v2', userId: REP_A, clinicName: 'A2', date: new Date('2026-10-19T00:00:00Z'), time: '11:00' },
       { _id: 'v3', userId: REP_B, clinicName: 'B1', date: new Date('2026-10-19T00:00:00Z'), time: '10:00' },
-    ]) as any);
-    vi.mocked(Product.find).mockReturnValue(query([
+    ]);
+    vi.mocked(productsDueExpiryAlert).mockResolvedValue([
       { _id: 'p1', userId: REP_A, name: 'Amoxil', expiryDate: new Date('2026-11-01T00:00:00Z') },
-    ]) as any);
-    vi.mocked(MedicalRepresentative.find).mockReturnValue({
-      select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue([{ userId: REP_B }]) }),
-    } as any);
+    ]);
+    vi.mocked(mutedRepUserIds).mockResolvedValue(new Set([REP_B]));
 
     const result = await processMedrepReminders(NOW);
 
@@ -91,8 +94,8 @@ describe('processMedrepReminders', () => {
     const recipients = vi.mocked(sendPushToUserDevices).mock.calls.map((c) => c[0]);
     expect(recipients).toEqual([REP_A, REP_A]); // visits + products for A; B is muted
     // One inbox record per rep per batch, the muted rep included
-    const records = vi.mocked(Notification.create).mock.calls.map((c: any[]) => c[0]);
-    expect(records.map((r) => [String(r.user), r.metadata.kind])).toEqual([
+    const records = vi.mocked(insertNotifications).mock.calls.map((c: any[]) => c[0][0]);
+    expect(records.map((r) => [r.userId, r.metadata.kind])).toEqual([
       [REP_A, 'reminder'],
       [REP_B, 'reminder'],
       [REP_A, 'expiry'],
@@ -104,24 +107,20 @@ describe('processMedrepReminders', () => {
       data: { screen: 'products', id: 'p1', notificationId: 'n3' },
     });
     // B's visit is still marked, so it isn't retried tomorrow
-    const marked = vi.mocked(MedicalRepresentativeVisit.updateMany).mock.calls.flatMap((c: any[]) => c[0]._id.$in);
+    const marked = vi.mocked(markVisitsReminded).mock.calls.flatMap((c) => c[0]);
     expect(marked.sort()).toEqual(['v1', 'v2', 'v3']);
-    expect(Product.updateMany).toHaveBeenCalledWith(
-      { _id: { $in: ['p1'] } },
-      { $set: { expiryAlertSentAt: NOW } }
-    );
+    expect(markProductsAlerted).toHaveBeenCalledWith(['p1'], NOW);
+    expect(vi.mocked(mutedRepUserIds).mock.calls[0][0].sort()).toEqual([REP_A, REP_B]);
   });
 
-  it('only looks at unreminded scheduled visits from today through the next 24 hours', async () => {
-    vi.mocked(MedicalRepresentativeVisit.find).mockReturnValue(query([]) as any);
-    vi.mocked(Product.find).mockReturnValue(query([]) as any);
+  it('looks for visits from today through the next 24 hours', async () => {
+    vi.mocked(visitsDueReminder).mockResolvedValue([]);
+    vi.mocked(productsDueExpiryAlert).mockResolvedValue([]);
     await processMedrepReminders(NOW);
-    const filter = (vi.mocked(MedicalRepresentativeVisit.find).mock.calls[0] as any[])[0];
-    expect(filter.status).toBe('scheduled');
-    expect(filter.reminderSentAt).toBeNull();
-    expect(filter.date.$gte.toISOString()).toBe('2026-10-18T00:00:00.000Z');
-    expect(filter.date.$lte.toISOString()).toBe('2026-10-19T10:00:00.000Z');
+    const [from, to] = vi.mocked(visitsDueReminder).mock.calls[0];
+    expect(from.toISOString()).toBe('2026-10-18T00:00:00.000Z');
+    expect(to.toISOString()).toBe('2026-10-19T10:00:00.000Z');
     expect(sendPushToUserDevices).not.toHaveBeenCalled();
-    expect(Notification.create).not.toHaveBeenCalled();
+    expect(insertNotifications).not.toHaveBeenCalled();
   });
 });

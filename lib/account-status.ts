@@ -1,7 +1,6 @@
-import User from '@/models/User';
+import { findTenantAccount, updateTenantAccount } from '@/lib/data/users';
 import { createAuditLog } from '@/lib/audit';
 import { revokeUserSessions } from '@/app/lib/dal';
-import { tenantFilter } from '@/lib/api/tenant-session';
 import { checkSubscriptionLimit } from '@/lib/subscription-limits';
 import type { UserStatus } from '@/lib/users';
 
@@ -30,9 +29,7 @@ export async function changeAccountStatus(options: {
     return { ok: false, status: 400, error: 'You can’t change your own account’s access. Ask another administrator.' };
   }
 
-  const current = await User.findOne(tenantFilter(tenantId, { _id: userId }))
-    .select('name status')
-    .lean<{ name: string; status: string } | null>();
+  const current = await findTenantAccount(tenantId, { id: userId });
   if (!current) return { ok: false, status: 404, error: 'Account not found' };
   if (current.status === status) return { ok: true, changed: false };
 
@@ -43,7 +40,7 @@ export async function changeAccountStatus(options: {
     }
   }
 
-  await User.updateOne(tenantFilter(tenantId, { _id: userId }), { $set: { status } });
+  await updateTenantAccount(tenantId, userId, { status });
   if (status !== 'active') await revokeUserSessions(userId);
 
   await createAuditLog({

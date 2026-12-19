@@ -1,9 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import VoucherBatch from '@/models/VoucherBatch';
-import ActivationCode from '@/models/ActivationCode';
+import { getVoucherBatch, markVoucherBatchPaid, voidActivationCode, voidVoucherBatch } from '@/lib/data/emcr-vouchers';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
 import { requirePlatformApi, isPlatformError } from '@/lib/platform-auth';
@@ -34,25 +31,24 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   const { id } = await params;
   if (!isValidId(id)) return notFound('Batch');
 
-  await connectDB();
-  const batch = await VoucherBatch.findById(id).lean<any>();
+  const batch = await getVoucherBatch(id);
   if (!batch) return notFound('Batch');
-  const codes = await readBatchCodes(batch._id);
+  const codes = await readBatchCodes(batch.id);
   await createAuditLog({
     userEmail: admin.email,
     userRole: 'platform-admin',
-    tenantId: String(batch.tenantId),
+    tenantId: batch.tenantId,
     action: 'print',
     resource: 'settings',
-    resourceId: batch._id,
+    resourceId: batch.id,
     description: `Viewed codes of eMCR voucher batch ${batch.batchNumber}`,
-    metadata: { platform: true, emcrVoucherBatch: String(batch._id) },
+    metadata: { platform: true, emcrVoucherBatch: batch.id },
   });
   return NextResponse.json({
     success: true,
     data: {
       batch: {
-        id: String(batch._id),
+        id: batch.id,
         batchNumber: batch.batchNumber,
         clinicName: batch.clinicName,
         plan: batch.plan ?? 'basic',
@@ -85,44 +81,28 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   const body = parsed.data;
 
   try {
-    await connectDB();
-    const batch = await VoucherBatch.findById(id).lean<any>();
+    const batch = await getVoucherBatch(id);
     if (!batch) return notFound('Batch');
     const now = new Date();
     let description: string;
 
     if (body.action === 'mark_paid') {
-      const done = await VoucherBatch.updateOne(
-        { _id: batch._id, status: 'unpaid' },
-        {
-          $set: {
-            status: 'paid',
-            paidAt: now,
-            receivedBy: admin.email,
-            paymentRef: body.paymentRef,
-            amountReceived: body.amountReceived,
-            ...(body.notes ? { notes: body.notes } : {}),
-          },
-        }
+      const done = await markVoucherBatchPaid(
+        batch.id,
+        { receivedBy: admin.email, paymentRef: body.paymentRef, amountReceived: body.amountReceived, notes: body.notes },
+        now
       );
-      if (!done.modifiedCount) return NextResponse.json({ success: false, error: 'Only an unpaid batch can be marked paid.' }, { status: 409 });
+      if (!done) return NextResponse.json({ success: false, error: 'Only an unpaid batch can be marked paid.' }, { status: 409 });
       description = `eMCR voucher batch ${batch.batchNumber} paid: ₱${body.amountReceived} (ref ${body.paymentRef})`;
     } else if (body.action === 'void') {
-      const done = await VoucherBatch.updateOne(
-        { _id: batch._id, status: { $ne: 'void' } },
-        { $set: { status: 'void', voidedAt: now, voidReason: body.reason } }
-      );
-      if (!done.modifiedCount) return NextResponse.json({ success: false, error: 'The batch is already void.' }, { status: 409 });
-      await ActivationCode.updateMany({ batchId: batch._id, status: 'unsold' }, { $set: { status: 'void', voidedAt: now } });
+      const done = await voidVoucherBatch(batch.id, body.reason, now);
+      if (!done) return NextResponse.json({ success: false, error: 'The batch is already void.' }, { status: 409 });
       description = `eMCR voucher batch ${batch.batchNumber} voided: ${body.reason}`;
     } else {
       const code = normalizeActivationCode(body.code);
       if (!code) return NextResponse.json({ success: false, error: 'That doesn’t look like a voucher code.' }, { status: 400 });
-      const done = await ActivationCode.updateOne(
-        { codeHash: hashActivationCode(code), batchId: batch._id, status: 'unsold' },
-        { $set: { status: 'void', voidedAt: now } }
-      );
-      if (!done.modifiedCount) {
+      const done = await voidActivationCode(batch.id, hashActivationCode(code), now);
+      if (!done) {
         return NextResponse.json({ success: false, error: 'No unused code in this batch matches.' }, { status: 404 });
       }
       description = `eMCR voucher …${code.slice(-4)} of batch ${batch.batchNumber} voided${body.reason ? `: ${body.reason}` : ''}`;
@@ -131,12 +111,12 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     await createAuditLog({
       userEmail: admin.email,
       userRole: 'platform-admin',
-      tenantId: String(batch.tenantId),
+      tenantId: batch.tenantId,
       action: 'update',
       resource: 'settings',
-      resourceId: new Types.ObjectId(String(batch._id)),
+      resourceId: batch.id,
       description,
-      metadata: { platform: true, emcrVoucherBatch: String(batch._id), action: body.action },
+      metadata: { platform: true, emcrVoucherBatch: batch.id, action: body.action },
     });
     return NextResponse.json({ success: true });
   } catch (error) {

@@ -1,12 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import { Types } from 'mongoose';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), warn: vi.fn(), info: vi.fn() } }));
-vi.mock('@/models/Patient', () => ({ default: {} }));
-vi.mock('@/models/MobileDevice', () => ({ default: {} }));
 vi.mock('@/lib/middleware/rate-limit', () => ({
   applyRateLimit: vi.fn().mockResolvedValue(null),
   applyAuthRateLimits: vi.fn().mockResolvedValue(null),
@@ -30,8 +26,8 @@ import { createPhoneProof, phoneProofMatches } from '@/lib/public-phone-proof';
 import { POST as start } from '@/app/api/public/phone-verification/start/route';
 import { POST as check } from '@/app/api/public/phone-verification/check/route';
 
-const TENANT = new Types.ObjectId('507f1f77bcf86cd799439055');
-const OTHER_CLINIC = new Types.ObjectId('507f1f77bcf86cd799439066');
+const TENANT = String('507f1f77bcf86cd799439055');
+const OTHER_CLINIC = String('507f1f77bcf86cd799439066');
 const PHONE = '+639171234567';
 
 const post = (url: string, body: unknown) =>

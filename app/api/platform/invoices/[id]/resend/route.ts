@@ -1,7 +1,5 @@
 import { NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import PlatformInvoice from '@/models/PlatformInvoice';
+import { getPlatformInvoice } from '@/lib/data/platform-invoices';
 import { requirePlatformApi, isPlatformError } from '@/lib/platform-auth';
 import { emailInvoice } from '@/lib/platform-invoice';
 import { createAuditLog } from '@/lib/audit';
@@ -13,9 +11,7 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
   const admin = await requirePlatformApi();
   if (isPlatformError(admin)) return admin;
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id)) return NextResponse.json({ success: false, error: 'Invoice not found' }, { status: 404 });
-  await connectDB();
-  const invoice = await PlatformInvoice.findById(id);
+  const invoice = await getPlatformInvoice(id);
   if (!invoice || invoice.status !== 'issued') return NextResponse.json({ success: false, error: 'Only issued invoices can be sent.' }, { status: 409 });
   if (!invoice.buyer?.email) return NextResponse.json({ success: false, error: 'The clinic has no billing email.' }, { status: 409 });
   const sent = await emailInvoice(invoice);
@@ -23,7 +19,7 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
   await createAuditLog({
     userEmail: admin.email,
     userRole: 'platform-admin',
-    tenantId: String(invoice.tenantId),
+    tenantId: invoice.tenantId,
     action: 'update',
     resource: 'invoice',
     resourceId: invoice._id,

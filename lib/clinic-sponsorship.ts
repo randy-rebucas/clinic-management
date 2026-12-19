@@ -1,12 +1,32 @@
 import 'server-only';
 import { randomBytes } from 'crypto';
-import { Types, type Document } from 'mongoose';
 import { addDays } from 'date-fns';
-import connectDB from '@/lib/mongodb';
-import ClinicSponsorship, { OPEN_SPONSORSHIP_STATUSES, type IClinicSponsorship } from '@/models/ClinicSponsorship';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import SubscriptionOrder from '@/models/SubscriptionOrder';
-import Tenant from '@/models/Tenant';
+import { isHexId } from '@/lib/db/ids';
+import {
+  OPEN_SPONSORSHIP_STATUSES,
+  SponsorshipOpenError,
+  activeClinicNamed,
+  addSponsorshipPayment,
+  answerSponsorship,
+  claimRenewalReminder,
+  clinicNames,
+  closeSponsorship,
+  createSponsorship,
+  getRepBrief,
+  getSponsorship,
+  linkedActiveReps,
+  ownSponsorship,
+  repBriefs,
+  repLinkedToTenant,
+  repUserSponsorship,
+  sponsorableTenantsOfRepUser,
+  sponsorshipsDueReminder,
+  sponsorshipsOfRepUser,
+  sponsorshipsOfTenant,
+  type SponsorshipDoc,
+  type SponsorshipStatus,
+} from '@/lib/data/sponsorships';
+import { createSubscriptionOrder, ensureSubscriptionOrder } from '@/lib/data/subscriptions';
 import { getSponsorshipPricing } from '@/lib/platform-config';
 import { createCheckoutSession, isPayMongoConfigured } from '@/lib/paymongo';
 import { activateSubscriptionFromOrder } from '@/lib/subscription';
@@ -42,8 +62,7 @@ export type Actor = { side: 'clinic'; tenantId: string; userId: string } | { sid
 export type Result<T> = { ok: true; data: T } | { ok: false; status: number; error: string; code?: string };
 const fail = (status: number, error: string, code?: string): { ok: false; status: number; error: string; code?: string } => ({ ok: false, status, error, code });
 
-const oid = (v: string | Types.ObjectId) => (typeof v === 'string' ? new Types.ObjectId(v) : v);
-const isOid = (v: unknown): v is string => typeof v === 'string' && Types.ObjectId.isValid(v);
+const isOid = (v: unknown): v is string => typeof v === 'string' && isHexId(v.toLowerCase());
 
 /** Days before the paid period ends that the rep is reminded to renew. */
 export const RENEWAL_REMINDER_DAYS = 7;
@@ -66,7 +85,7 @@ export async function getSponsorshipPrices(): Promise<SponsorshipPrices> {
 
 export interface SponsorshipView {
   id: string;
-  status: IClinicSponsorship['status'];
+  status: SponsorshipStatus;
   initiatedBy: Side;
   /** The caller's side has to accept or decline it. */
   awaitingYou: boolean;
@@ -83,36 +102,29 @@ export interface SponsorshipView {
   endedBy: Side | null;
 }
 
-type Lean = Omit<IClinicSponsorship, keyof Document> & { _id: Types.ObjectId };
-
-async function toViews(rows: Lean[], side: Side, now = new Date()): Promise<SponsorshipView[]> {
+async function toViews(rows: SponsorshipDoc[], side: Side, now = new Date()): Promise<SponsorshipView[]> {
   if (!rows.length) return [];
-  const [tenants, reps] = await Promise.all([
-    Tenant.find({ _id: { $in: rows.map((r) => r.tenantId) } }).select('name displayName').lean<any[]>(),
-    MedicalRepresentative.find({ _id: { $in: rows.map((r) => r.repId) } }).select('firstName lastName company').lean<any[]>(),
-  ]);
-  const tName = new Map(tenants.map((t) => [String(t._id), t.displayName || t.name || 'Clinic']));
-  const rInfo = new Map(reps.map((r) => [String(r._id), r]));
+  const [tName, rInfo] = await Promise.all([clinicNames(rows.map((r) => r.tenantId)), repBriefs(rows.map((r) => r.repId))]);
   return rows.map((s) => {
-    const rep = rInfo.get(String(s.repId));
+    const rep = rInfo.get(s.repId);
     return {
-      id: String(s._id),
+      id: s._id,
       status: s.status,
       initiatedBy: s.initiatedBy,
       awaitingYou: s.status === 'pending' && s.initiatedBy !== side,
       message: s.message ?? null,
-      clinic: { id: String(s.tenantId), name: tName.get(String(s.tenantId)) ?? 'Clinic' },
+      clinic: { id: s.tenantId, name: tName.get(s.tenantId) ?? 'Clinic' },
       rep: {
-        id: String(s.repId),
+        id: s.repId,
         name: rep ? `${rep.firstName} ${rep.lastName}`.trim() : 'Medical representative',
         company: rep?.company || null,
       },
-      paidThrough: s.paidThrough ? new Date(s.paidThrough).toISOString() : null,
-      active: !!s.paidThrough && new Date(s.paidThrough) > now,
-      payments: (s.payments ?? []).map((p) => ({ months: p.months, amount: p.amount, paidAt: new Date(p.paidAt).toISOString(), refunded: !!p.refundedAt })),
-      createdAt: new Date(s.createdAt).toISOString(),
-      respondedAt: s.respondedAt ? new Date(s.respondedAt).toISOString() : null,
-      endedAt: s.endedAt ? new Date(s.endedAt).toISOString() : null,
+      paidThrough: s.paidThrough ? s.paidThrough.toISOString() : null,
+      active: !!s.paidThrough && s.paidThrough > now,
+      payments: s.payments.map((p) => ({ months: p.months, amount: p.amount, paidAt: p.paidAt.toISOString(), refunded: !!p.refundedAt })),
+      createdAt: s.createdAt.toISOString(),
+      respondedAt: s.respondedAt ? s.respondedAt.toISOString() : null,
+      endedAt: s.endedAt ? s.endedAt.toISOString() : null,
       endedBy: s.endedBy ?? null,
     };
   });
@@ -120,9 +132,7 @@ async function toViews(rows: Lean[], side: Side, now = new Date()): Promise<Spon
 
 /** The rep's sponsorships, newest first (open ones and the last 50 closed). */
 export async function listRepSponsorships(repUserId: string): Promise<SponsorshipView[]> {
-  await connectDB();
-  const rows = await ClinicSponsorship.find({ repUserId: oid(repUserId) }).sort({ createdAt: -1 }).limit(100).lean<Lean[]>();
-  return toViews(rows, 'rep');
+  return toViews(await sponsorshipsOfRepUser(repUserId, 100), 'rep');
 }
 
 /**
@@ -130,16 +140,7 @@ export async function listRepSponsorships(repUserId: string): Promise<Sponsorshi
  * sponsorship (from this rep or another).
  */
 export async function sponsorableClinics(repUserId: string): Promise<{ id: string; name: string }[]> {
-  await connectDB();
-  const rep = await MedicalRepresentative.findOne({ userId: oid(repUserId) }).select('tenantIds').lean<{ tenantIds?: Types.ObjectId[] } | null>();
-  const ids = rep?.tenantIds ?? [];
-  if (!ids.length) return [];
-  const [tenants, open] = await Promise.all([
-    Tenant.find({ _id: { $in: ids }, status: 'active' }).select('name displayName').sort({ name: 1 }).limit(200).lean<any[]>(),
-    ClinicSponsorship.find({ tenantId: { $in: ids }, status: { $in: OPEN_SPONSORSHIP_STATUSES } }).select('tenantId').lean<{ tenantId: Types.ObjectId }[]>(),
-  ]);
-  const taken = new Set(open.map((s) => String(s.tenantId)));
-  return tenants.filter((t) => !taken.has(String(t._id))).map((t) => ({ id: String(t._id), name: t.displayName || t.name || 'Clinic' }));
+  return sponsorableTenantsOfRepUser(repUserId);
 }
 
 export interface ClinicSponsorshipPage {
@@ -153,23 +154,13 @@ export interface ClinicSponsorshipPage {
 }
 
 export async function loadClinicSponsorship(tenantId: string): Promise<ClinicSponsorshipPage> {
-  await connectDB();
-  const tid = oid(tenantId);
-  const [rows, reps, prices] = await Promise.all([
-    ClinicSponsorship.find({ tenantId: tid }).sort({ createdAt: -1 }).limit(20).lean<Lean[]>(),
-    MedicalRepresentative.find({ tenantIds: tid, isActivated: true, status: 'active' })
-      .select('firstName lastName company')
-      .sort({ lastName: 1, firstName: 1 })
-      .limit(200)
-      .lean<any[]>(),
-    getSponsorshipPrices(),
-  ]);
+  const [rows, reps, prices] = await Promise.all([sponsorshipsOfTenant(tenantId, 20), linkedActiveReps(tenantId), getSponsorshipPrices()]);
   const views = await toViews(rows, 'clinic');
-  const current = views.find((v) => (OPEN_SPONSORSHIP_STATUSES as string[]).includes(v.status)) ?? null;
+  const current = views.find((v) => (OPEN_SPONSORSHIP_STATUSES as readonly string[]).includes(v.status)) ?? null;
   return {
     current,
     history: views.filter((v) => v !== current),
-    reps: reps.map((r) => ({ id: String(r._id), name: `${r.firstName} ${r.lastName}`.trim(), company: r.company || null })),
+    reps: reps.map((r) => ({ id: r.id, name: `${r.firstName} ${r.lastName}`.trim(), company: r.company || null })),
     prices,
   };
 }
@@ -185,18 +176,13 @@ export async function requestSponsorship(opts: {
   message?: string;
 }): Promise<Result<SponsorshipView>> {
   if (!isOid(opts.tenantId) || !isOid(opts.repId)) return fail(400, 'Unknown clinic or representative');
-  await connectDB();
-  const tid = oid(opts.tenantId);
-  const [tenant, rep] = await Promise.all([
-    Tenant.findOne({ _id: tid, status: 'active' }).select('name displayName').lean<any>(),
-    MedicalRepresentative.findById(opts.repId).select('userId tenantIds isActivated status firstName lastName company').lean<any>(),
-  ]);
-  if (!tenant) return fail(404, 'Clinic not found');
+  const [clinicName, rep] = await Promise.all([activeClinicNamed(opts.tenantId), getRepBrief(opts.repId)]);
+  if (!clinicName) return fail(404, 'Clinic not found');
   if (!rep || !rep.userId) return fail(404, 'Medical representative not found');
   // A rep acting for themselves must be the rep named.
-  if (opts.by === 'rep' && String(rep.userId) !== opts.userId) return fail(403, 'Forbidden');
+  if (opts.by === 'rep' && rep.userId !== opts.userId.toLowerCase()) return fail(403, 'Forbidden');
   if (!rep.isActivated || rep.status !== 'active') return fail(409, 'This representative’s account isn’t active.', 'REP_INACTIVE');
-  if (!(rep.tenantIds ?? []).some((t: Types.ObjectId) => String(t) === opts.tenantId)) {
+  if (!(await repLinkedToTenant(rep._id, opts.tenantId))) {
     return fail(
       409,
       opts.by === 'rep'
@@ -207,40 +193,29 @@ export async function requestSponsorship(opts: {
   }
 
   try {
-    const created = await ClinicSponsorship.create({
-      tenantId: tid,
+    const created = await createSponsorship({
+      tenantId: opts.tenantId,
       repId: rep._id,
       repUserId: rep.userId,
       initiatedBy: opts.by,
-      initiatedByUserId: oid(opts.userId),
+      initiatedByUserId: opts.userId,
       message: opts.message?.trim() || undefined,
-      status: 'pending',
     });
-    const [view] = await toViews([created.toObject() as Lean], opts.by);
+    const [view] = await toViews([created], opts.by);
     await notifyOther(view, opts.by, 'requested', created.message);
     return { ok: true, data: view };
-  } catch (error: any) {
-    if (error?.code === 11000) {
+  } catch (error) {
+    if (error instanceof SponsorshipOpenError) {
       return fail(409, 'This clinic already has a sponsorship open. It has to be ended or declined first.', 'ALREADY_OPEN');
     }
     throw error;
   }
 }
 
-function ownFilter(id: string, actor: Actor): Record<string, unknown> {
-  return actor.side === 'clinic' ? { _id: oid(id), tenantId: oid(actor.tenantId) } : { _id: oid(id), repUserId: oid(actor.userId) };
-}
-
 /** Accept or decline a pending sponsorship; only the side that didn't start it may. */
 export async function respondToSponsorship(id: string, actor: Actor, action: 'accept' | 'decline'): Promise<Result<SponsorshipView>> {
   if (!isOid(id)) return fail(404, 'Sponsorship not found');
-  await connectDB();
-  const now = new Date();
-  const updated = await ClinicSponsorship.findOneAndUpdate(
-    { ...ownFilter(id, actor), status: 'pending', initiatedBy: { $ne: actor.side } },
-    { $set: { status: action === 'accept' ? 'accepted' : 'declined', respondedAt: now, respondedBy: oid(actor.userId) } },
-    { new: true }
-  ).lean<Lean>();
+  const updated = await answerSponsorship(id, actor, action === 'accept' ? 'accepted' : 'declined');
   if (!updated) return notFoundOrConflict(id, actor, 'It isn’t waiting for your answer.');
   const [view] = await toViews([updated], actor.side);
   await notifyOther(view, actor.side, action === 'accept' ? 'accepted' : 'declined');
@@ -253,28 +228,18 @@ export async function respondToSponsorship(id: string, actor: Actor, action: 'ac
  */
 export async function endSponsorship(id: string, actor: Actor): Promise<Result<SponsorshipView>> {
   if (!isOid(id)) return fail(404, 'Sponsorship not found');
-  await connectDB();
-  const current = await ClinicSponsorship.findOne(ownFilter(id, actor)).select('status').lean<{ status: string } | null>();
+  const current = await ownSponsorship(id, actor);
   if (!current) return fail(404, 'Sponsorship not found');
-  if (!(OPEN_SPONSORSHIP_STATUSES as string[]).includes(current.status)) return fail(409, 'This sponsorship is already closed.', 'CLOSED');
-  const next = current.status === 'pending' ? 'cancelled' : 'ended';
-  const updated = await ClinicSponsorship.findOneAndUpdate(
-    { ...ownFilter(id, actor), status: current.status },
-    { $set: { status: next, endedAt: new Date(), endedBy: actor.side } },
-    { new: true }
-  ).lean<Lean>();
+  if (current.status !== 'pending' && current.status !== 'accepted') return fail(409, 'This sponsorship is already closed.', 'CLOSED');
+  const updated = await closeSponsorship(id, actor, current.status);
   if (!updated) return fail(409, 'The sponsorship changed meanwhile. Refresh and try again.', 'CHANGED');
-  if (next === 'ended') {
-    // The plan keeps its paid time but no longer names this rep as its sponsor.
-    await Tenant.updateOne({ _id: updated.tenantId, 'subscription.sponsor.sponsorshipId': updated._id }, { $unset: { 'subscription.sponsor': 1 } });
-  }
   const [view] = await toViews([updated], actor.side);
-  await notifyOther(view, actor.side, next === 'cancelled' ? 'cancelled' : 'ended');
+  await notifyOther(view, actor.side, updated.status === 'cancelled' ? 'cancelled' : 'ended');
   return { ok: true, data: view };
 }
 
 async function notFoundOrConflict(id: string, actor: Actor, conflict: string): Promise<{ ok: false; status: number; error: string; code?: string }> {
-  const exists = await ClinicSponsorship.exists(ownFilter(id, actor));
+  const exists = await ownSponsorship(id, actor);
   return exists ? fail(409, conflict, 'NOT_PENDING') : fail(404, 'Sponsorship not found');
 }
 
@@ -299,21 +264,16 @@ export async function createSponsorshipCheckout(
 ): Promise<Result<{ checkoutUrl: string; orderId: string; amount: number; months: SponsorTerm }>> {
   if (!isSponsorTerm(months)) return fail(400, 'Choose 1, 3, 6 or 12 months.', 'BAD_TERM');
   if (!isOid(id)) return fail(404, 'Sponsorship not found');
-  await connectDB();
-  const sponsorship = await ClinicSponsorship.findOne({ _id: oid(id), repUserId: oid(repUserId) }).lean<Lean>();
+  const sponsorship = await repUserSponsorship(id, repUserId);
   if (!sponsorship) return fail(404, 'Sponsorship not found');
   if (sponsorship.status !== 'accepted') {
     return fail(409, sponsorship.status === 'pending' ? 'The sponsorship hasn’t been accepted yet.' : 'This sponsorship is closed.', 'NOT_ACCEPTED');
   }
   if (!(await isPayMongoConfigured())) return fail(503, 'Online payment is not available right now.', 'PAYMENT_UNAVAILABLE');
 
-  const [rep, tenant, pricing] = await Promise.all([
-    MedicalRepresentative.findById(sponsorship.repId).select('firstName lastName email').lean<any>(),
-    Tenant.findById(sponsorship.tenantId).select('name displayName').lean<any>(),
-    getSponsorshipPricing(),
-  ]);
-  if (!rep || !tenant) return fail(404, 'Sponsorship not found');
-  const clinicName: string = tenant.displayName || tenant.name || 'Clinic';
+  const [rep, names, pricing] = await Promise.all([getRepBrief(sponsorship.repId), clinicNames([sponsorship.tenantId]), getSponsorshipPricing()]);
+  const clinicName = names.get(sponsorship.tenantId);
+  if (!rep || !clinicName) return fail(404, 'Sponsorship not found');
   const { amount, currency, percentOff } = sponsorshipPrice(months, pricing);
   const orderId = `pm_${randomBytes(12).toString('hex')}`;
 
@@ -328,14 +288,14 @@ export async function createSponsorshipCheckout(
     metadata: {
       purpose: 'clinic-sponsorship',
       orderId,
-      tenantId: String(sponsorship.tenantId),
-      sponsorshipId: String(sponsorship._id),
-      repId: String(sponsorship.repId),
+      tenantId: sponsorship.tenantId,
+      sponsorshipId: sponsorship._id,
+      repId: sponsorship.repId,
       months: String(months),
       amount: String(amount),
     },
   });
-  await SubscriptionOrder.create({
+  await createSubscriptionOrder({
     orderId,
     tenantId: sponsorship.tenantId,
     plan: SPONSORED_PLAN,
@@ -367,41 +327,27 @@ export async function applySponsorshipPayment(
   if (!meta.orderId || !isOid(meta.tenantId) || !isOid(meta.sponsorshipId) || !isSponsorTerm(months)) {
     return { ok: false, retry: false, error: 'Sponsorship checkout without its order details' };
   }
-  await connectDB();
   const orderId = meta.orderId;
   // The order record lapses after a while unpaid; the checkout's own details rebuild it.
-  await SubscriptionOrder.updateOne(
-    { orderId },
-    {
-      $setOnInsert: {
-        orderId,
-        tenantId: new Types.ObjectId(meta.tenantId),
-        plan: SPONSORED_PLAN,
-        billingCycle: months === 12 ? 'yearly' : 'monthly',
-        months,
-        sponsorshipId: new Types.ObjectId(meta.sponsorshipId),
-        amount: Number(meta.amount) || paid,
-        currency: 'PHP',
-        provider: 'paymongo',
-        gatewayId,
-        status: 'pending',
-      },
-    },
-    { upsert: true }
-  );
+  await ensureSubscriptionOrder({
+    orderId,
+    tenantId: meta.tenantId,
+    plan: SPONSORED_PLAN,
+    billingCycle: months === 12 ? 'yearly' : 'monthly',
+    months,
+    sponsorshipId: meta.sponsorshipId,
+    amount: Number(meta.amount) || paid,
+    currency: 'PHP',
+    provider: 'paymongo',
+    gatewayId,
+  });
   const r = await activateSubscriptionFromOrder(orderId, { transactionId: paymentId, amount: paid, currency: 'PHP' });
   if (!r.ok) return { ok: false, retry: r.status === 409, error: r.error };
 
   const paidThrough: Date | undefined = r.subscription?.expiresAt ? new Date(r.subscription.expiresAt) : undefined;
-  const res = await ClinicSponsorship.updateOne(
-    { _id: new Types.ObjectId(meta.sponsorshipId), 'payments.orderId': { $ne: orderId } },
-    {
-      $push: { payments: { orderId, paymentId, months, amount: paid, paidAt: new Date() } },
-      ...(paidThrough ? { $set: { paidThrough } } : {}),
-    }
-  );
-  if (res.modifiedCount > 0) {
-    const row = await ClinicSponsorship.findById(meta.sponsorshipId).lean<Lean>();
+  const recorded = await addSponsorshipPayment(meta.sponsorshipId, { orderId, paymentId, months, amount: paid }, paidThrough);
+  if (recorded) {
+    const row = await getSponsorship(meta.sponsorshipId);
     if (row) {
       const [view] = await toViews([row], 'rep');
       await notifyOther(view, 'rep', 'paid', undefined, months);
@@ -466,7 +412,7 @@ async function notifyRep(view: SponsorshipView, event: Event, months?: number, m
   const c = copy[event];
   if (!c) return;
   try {
-    const rep = await MedicalRepresentative.findById(view.rep.id).select('userId notificationsEnabled').lean<any>();
+    const rep = await getRepBrief(view.rep.id);
     if (!rep?.userId) return;
     // Inbox record always; push unless the rep switched it off.
     await notifyRepInbox(
@@ -483,21 +429,10 @@ async function notifyRep(view: SponsorshipView, event: Event, months?: number, m
  * Run from the daily med-rep reminders cron.
  */
 export async function sendSponsorshipRenewalReminders(now = new Date()): Promise<number> {
-  await connectDB();
-  const due = await ClinicSponsorship.find({
-    status: 'accepted',
-    paidThrough: { $gt: now, $lte: addDays(now, RENEWAL_REMINDER_DAYS) },
-    $expr: { $ne: ['$reminderSentFor', '$paidThrough'] },
-  })
-    .limit(500)
-    .lean<Lean[]>();
+  const due = await sponsorshipsDueReminder(now, addDays(now, RENEWAL_REMINDER_DAYS), 500);
   let sent = 0;
   for (const row of due) {
-    const claimed = await ClinicSponsorship.updateOne(
-      { _id: row._id, paidThrough: row.paidThrough, reminderSentFor: { $ne: row.paidThrough } },
-      { $set: { reminderSentFor: row.paidThrough } }
-    );
-    if (!claimed.modifiedCount) continue;
+    if (!row.paidThrough || !(await claimRenewalReminder(row._id, row.paidThrough))) continue;
     const [view] = await toViews([row], 'rep', now);
     await notifyRep(view, 'renewal-due');
     sent++;

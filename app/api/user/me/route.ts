@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifySession } from '@/app/lib/dal';
 import { unauthorizedResponse } from '@/app/lib/auth-helpers';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { getUserSummary } from '@/lib/data/users';
 
 export async function GET() {
   const session = await verifySession();
@@ -12,30 +11,26 @@ export async function GET() {
   }
 
   try {
-    await connectDB();
-    
-    const user = await User.findById(session.userId)
-      .select('-password')
-      .populate('role', 'name displayName')
-      .lean() as any;
-    
-    if (!user || Array.isArray(user)) {
+    const row = await getUserSummary(session.userId);
+    if (!row) {
       return NextResponse.json(
         { success: false, error: 'User not found' },
         { status: 404 }
       );
     }
-    
-    // Format user data
-    const userObj = user as any;
-    return NextResponse.json({ 
-      success: true, 
-      user: {
-        ...userObj,
-        _id: userObj._id.toString(),
-        role: userObj.role?.name || userObj.role || 'user',
-      }
-    });
+
+    const user = {
+      _id: row.id,
+      name: row.name,
+      email: row.email,
+      tenantId: row.tenantId,
+      status: row.status,
+      lastLogin: row.lastLogin,
+      createdAt: row.createdAt,
+      role: row.roleName || 'user',
+    };
+    // The visit screens read `data`; `user` is the older key.
+    return NextResponse.json({ success: true, data: user, user });
   } catch (error) {
     console.error('Error fetching user:', error);
     return NextResponse.json(

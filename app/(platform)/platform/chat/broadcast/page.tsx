@@ -1,9 +1,7 @@
 import Link from 'next/link';
 import { ArrowLeft } from 'lucide-react';
-import { Types } from 'mongoose';
 import { requirePlatformPage } from '@/lib/platform-auth';
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
+import { clinicDisplayNames } from '@/lib/data/tenants';
 import { listSupportBroadcasts } from '@/lib/support-chat';
 import { SupportBroadcastForm } from '@/components/platform/SupportChat';
 import { CARD, H2, LINK, ago } from '@/components/platform/shared';
@@ -13,12 +11,14 @@ export const dynamic = 'force-dynamic';
 export default async function PlatformChatBroadcastPage({ searchParams }: { searchParams: Promise<{ clinic?: string }> }) {
   await requirePlatformPage();
   const { clinic: clinicId } = await searchParams;
-  await connectDB();
   const clinic =
-    clinicId && Types.ObjectId.isValid(clinicId)
-      ? await Tenant.findById(clinicId).select('name displayName').lean<{ _id: Types.ObjectId; name: string; displayName?: string } | null>()
+    clinicId && /^[0-9a-f]{24}$/i.test(clinicId)
+      ? await clinicDisplayNames([clinicId.toLowerCase()]).then((m) => {
+          const name = m.get(clinicId.toLowerCase());
+          return name ? { _id: clinicId.toLowerCase(), name } : null;
+        })
       : null;
-  const clinicName = clinic ? clinic.displayName || clinic.name : null;
+  const clinicName = clinic ? clinic.name : null;
   const history = await listSupportBroadcasts();
 
   return (

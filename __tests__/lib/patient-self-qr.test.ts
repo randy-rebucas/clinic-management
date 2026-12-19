@@ -1,17 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { Types } from 'mongoose';
+import { newId } from '@/lib/db/ids';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Patient', () => ({ default: { find: vi.fn() } }));
-vi.mock('@/models/Visit', () => ({ default: {} }));
-vi.mock('@/models/Prescription', () => ({ default: {} }));
-vi.mock('@/models/Tenant', () => ({ default: {} }));
-vi.mock('@/models/User', () => ({ default: {} }));
-vi.mock('@/models/MobileDevice', () => ({ default: {} }));
+vi.mock('@/lib/data/patient-auth', () => ({ activePatientsOnPhone: vi.fn() }));
+vi.mock('@/lib/data/users', () => ({ userNames: vi.fn() }));
 vi.mock('@/app/lib/refresh-tokens', () => ({}));
 
-import Patient from '@/models/Patient';
+import { activePatientsOnPhone } from '@/lib/data/patient-auth';
 import {
   answersMatch,
   birthDateMatches,
@@ -25,8 +20,8 @@ import {
   selfServeRecords,
 } from '@/app/api/patients/auth/self-qr';
 
-const DOCTOR = new Types.ObjectId().toString();
-const OTHER_DOCTOR = new Types.ObjectId().toString();
+const DOCTOR = newId().toString();
+const OTHER_DOCTOR = newId().toString();
 // 2026-10-20 10:00 in Manila.
 const VISIT = new Date('2026-10-20T02:00:00Z');
 
@@ -86,7 +81,7 @@ describe('answer matching', () => {
 
 describe('ticket', () => {
   it('round-trips the phone and clinic', () => {
-    const tenantId = new Types.ObjectId().toString();
+    const tenantId = newId().toString();
     expect(readSelfQrTicket(createSelfQrTicket('+639171234567', tenantId).token)).toEqual({ phone: '+639171234567', tenantId });
     expect(readSelfQrTicket(createSelfQrTicket('+639171234567').token)).toEqual({ phone: '+639171234567' });
   });
@@ -104,18 +99,15 @@ describe('ticket', () => {
 });
 
 describe('selfServeRecords', () => {
-  const chain = (rows: unknown[]) => ({
-    select: () => ({ sort: () => ({ limit: () => ({ lean: () => Promise.resolve(rows) }) }) }),
-  });
-  const adult = (phone?: string) => ({ _id: new Types.ObjectId(), phone, dateOfBirth: new Date('1985-01-01') });
-  const child = { _id: new Types.ObjectId(), phone: undefined, dateOfBirth: new Date('2018-01-01') };
+  const adult = (phone?: string) => ({ _id: newId(), phone, dateOfBirth: new Date('1985-01-01') });
+  const child = { _id: newId(), phone: undefined, dateOfBirth: new Date('2018-01-01') };
 
-  beforeEach(() => vi.mocked(Patient.find).mockReset());
+  beforeEach(() => vi.mocked(activePatientsOnPhone).mockReset());
 
   it('lists the adult whose own number it is and minors on it, never another adult', async () => {
     const own = adult('09171234567');
     const otherAdult = adult('09998887777'); // reached through contacts.phone only
-    vi.mocked(Patient.find).mockReturnValue(chain([own, child, otherAdult]) as any);
+    vi.mocked(activePatientsOnPhone).mockResolvedValue([own, child, otherAdult] as any);
 
     const rows = await selfServeRecords('+639171234567');
     expect(rows.map((r) => String(r._id))).toEqual([String(own._id), String(child._id)]);
@@ -124,10 +116,11 @@ describe('selfServeRecords', () => {
   });
 
   it('limits the search to the kiosk clinic', async () => {
-    vi.mocked(Patient.find).mockReturnValue(chain([]) as any);
-    const tenantId = new Types.ObjectId().toString();
+    vi.mocked(activePatientsOnPhone).mockResolvedValue([]);
+    const tenantId = newId().toString();
     await selfServeRecords('+639171234567', tenantId);
-    const filter = (vi.mocked(Patient.find).mock.calls as unknown[][])[0][0] as Record<string, unknown>;
-    expect(String(filter.tenantIds)).toBe(tenantId);
+    const [variants, , clinic] = vi.mocked(activePatientsOnPhone).mock.calls[0];
+    expect(variants).toContain('+639171234567');
+    expect(clinic).toBe(tenantId);
   });
 });

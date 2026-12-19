@@ -1,11 +1,10 @@
 import { NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Invoice from '@/models/Invoice';
+import { invoiceInsights } from '@/lib/data/invoices';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { dayRangeOffsetInTz, formatInTz } from '@/lib/tz';
-import { AGING, OPEN_STATUSES, agingRange } from '@/lib/invoices';
+import { AGING, agingRange } from '@/lib/invoices';
 
 /**
  * GET /api/invoices/insights
@@ -16,66 +15,27 @@ import { AGING, OPEN_STATUSES, agingRange } from '@/lib/invoices';
 export async function GET() {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'invoices', 'read');
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const tz = await getTenantTimezone(tenantId);
     const now = new Date();
-    const scope = { tenantId: tenantObjectId };
     const from30 = dayRangeOffsetInTz(-29, now, tz).start;
-
-    const agingBranches = AGING.map((a) => {
+    const buckets = AGING.map((a) => {
       const r = agingRange(a.key, now);
-      const conds: unknown[] = [];
-      if (r.$lte) conds.push({ $lte: ['$createdAt', r.$lte] });
-      if (r.$gt) conds.push({ $gt: ['$createdAt', r.$gt] });
-      return { case: { $and: conds }, then: a.key };
+      return { key: a.key, upTo: r.$lte, after: r.$gt };
     });
 
-    const [openRows, statusRows, billedRows, collectedRows] = await Promise.all([
-      Invoice.aggregate([
-        { $match: { ...scope, status: { $in: OPEN_STATUSES } } },
-        {
-          $group: {
-            _id: { $switch: { branches: agingBranches, default: '0-30' } },
-            amount: { $sum: { $ifNull: ['$outstandingBalance', 0] } },
-            n: { $sum: 1 },
-          },
-        },
-      ]),
-      Invoice.aggregate([{ $match: scope }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
-      Invoice.aggregate([
-        { $match: { ...scope, status: { $ne: 'refunded' }, createdAt: { $gte: from30 } } },
-        {
-          $group: {
-            _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: tz } },
-            amount: { $sum: { $ifNull: ['$total', 0] } },
-          },
-        },
-      ]),
-      Invoice.aggregate([
-        { $match: { ...scope, status: { $ne: 'refunded' }, 'payments.date': { $gte: from30 } } },
-        { $unwind: '$payments' },
-        { $match: { 'payments.date': { $gte: from30 } } },
-        {
-          $group: {
-            _id: { $dateToString: { format: '%Y-%m-%d', date: '$payments.date', timezone: tz } },
-            amount: { $sum: { $ifNull: ['$payments.amount', 0] } },
-          },
-        },
-      ]),
-    ]);
+    const figures = await invoiceInsights(tenantId, { buckets, from: from30, tz });
 
     const round = (v: number) => Math.round(v * 100) / 100;
-    const byBucket = new Map(openRows.map((r: { _id: string; amount: number; n: number }) => [r._id, r]));
-    const aging = AGING.map((a) => ({ key: a.key, amount: round(byBucket.get(a.key)?.amount || 0), count: byBucket.get(a.key)?.n || 0 }));
+    const aging = AGING.map((a) => ({ key: a.key, amount: round(figures.open.get(a.key)?.amount || 0), count: figures.open.get(a.key)?.n || 0 }));
+    const billed = figures.billed;
+    const collected = figures.collected;
 
-    const billed = new Map(billedRows.map((r: { _id: string; amount: number }) => [r._id, r.amount]));
-    const collected = new Map(collectedRows.map((r: { _id: string; amount: number }) => [r._id, r.amount]));
     const days: { date: string; billed: number; collected: number }[] = [];
     for (let i = 29; i >= 0; i--) {
       const key = formatInTz(dayRangeOffsetInTz(-i, now, tz).start, 'yyyy-MM-dd', tz);
@@ -91,7 +51,7 @@ export async function GET() {
           count: aging.reduce((s, a) => s + a.count, 0),
         },
         aging,
-        status: Object.fromEntries(statusRows.map((r: { _id: string; n: number }) => [r._id || 'unpaid', r.n])),
+        status: figures.status,
         days,
       },
     });

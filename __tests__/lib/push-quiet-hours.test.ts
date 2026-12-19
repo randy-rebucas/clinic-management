@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
 
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('web-push', () => ({ default: { setVapidDetails: vi.fn(), sendNotification: vi.fn() } }));
 vi.mock('expo-server-sdk', () => ({
   Expo: class {
@@ -9,16 +8,19 @@ vi.mock('expo-server-sdk', () => ({
     sendPushNotificationsAsync = vi.fn().mockResolvedValue([{ status: 'ok' }]);
   },
 }));
-vi.mock('@/models/PushSubscription', () => ({ default: { find: vi.fn(), deleteMany: vi.fn() } }));
-vi.mock('@/models/MobileDevice', () => ({ default: { find: vi.fn(), updateMany: vi.fn() } }));
-vi.mock('@/models/NotificationPreference', () => ({ default: { find: vi.fn() } }));
+vi.mock('@/lib/data/devices', () => ({ patientPushTokens: vi.fn(), userPushTokens: vi.fn(), clearPushTokens: vi.fn() }));
 // The rep's account is active (lib/push-notifications sends nothing to a deactivated one).
-vi.mock('@/models/User', () => ({ default: { exists: vi.fn().mockResolvedValue({ _id: 'u' }) } }));
+vi.mock('@/lib/data/notifications', () => ({
+  pushSubscriptionsFor: vi.fn(),
+  deletePushEndpoints: vi.fn(),
+  preferencesOfUsers: vi.fn(),
+  isActiveUser: vi.fn().mockResolvedValue(true),
+  patientFirstName: vi.fn().mockResolvedValue(null),
+}));
 
 import webpush from 'web-push';
-import PushSubscription from '@/models/PushSubscription';
-import MobileDevice from '@/models/MobileDevice';
-import NotificationPreference from '@/models/NotificationPreference';
+import { userPushTokens } from '@/lib/data/devices';
+import { preferencesOfUsers, pushSubscriptionsFor } from '@/lib/data/notifications';
 import { sendPushToTenant, sendPushToUser, sendPushToUserDevices } from '@/lib/push-notifications';
 
 const TENANT = '64b000000000000000000010';
@@ -28,10 +30,8 @@ const AWAKE = '64b000000000000000000002';
 const paused = (userId: string) => ({ userId, pausedUntil: new Date(Date.now() + 3_600_000) });
 const subscription = (userId: string) => ({ userId, endpoint: `https://push.test/${userId}`, keys: { p256dh: 'p', auth: 'a' } });
 
-const preferences = (rows: unknown[]) =>
-  vi.mocked(NotificationPreference.find).mockReturnValue({ select: () => ({ lean: () => Promise.resolve(rows) }) } as any);
-const subscriptions = (rows: unknown[]) =>
-  vi.mocked(PushSubscription.find).mockReturnValue({ lean: () => Promise.resolve(rows) } as any);
+const preferences = (rows: unknown[]) => vi.mocked(preferencesOfUsers).mockResolvedValue(rows as any);
+const subscriptions = (rows: unknown[]) => vi.mocked(pushSubscriptionsFor).mockResolvedValue(rows as any);
 
 const sentTo = () => vi.mocked(webpush.sendNotification).mock.calls.map(([sub]) => sub.endpoint);
 
@@ -42,8 +42,8 @@ beforeAll(() => {
 
 beforeEach(() => {
   vi.mocked(webpush.sendNotification).mockReset().mockResolvedValue({} as any);
-  vi.mocked(NotificationPreference.find).mockReset();
-  vi.mocked(MobileDevice.find).mockReset().mockReturnValue({ lean: () => Promise.resolve([{ pushToken: 'ExponentPushToken[x]' }]) } as any);
+  vi.mocked(preferencesOfUsers).mockReset();
+  vi.mocked(userPushTokens).mockReset().mockResolvedValue(['ExponentPushToken[x]']);
   preferences([]);
   subscriptions([subscription(QUIET)]);
 });
@@ -63,15 +63,13 @@ describe('sendPushToUser', () => {
   it('delivers urgent without reading preferences', async () => {
     preferences([paused(QUIET)]);
     await sendPushToUser(QUIET, { title: 't', body: 'b', priority: 'urgent' });
-    expect(NotificationPreference.find).not.toHaveBeenCalled();
+    expect(preferencesOfUsers).not.toHaveBeenCalled();
     expect(sentTo()).toHaveLength(1);
   });
 
   it('delivers when preferences cannot be read', async () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
-    vi.mocked(NotificationPreference.find).mockImplementation(() => {
-      throw new Error('database down');
-    });
+    vi.mocked(preferencesOfUsers).mockRejectedValue(new Error('database down'));
     await sendPushToUser(QUIET, { title: 't', body: 'b' });
     expect(sentTo()).toHaveLength(1);
     log.mockRestore();
@@ -96,13 +94,13 @@ describe('sendPushToUserDevices', () => {
   it('holds a feed push that asks to honor quiet hours', async () => {
     preferences([paused(QUIET)]);
     expect(await sendPushToUserDevices(QUIET, { title: 't', body: 'b' }, { honorQuietHours: true })).toEqual({ sent: false });
-    expect(MobileDevice.find).not.toHaveBeenCalled();
+    expect(userPushTokens).not.toHaveBeenCalled();
   });
 
   it('never holds a one-shot reminder, which has no copy in the feed', async () => {
     preferences([paused(QUIET)]);
     await sendPushToUserDevices(QUIET, { title: 't', body: 'b', tag: 'medrep-visit' });
-    expect(NotificationPreference.find).not.toHaveBeenCalled();
-    expect(MobileDevice.find).toHaveBeenCalled();
+    expect(preferencesOfUsers).not.toHaveBeenCalled();
+    expect(userPushTokens).toHaveBeenCalled();
   });
 });

@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
@@ -34,7 +33,6 @@ export async function POST(request: NextRequest) {
   const { dryRun = false, documentIds } = parsed.data;
 
   try {
-    await connectDB();
 
     const result = documentIds
       ? await bulkDeleteFiles(ctx.tenantId, documentIds, ctx.session.userId)

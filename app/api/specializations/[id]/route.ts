@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Specialization from '@/models/Specialization';
+import { serializeOrNull } from '@/lib/db/serialize';
+import { getSpecialization } from '@/lib/data/specializations';
 import { forbiddenResponse } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 
@@ -25,9 +25,7 @@ export async function GET(
   }
 
   try {
-    await connectDB();
-
-    const specialization = await Specialization.findById(id).lean();
+    const specialization = serializeOrNull(await getSpecialization(id));
 
     if (!specialization) {
       return NextResponse.json(

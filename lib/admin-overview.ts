@@ -1,10 +1,8 @@
 import 'server-only';
-import mongoose, { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
-import Role from '@/models/Role';
-import Tenant from '@/models/Tenant';
-import AuditLog from '@/models/AuditLog';
+import { isHexId } from '@/lib/db/ids';
+import { adminAccountFigures, latestAdminActivity, pingPostgres, signInsAndRefusalsPerDay } from '@/lib/data/admin-overview';
+import { auditPeople } from '@/lib/data/audit';
+import { clinicsPublicInfo } from '@/lib/data/tenants';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { dayRangeInTz, dayRangeOffsetInTz, formatInTz } from '@/lib/tz';
 import { checkSubscriptionStatus } from '@/lib/subscription';
@@ -122,7 +120,7 @@ function plural(n: number, one: string, many = `${one}s`) {
 async function pingDatabase(): Promise<ServiceRow> {
   const started = Date.now();
   try {
-    await mongoose.connection.db?.command({ ping: 1 });
+    await pingPostgres();
     return { key: 'database', label: 'Database', ok: true, detail: `Answered in ${Date.now() - started} ms` };
   } catch {
     return { key: 'database', label: 'Database', ok: false, detail: 'Did not answer a check just now' };
@@ -130,11 +128,10 @@ async function pingDatabase(): Promise<ServiceRow> {
 }
 
 export async function loadAdminOverview(session: { userId: string; tenantId?: string | null }): Promise<AdminOverview> {
-  await connectDB();
-  if (!session.tenantId || !Types.ObjectId.isValid(session.tenantId)) {
+  if (!session.tenantId || !isHexId(session.tenantId)) {
     throw new Error('This account is not linked to a clinic');
   }
-  const tenantId = new Types.ObjectId(session.tenantId);
+  const tenantId = session.tenantId.toLowerCase();
   const tz = await getTenantTimezone(tenantId);
   const now = new Date();
   const today = formatInTz(now, 'yyyy-MM-dd', tz);
@@ -142,92 +139,12 @@ export async function loadAdminOverview(session: { userId: string; tenantId?: st
   const trendEnd = dayRangeInTz(now, tz).end;
   const idleBefore = new Date(now.getTime() - IDLE_DAYS * DAY_MS);
   const weekAgo = new Date(now.getTime() - 7 * DAY_MS);
-  const live = { tenantId, status: { $ne: 'inactive' } };
 
-  void Role; // registered for $lookup / populate
-
-  const adminRoleIds = (
-    await Role.find({ tenantId, name: { $in: ['admin', 'owner'] } }).select('_id').lean<{ _id: Types.ObjectId }[]>()
-  ).map((r) => r._id);
-
-  const [
-    tenant,
-    statusCounts,
-    roleCounts,
-    invitesWaiting,
-    invitesExpired,
-    withTwoStep,
-    adminsWithoutTwoStep,
-    idle,
-    signedInWeek,
-    signInDays,
-    activityLogs,
-    subscription,
-    usage,
-    database,
-  ] = await Promise.all([
-    Tenant.findById(tenantId).select('name displayName').lean<{ name?: string; displayName?: string } | null>(),
-    User.aggregate<{ _id: string; n: number }>([{ $match: { tenantId } }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
-    User.aggregate<{ _id: string | null; n: number }>([
-      { $match: live },
-      { $lookup: { from: Role.collection.name, localField: 'role', foreignField: '_id', as: 'r' } },
-      { $group: { _id: { $ifNull: [{ $arrayElemAt: ['$r.displayName', 0] }, { $arrayElemAt: ['$r.name', 0] }] }, n: { $sum: 1 } } },
-    ]),
-    User.countDocuments({ ...live, mustSetPassword: true, $or: [{ inviteExpiresAt: { $gte: now } }, { inviteExpiresAt: null }] }),
-    User.countDocuments({ ...live, mustSetPassword: true, inviteExpiresAt: { $lt: now } }),
-    User.countDocuments({ ...live, totpEnabled: true }),
-    adminRoleIds.length
-      ? User.find({ ...live, role: { $in: adminRoleIds }, totpEnabled: { $ne: true }, mustSetPassword: { $ne: true } })
-          .select('name')
-          .sort({ name: 1 })
-          .lean<{ _id: Types.ObjectId; name: string }[]>()
-      : Promise.resolve([]),
-    User.countDocuments({
-      tenantId,
-      status: 'active',
-      mustSetPassword: { $ne: true },
-      $or: [{ lastLogin: { $lt: idleBefore } }, { lastLogin: null, createdAt: { $lt: idleBefore } }],
-    }),
-    User.countDocuments({ ...live, lastLogin: { $gte: weekAgo } }),
-    AuditLog.aggregate<{ _id: { day: string; action: string }; n: number }>([
-      {
-        $match: {
-          tenantId,
-          timestamp: { $gte: trendStart, $lte: trendEnd },
-          // Refused sign-ins are logged as unsuccessful logins; only real ones count here.
-          $or: [{ action: 'login', success: { $ne: false } }, { action: 'access_denied' }],
-        },
-      },
-      {
-        $group: {
-          _id: { day: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp', timezone: tz } }, action: '$action' },
-          n: { $sum: 1 },
-        },
-      },
-    ]),
-    AuditLog.find({
-      tenantId,
-      $or: [
-        { action: { $in: ADMIN_ACTIONS } },
-        { resource: 'user', action: { $in: ['create', 'update', 'delete'] } },
-        { resource: 'system', action: { $in: ['create', 'update', 'delete'] } },
-      ],
-    })
-      .select('userId userEmail action resource description success timestamp')
-      .sort({ timestamp: -1 })
-      .limit(8)
-      .lean<
-        {
-          _id: Types.ObjectId;
-          userId?: Types.ObjectId;
-          userEmail?: string;
-          action: string;
-          resource: string;
-          description?: string;
-          success?: boolean;
-          timestamp: Date;
-        }[]
-      >(),
+  const [[tenant], figures, signInDays, activityLogs, subscription, usage, database] = await Promise.all([
+    clinicsPublicInfo([tenantId]),
+    adminAccountFigures(tenantId, now, idleBefore, weekAgo),
+    signInsAndRefusalsPerDay(tenantId, trendStart, trendEnd, tz),
+    latestAdminActivity(tenantId, ADMIN_ACTIONS, 8),
     checkSubscriptionStatus(tenantId),
     getSubscriptionUsage(tenantId).catch((error) => {
       console.error('Admin overview: usage unavailable', error);
@@ -235,21 +152,22 @@ export async function loadAdminOverview(session: { userId: string; tenantId?: st
     }),
     pingDatabase(),
   ]);
+  const { invitesWaiting, invitesExpired, withTwoStep, adminsWithoutTwoStep, idle, signedInWeek } = figures;
 
   // --- Accounts -------------------------------------------------------------------------
-  const byStatus = Object.fromEntries(statusCounts.map((s) => [s._id, s.n])) as Record<string, number>;
+  const byStatus = Object.fromEntries(figures.byStatus.map((s) => [s.status, s.n])) as Record<string, number>;
   const active = byStatus.active ?? 0;
   const suspended = byStatus.suspended ?? 0;
   const byRole: Record<string, number> = {};
-  for (const r of roleCounts) byRole[r._id || 'No role'] = (byRole[r._id || 'No role'] ?? 0) + r.n;
+  for (const r of figures.byRole) byRole[r.role || 'No role'] = (byRole[r.role || 'No role'] ?? 0) + r.n;
 
   // --- Sign-ins per day -----------------------------------------------------------------
   const perDay = new Map<string, { signIns: number; refused: number }>();
   for (const row of signInDays) {
-    const cell = perDay.get(row._id.day) ?? { signIns: 0, refused: 0 };
-    if (row._id.action === 'login') cell.signIns += row.n;
+    const cell = perDay.get(row.day) ?? { signIns: 0, refused: 0 };
+    if (row.action === 'login') cell.signIns += row.n;
     else cell.refused += row.n;
-    perDay.set(row._id.day, cell);
+    perDay.set(row.day, cell);
   }
   const signIns = Array.from({ length: TREND_DAYS }, (_, i) => {
     const date = formatInTz(dayRangeOffsetInTz(i - (TREND_DAYS - 1), now, tz).start, 'yyyy-MM-dd', tz);
@@ -257,13 +175,8 @@ export async function loadAdminOverview(session: { userId: string; tenantId?: st
   });
 
   // --- Activity: name the person, not only their email ---------------------------------
-  const userIds = [...new Set(activityLogs.map((l) => l.userId?.toString()).filter(Boolean))] as string[];
-  const names = new Map(
-    (await User.find({ _id: { $in: userIds }, tenantId }).select('name').lean<{ _id: Types.ObjectId; name: string }[]>()).map((u) => [
-      u._id.toString(),
-      u.name,
-    ])
-  );
+  const userIds = [...new Set(activityLogs.map((l) => l.userId).filter((v): v is string => !!v))];
+  const names = new Map((await auditPeople(userIds, tenantId)).map((u) => [u.id, u.name]));
   const yesterday = formatInTz(dayRangeOffsetInTz(-1, now, tz).start, 'yyyy-MM-dd', tz);
   // Times are written here, in the clinic's zone, so server and browser render the same words.
   const when = (at: Date) => {
@@ -274,13 +187,13 @@ export async function loadAdminOverview(session: { userId: string; tenantId?: st
     return `${formatInTz(at, day.slice(0, 4) === today.slice(0, 4) ? 'MMM d' : 'MMM d, yyyy', tz)}, ${time}`;
   };
   const activity: ActivityRow[] = activityLogs.map((log) => ({
-    id: log._id.toString(),
-    at: new Date(log.timestamp).toISOString(),
-    when: when(new Date(log.timestamp)),
+    id: log.id,
+    at: log.timestamp.toISOString(),
+    when: when(log.timestamp),
     who:
-      log.userId?.toString() === session.userId
+      log.userId === session.userId
         ? 'You'
-        : names.get(log.userId?.toString() ?? '') || log.userEmail || 'Someone no longer on file',
+        : names.get(log.userId ?? '') || log.userEmail || 'Someone no longer on file',
     what: describe(log.action, log.resource),
     detail: log.description?.trim() || null,
     success: log.success !== false,
@@ -350,7 +263,7 @@ export async function loadAdminOverview(session: { userId: string; tenantId?: st
   if (!database.ok) {
     attention.push({ key: 'database', tone: 'red', text: 'The database did not answer a check', detail: 'If this repeats, staff will see errors when saving.' });
   }
-  const unprotected = adminsWithoutTwoStep.map((u) => ({ id: u._id.toString(), name: u.name, isYou: u._id.toString() === session.userId }));
+  const unprotected = adminsWithoutTwoStep.map((u) => ({ id: u.id, name: u.name ?? '', isYou: u.id === session.userId }));
   if (unprotected.length) {
     const you = unprotected.find((u) => u.isYou);
     attention.push({

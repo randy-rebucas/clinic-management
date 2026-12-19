@@ -4,7 +4,7 @@ import { BIR_INVOICE_STYLES, birPermitFooter, birSellerHeader } from '@/lib/bir-
 import { planLabel } from '@/lib/subscription-period';
 import { termLabel } from '@/lib/sponsorship-pricing';
 import type { BillingIssuer } from '@/lib/platform-config-schema';
-import type { PlatformInvoiceBuyer } from '@/models/PlatformInvoice';
+import type { PlatformInvoiceBuyer } from '@/lib/domain/PlatformInvoice';
 
 /**
  * DevCom Digital's sales invoice to a clinic for a MyClinicSoft subscription (RR 7-2024): the

@@ -1,13 +1,11 @@
 // Payment Reminder Automation
 // Sends reminders for outstanding invoice balances
 
-import connectDB from '@/lib/mongodb';
-import Invoice from '@/models/Invoice';
+import { getInvoice, invoicesForReminders, markReminderSent } from '@/lib/data/invoices';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
 import { sendPushToPatientDevices } from '@/lib/push-notifications';
-import { Types } from 'mongoose';
 import {
   forEachTenant,
   automationEnabled,
@@ -19,10 +17,11 @@ import {
   BATCH_LIMIT,
   type AutomationTenant,
 } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface PaymentReminderOptions {
-  invoiceId?: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId;
+  invoiceId?: string | IdLike;
+  tenantId?: string | IdLike;
   daysOverdue?: number;
   sendSMS?: boolean;
   sendEmail?: boolean;
@@ -58,21 +57,20 @@ export async function sendPaymentReminder(options: PaymentReminderOptions): Prom
   error?: string;
 }> {
   try {
-    await connectDB();
-
     if (!options.tenantId || !options.invoiceId) {
       return { success: false, sent: false, error: 'Tenant and invoice are required' };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
+    const tenantId = String(options.tenantId).toLowerCase();
 
     const settings = await getSettings(tenantId.toString());
     if (!automationEnabled(settings, 'autoPaymentReminders')) {
       return { success: true, sent: false };
     }
 
-    const invoice = await Invoice.findOne({ _id: options.invoiceId, tenantId })
-      .populate('patient', 'firstName lastName email phone')
-      .populate('visit', 'visitCode date');
+    const invoice = await getInvoice(String(tenantId), String(options.invoiceId), {
+      patientFields: ['firstName', 'lastName', 'email', 'phone'],
+      visitFields: ['visitCode', 'date'],
+    });
 
     if (!invoice) {
       return { success: false, sent: false, error: 'Invoice not found' };
@@ -153,21 +151,18 @@ async function processTenant(tenant: AutomationTenant): Promise<PaymentReminders
   if (!automationEnabled(settings, 'autoPaymentReminders')) return out;
 
   const now = new Date();
-  const invoices = await Invoice.find({
-    tenantId: tenant.tenantObjectId,
-    status: { $in: ['unpaid', 'partial'] },
-    outstandingBalance: { $gt: 0 },
-    createdAt: {
-      $lte: new Date(now.getTime() - FIRST_REMINDER_DAYS * 24 * 60 * 60 * 1000),
-      $gte: new Date(now.getTime() - (MAX_REMINDER_DAYS + 1) * 24 * 60 * 60 * 1000),
-    },
-  })
-    .select('_id createdAt paymentRemindersSent')
-    .sort({ createdAt: 1 })
-    .limit(BATCH_LIMIT * 4)
-    .lean();
+  const invoices = (
+    await invoicesForReminders(
+      tenant.tenantId,
+      {
+        from: new Date(now.getTime() - (MAX_REMINDER_DAYS + 1) * 24 * 60 * 60 * 1000),
+        to: new Date(now.getTime() - FIRST_REMINDER_DAYS * 24 * 60 * 60 * 1000),
+      },
+      BATCH_LIMIT * 4
+    )
+  ).map((i) => ({ _id: i.id, createdAt: i.createdAt, paymentRemindersSent: i.paymentRemindersSent }));
 
-  for (const invoice of invoices as any[]) {
+  for (const invoice of invoices) {
     const daysSinceInvoice = Math.max(0, -daysUntilInTz(invoice.createdAt, tenant.timezone, now));
     const level = dueReminderLevel(daysSinceInvoice);
     if (level === null) continue;
@@ -177,7 +172,7 @@ async function processTenant(tenant: AutomationTenant): Promise<PaymentReminders
     try {
       const result = await sendPaymentReminder({
         invoiceId: invoice._id,
-        tenantId: tenant.tenantObjectId,
+        tenantId: tenant.tenantId,
         daysOverdue: daysSinceInvoice,
         sendSMS: true,
         sendEmail: true,
@@ -186,10 +181,7 @@ async function processTenant(tenant: AutomationTenant): Promise<PaymentReminders
 
       if (result.success && result.sent) {
         out.sent++;
-        await Invoice.updateOne(
-          { _id: invoice._id, tenantId: tenant.tenantObjectId },
-          { $push: { paymentRemindersSent: { level, sentAt: new Date() } } }
-        );
+        await markReminderSent(tenant.tenantId, invoice._id, level);
       } else if (!result.success) {
         out.errors++;
       }
@@ -206,9 +198,8 @@ async function processTenant(tenant: AutomationTenant): Promise<PaymentReminders
  * Process overdue invoices and send reminders (7, 14, 30 days, then weekly; each level once).
  * Without a tenantId every active tenant is processed.
  */
-export async function processPaymentReminders(tenantId?: string | Types.ObjectId): Promise<PaymentRemindersResult> {
+export async function processPaymentReminders(tenantId?: string | IdLike): Promise<PaymentRemindersResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoPaymentReminders' });
     const total: PaymentRemindersResult = { success: runs.every((r) => r.success), processed: 0, sent: 0, errors: 0, results: [] };
     for (const run of runs) {

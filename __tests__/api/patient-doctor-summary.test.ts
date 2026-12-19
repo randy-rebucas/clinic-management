@@ -1,13 +1,23 @@
 import { describe, it, expect, vi } from 'vitest';
-import mongoose from 'mongoose';
 
 vi.mock('server-only', () => ({}));
 
-describe('patient doctor populate', () => {
-  it('registers the Doctor and Specialization models it populates', async () => {
-    await import('@/app/api/patients/_lib/doctor-summary');
-    // Without these, .populate(PATIENT_DOCTOR_POPULATE) throws MissingSchemaError on a fresh server.
-    expect(mongoose.models.Doctor).toBeDefined();
-    expect(mongoose.models.Specialization).toBeDefined();
+import { doctorSummary, withDoctorSummary } from '@/app/api/patients/_lib/doctor-summary';
+
+describe('patient doctor summary', () => {
+  it('names the specialization of a populated doctor', () => {
+    expect(doctorSummary({ _id: 'd1', firstName: 'Ana', lastName: 'Reyes', specializationId: { _id: 's1', name: 'Cardiology' } })).toEqual({
+      _id: 'd1',
+      firstName: 'Ana',
+      lastName: 'Reyes',
+      specialization: 'Cardiology',
+    });
+    expect(doctorSummary({ _id: 'd1', firstName: 'Ana', lastName: 'Reyes', specializationId: null })).toMatchObject({ specialization: null });
+  });
+
+  it('leaves an unpopulated or missing doctor alone', () => {
+    expect(doctorSummary(null)).toBeNull();
+    expect(doctorSummary(undefined)).toBeNull();
+    expect(withDoctorSummary({ _id: 'a1', doctor: null })).toEqual({ _id: 'a1', doctor: null });
   });
 });

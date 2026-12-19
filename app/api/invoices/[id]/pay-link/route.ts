@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Invoice from '@/models/Invoice';
-import { isOnlineProvider } from '@/models/PaymentAccount';
+import { isHexId } from '@/lib/db/ids';
+import { getPayInvoice } from '@/lib/data/invoices';
+import { isOnlineProvider } from '@/lib/payments/providers';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { getSettings } from '@/lib/settings';
 import { sendSMS, isSMSConfigured } from '@/lib/sms';
@@ -17,14 +16,11 @@ import { makePayLink, payableBalance, payLinkOrigin } from '@/lib/payments/pay-l
 const bodySchema = z.object({
   sms: z.boolean().default(false),
   /** One account to offer; omitted = every account this invoice can be paid into. */
-  accountId: z.string().refine((v) => Types.ObjectId.isValid(v), 'Unknown account').optional(),
+  accountId: z.string().refine((v) => isHexId(v.toLowerCase()), 'Unknown account').optional(),
 });
 
-async function loadInvoice(id: string, tenantId: Types.ObjectId, tenantIdStr: string) {
-  return Invoice.findOne({ _id: new Types.ObjectId(id), tenantId })
-    .select('invoiceNumber status outstandingBalance total patient professionalFeeDoctor')
-    .populate({ path: 'patient', select: 'firstName lastName phone email', match: patientTenantFilter(tenantIdStr) })
-    .lean<any>();
+function loadInvoice(id: string, tenantId: string) {
+  return getPayInvoice(tenantId, id);
 }
 
 /**
@@ -38,8 +34,7 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   if (permissionCheck) return permissionCheck;
   const { id } = await params;
   if (!isValidId(id)) return notFound('Invoice');
-  await connectDB();
-  const inv = await loadInvoice(id, ctx.tenantObjectId, ctx.tenantId);
+  const inv = await loadInvoice(id, ctx.tenantId);
   if (!inv) return notFound('Invoice');
   const { accounts, defaultId } = await invoicePayOptions(ctx.tenantId, inv);
   return NextResponse.json({
@@ -74,8 +69,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (isValidationError(parsed)) return parsed;
 
   try {
-    await connectDB();
-    const inv = await loadInvoice(id, ctx.tenantObjectId, ctx.tenantId);
+    const inv = await loadInvoice(id, ctx.tenantId);
     if (!inv) return notFound('Invoice');
     if (inv.status === 'refunded') return NextResponse.json({ success: false, error: 'This invoice was refunded.' }, { status: 409 });
     const owed = payableBalance(inv);
@@ -86,7 +80,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ success: false, error: 'Payment links are in pesos; this clinic bills in another currency.' }, { status: 400 });
     }
     const { accounts } = await invoicePayOptions(ctx.tenantId, inv);
-    const chosen = parsed.data.accountId ? accounts.find((a) => String(a._id) === parsed.data.accountId) : null;
+    const chosen = parsed.data.accountId ? accounts.find((a) => String(a._id) === parsed.data.accountId!.toLowerCase()) : null;
     if (parsed.data.accountId && !chosen) return NextResponse.json({ success: false, error: 'That payment account can’t take this invoice.' }, { status: 400 });
     if (!accounts.length) {
       return NextResponse.json(

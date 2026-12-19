@@ -1,23 +1,24 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), warn: vi.fn(), info: vi.fn() } }));
 vi.mock('@/lib/settings', () => ({ getSettings: vi.fn() }));
 vi.mock('@/lib/subscription', () => ({ checkSubscriptionStatus: vi.fn() }));
 vi.mock('@/lib/clinic-timezone', () => ({ getTenantTimezone: vi.fn().mockResolvedValue('Asia/Manila') }));
-vi.mock('@/models/SmsPreference', () => ({ default: { find: vi.fn() } }));
-vi.mock('@/models/SmsUsage', () => ({ default: { updateOne: vi.fn() } }));
-vi.mock('@/models/SmsMessage', () => ({ default: { create: vi.fn() } }));
+vi.mock('@/lib/data/sms', () => ({
+  clinicSmsPreferences: vi.fn(),
+  reserveSmsSegments: vi.fn(),
+  addSmsSegments: vi.fn(),
+  refundSmsSegments: vi.fn(),
+  insertSmsLog: vi.fn(),
+}));
 
 const create = vi.hoisted(() => vi.fn());
 vi.mock('twilio', () => ({ default: () => ({ messages: { create } }) }));
 
 import { getSettings } from '@/lib/settings';
 import { checkSubscriptionStatus } from '@/lib/subscription';
-import SmsPreference from '@/models/SmsPreference';
-import SmsUsage from '@/models/SmsUsage';
-import SmsMessage from '@/models/SmsMessage';
+import { addSmsSegments, clinicSmsPreferences, insertSmsLog, refundSmsSegments, reserveSmsSegments } from '@/lib/data/sms';
 import { decideSms, forgetSmsState, isFinalBlock, smsSegments } from '@/lib/sms-policy';
 import { clinicMonth } from '@/lib/tz';
 
@@ -25,7 +26,7 @@ const TENANT = '507f1f77bcf86cd799439055';
 const PHONE = '+639171234567';
 
 function preferences(rows: unknown[]) {
-  vi.mocked(SmsPreference.find).mockReturnValue({ select: () => ({ lean: () => Promise.resolve(rows) }) } as any);
+  vi.mocked(clinicSmsPreferences).mockResolvedValue(rows as any);
 }
 
 const decide = (category: 'transactional' | 'promotional' = 'transactional', message = 'Your turn') =>
@@ -38,7 +39,7 @@ describe('sms policy', () => {
     vi.stubEnv('SMS_POLICY_MODE', 'enforce');
     vi.mocked(checkSubscriptionStatus).mockResolvedValue({ isActive: true, plan: 'basic' } as any);
     vi.mocked(getSettings).mockResolvedValue({ clinicName: 'Sunrise Clinic', communicationSettings: { smsEnabled: true } } as any);
-    vi.mocked(SmsUsage.updateOne).mockResolvedValue({} as any);
+    vi.mocked(reserveSmsSegments).mockResolvedValue(true);
     preferences([]);
   });
   afterEach(() => vi.unstubAllEnvs());
@@ -46,7 +47,7 @@ describe('sms policy', () => {
   it('allows a routine text and reserves its segments', async () => {
     const decision = await decide();
     expect(decision).toMatchObject({ allowed: true, reservation: { segments: 1 } });
-    expect(vi.mocked(SmsUsage.updateOne).mock.calls[0][0]).toMatchObject({ segments: { $lte: 499 } });
+    expect(reserveSmsSegments).toHaveBeenCalledWith(TENANT, clinicMonth('Asia/Manila'), 1, 500);
   });
 
   it.each([
@@ -56,7 +57,7 @@ describe('sms policy', () => {
   ])('blocks %s without spending quota', async (_name, arrange, reason) => {
     arrange();
     expect(await decide()).toEqual({ allowed: false, reason });
-    expect(SmsUsage.updateOne).not.toHaveBeenCalled();
+    expect(reserveSmsSegments).not.toHaveBeenCalled();
   });
 
   it('needs consent for promotional texts only', async () => {
@@ -71,20 +72,20 @@ describe('sms policy', () => {
   it('stops promotional texts at 80% of the quota', async () => {
     preferences([{ phoneE164: PHONE, promoOptIn: true }]);
     await decide('promotional');
-    expect(vi.mocked(SmsUsage.updateOne).mock.calls[0][0]).toMatchObject({ segments: { $lte: 399 } });
+    expect(vi.mocked(reserveSmsSegments).mock.calls[0][3]).toBe(400);
   });
 
-  it('reads a collision on the unique index as a full quota', async () => {
-    vi.mocked(SmsUsage.updateOne).mockRejectedValue(Object.assign(new Error('dup'), { code: 11000 }));
+  it('reads a refused reservation as a full quota', async () => {
+    vi.mocked(reserveSmsSegments).mockResolvedValue(false);
     expect(await decide()).toEqual({ allowed: false, reason: 'quota' });
   });
 
   it('report mode sends anyway, still counting usage', async () => {
     vi.stubEnv('SMS_POLICY_MODE', '');
     vi.mocked(getSettings).mockResolvedValue({ communicationSettings: { smsEnabled: false } } as any);
-    vi.mocked(SmsUsage.updateOne).mockRejectedValueOnce(Object.assign(new Error('dup'), { code: 11000 }));
+    vi.mocked(reserveSmsSegments).mockResolvedValueOnce(false);
     expect(await decide()).toMatchObject({ allowed: true });
-    expect((vi.mocked(SmsUsage.updateOne).mock.calls[1] as any[])[1]).toEqual({ $inc: { segments: 1 } });
+    expect(addSmsSegments).toHaveBeenCalledWith(TENANT, clinicMonth('Asia/Manila'), 1);
   });
 
   it('reads clinic state once per clinic, not once per text', async () => {
@@ -92,7 +93,7 @@ describe('sms policy', () => {
     await decide();
     await decide();
     expect(checkSubscriptionStatus).toHaveBeenCalledTimes(1);
-    expect(SmsPreference.find).toHaveBeenCalledTimes(1);
+    expect(clinicSmsPreferences).toHaveBeenCalledTimes(1);
   });
 
   it('adds a stop link to promotional texts only', async () => {
@@ -154,7 +155,7 @@ describe('sendSMS', () => {
     vi.stubEnv('NEXT_PUBLIC_APP_URL', 'https://app.example.com');
     vi.mocked(checkSubscriptionStatus).mockResolvedValue({ isActive: true, plan: 'basic' } as any);
     vi.mocked(getSettings).mockResolvedValue({ clinicName: 'Sunrise', communicationSettings: { smsEnabled: true } } as any);
-    vi.mocked(SmsUsage.updateOne).mockResolvedValue({} as any);
+    vi.mocked(reserveSmsSegments).mockResolvedValue(true);
     preferences([]);
     create.mockResolvedValue({ sid: 'SM1' });
   });
@@ -172,10 +173,10 @@ describe('sendSMS', () => {
     expect(sent.from).toBeUndefined();
     expect(sent.statusCallback).toMatch(/^https:\/\/app\.example\.com\/api\/webhooks\/twilio\/status\?id=[0-9a-f]{24}$/);
 
-    const log = vi.mocked(SmsMessage.create).mock.calls[0][0] as any;
-    expect(log).toMatchObject({ status: 'sent', sid: 'SM1', template: 't', phoneMasked: '+63******4567' });
+    const log = vi.mocked(insertSmsLog).mock.calls[0][0] as any;
+    expect(log).toMatchObject({ status: 'sent', sid: 'SM1', template: 't', phoneMasked: '+63******4567', tenantId: TENANT });
     expect(JSON.stringify(log)).not.toContain('Hello');
-    expect(String(log._id)).toBe(sent.statusCallback.split('id=')[1]);
+    expect(log.id).toBe(sent.statusCallback.split('id=')[1]);
   });
 
   it('never sends a blocked text', async () => {
@@ -187,19 +188,19 @@ describe('sendSMS', () => {
   it('sign-in codes skip the policy and the quota', async () => {
     vi.mocked(getSettings).mockResolvedValue({ communicationSettings: { smsEnabled: false } } as any);
     expect(await send({ tenantId: null, category: 'auth' })).toMatchObject({ success: true });
-    expect(SmsUsage.updateOne).not.toHaveBeenCalled();
+    expect(reserveSmsSegments).not.toHaveBeenCalled();
   });
 
   it('refunds the quota and logs when Twilio refuses', async () => {
     create.mockRejectedValue(Object.assign(new Error('nope'), { code: 21211 }));
     vi.spyOn(console, 'error').mockImplementation(() => {});
     expect(await send()).toMatchObject({ success: false, error: 'nope' });
-    expect((vi.mocked(SmsUsage.updateOne).mock.calls[1] as any[])[1]).toEqual({ $inc: { segments: -1 } });
-    expect(vi.mocked(SmsMessage.create).mock.calls[0][0]).toMatchObject({ status: 'failed', errorCode: '21211' });
+    expect(refundSmsSegments).toHaveBeenCalledWith(TENANT, clinicMonth('Asia/Manila'), 1);
+    expect(vi.mocked(insertSmsLog).mock.calls[0][0]).toMatchObject({ status: 'failed', errorCode: '21211' });
   });
 
   it('a failed log write does not fail a sent text', async () => {
-    vi.mocked(SmsMessage.create).mockRejectedValue(new Error('db down'));
+    vi.mocked(insertSmsLog).mockRejectedValue(new Error('db down'));
     vi.spyOn(console, 'error').mockImplementation(() => {});
     expect(await send()).toMatchObject({ success: true, sid: 'SM1' });
   });

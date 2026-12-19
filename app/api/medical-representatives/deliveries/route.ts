@@ -1,11 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withIdempotency } from '@/lib/idempotency';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
-import Product from '@/models/Product';
-import RepDelivery, { REP_DELIVERY_KINDS, REP_DELIVERY_STATUSES } from '@/models/RepDelivery';
+import { REP_DELIVERY_KINDS, REP_DELIVERY_STATUSES } from '@/lib/db/schema';
+import { getRepVisitCurrent, insertRepDelivery, listRepDeliveries, ownActiveProducts, type DeliveryFilters } from '@/lib/data/rep-field';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { deliveryClinicOf, MAX_DELIVERY_LINES, notifyClinicOfDelivery } from '@/lib/rep-deliveries';
@@ -28,31 +25,22 @@ export async function GET(request: NextRequest) {
     const page = Math.max(1, parseInt(sp.get('page') ?? '1', 10) || 1);
     const limit = Math.min(100, Math.max(1, parseInt(sp.get('limit') ?? '50', 10) || 50));
 
-    const query: Record<string, unknown> = { ...rep.ownerFilter };
-    for (const [param, field] of [['visitId', 'visitId'], ['productId', 'lines.productId'], ['clinicId', 'clinicId']] as const) {
+    const filters: DeliveryFilters = {};
+    for (const param of ['visitId', 'productId', 'clinicId'] as const) {
       const value = sp.get(param);
       if (!value) continue;
       if (!isValidId(value)) return NextResponse.json({ success: false, error: `Invalid ${param}.` }, { status: 400 });
-      query[field] = new Types.ObjectId(value);
+      filters[param] = value;
     }
     const status = sp.get('status');
     if (status) {
       if (!(REP_DELIVERY_STATUSES as readonly string[]).includes(status)) {
         return NextResponse.json({ success: false, error: 'Invalid status value.' }, { status: 400 });
       }
-      query.status = status;
+      filters.status = status as DeliveryFilters['status'];
     }
 
-    await connectDB();
-    const [deliveries, total] = await Promise.all([
-      RepDelivery.find(query)
-        .select('-tenantId -respondedBy')
-        .sort({ createdAt: -1 })
-        .skip((page - 1) * limit)
-        .limit(limit)
-        .lean(),
-      RepDelivery.countDocuments(query),
-    ]);
+    const { data: deliveries, total } = await listRepDeliveries(rep.owner, filters, (page - 1) * limit, limit);
 
     return NextResponse.json({
       success: true,
@@ -104,10 +92,7 @@ async function create(request: NextRequest) {
     if (isValidationError(parsed)) return parsed;
     const body = parsed.data;
 
-    await connectDB();
-    const visit = await MedicalRepresentativeVisit.findOne({ ...rep.ownerFilter, _id: body.visitId })
-      .select('clinicId linkedClinicId clinicName status')
-      .lean<{ _id: Types.ObjectId; clinicId?: Types.ObjectId; linkedClinicId?: Types.ObjectId; clinicName: string; status: string } | null>();
+    const visit = await getRepVisitCurrent(rep.owner, body.visitId);
     if (!visit) return notFound('Visit');
     const clinicId = deliveryClinicOf(visit);
     if (!clinicId) {
@@ -118,11 +103,9 @@ async function create(request: NextRequest) {
       );
     }
 
-    const ids = [...new Set(body.lines.map((l) => l.productId))].map((id) => new Types.ObjectId(id));
-    const products = await Product.find({ ...rep.ownerFilter, _id: { $in: ids }, status: 'active' })
-      .select('name strength expiryDate packSize')
-      .lean<{ _id: Types.ObjectId; name: string; strength?: string; expiryDate?: Date; packSize?: { count: number; unit: string } }[]>();
-    const byId = new Map(products.map((p) => [String(p._id), p]));
+    const ids = [...new Set(body.lines.map((l) => l.productId.toLowerCase()))];
+    const products = await ownActiveProducts(rep.owner, ids);
+    const byId = new Map(products.map((p) => [p._id, p]));
     if (byId.size !== ids.length) return visitError(400, 'Products must be your own active products.', 'INVALID_PRODUCTS');
 
     const profile = await loadRepProfileForVisits(rep);
@@ -137,18 +120,17 @@ async function create(request: NextRequest) {
       return visitError(402, 'Recording deliveries needs an active rep subscription.', 'SUBSCRIPTION_REQUIRED');
     }
 
-    const delivery = await RepDelivery.create({
-      ...rep.ownerFilter,
+    const delivery = await insertRepDelivery(rep.owner, {
       medicalRepresentativeId: profile._id,
       repName: repDisplayName(profile),
       repCompany: profile.company,
       clinicId,
       clinicName: visit.clinicName,
-      visitId: visit._id,
+      visitId: visit.id,
       kind: body.kind,
       note: body.note,
       lines: body.lines.map((l) => {
-        const p = byId.get(l.productId)!;
+        const p = byId.get(l.productId.toLowerCase())!;
         return {
           productId: p._id,
           productName: p.name,
@@ -162,11 +144,9 @@ async function create(request: NextRequest) {
       }),
     });
 
-    await notifyClinicOfDelivery(delivery);
+    await notifyClinicOfDelivery(delivery as any);
 
-    const data = delivery.toObject();
-    delete data.tenantId;
-    return NextResponse.json({ success: true, message: 'Delivery recorded. The clinic will confirm it.', data });
+    return NextResponse.json({ success: true, message: 'Delivery recorded. The clinic will confirm it.', data: delivery });
   } catch (error) {
     console.error('Create rep delivery error:', error);
     return NextResponse.json({ success: false, error: 'Internal server error' }, { status: 500 });
@@ -180,5 +160,5 @@ async function create(request: NextRequest) {
 export async function POST(request: NextRequest) {
   const rep = await requireRepSession();
   if (isRepSessionError(rep)) return rep;
-  return withIdempotency(request, rep.userObjectId, 'rep-delivery', () => create(request));
+  return withIdempotency(request, rep.owner.userId, 'rep-delivery', () => create(request));
 }

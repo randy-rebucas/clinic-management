@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 import { createAuditLog } from '@/lib/audit';
-import { createBatch, listBatches } from '@/lib/hmo-claims';
+import { createBatch, listBatches } from '@/lib/data/hmo-claims';
 import { isBatchShow, isOwedAgingKey } from '@/lib/hmo';
 
 /**
@@ -27,7 +26,6 @@ export async function GET(request: NextRequest) {
   const limit = Math.min(50, Math.max(1, Math.floor(Number(sp.get('limit')) || 20)));
 
   try {
-    await connectDB();
     const { rows, total } = await listBatches({
       tenantId: ctx.tenantId,
       show: isBatchShow(show) ? show : null,
@@ -56,7 +54,6 @@ export async function POST(request: NextRequest) {
   if (isValidationError(parsed)) return parsed;
 
   try {
-    await connectDB();
     const result = await createBatch({ tenantId: ctx.tenantId, hmoId: parsed.data.hmo, invoiceIds: parsed.data.invoices, userId: ctx.session.userId });
     if (!result.ok) return NextResponse.json({ success: false, error: result.error }, { status: result.status });
     await createAuditLog({

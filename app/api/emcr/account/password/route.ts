@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import EmcrAccount from '@/models/EmcrAccount';
+import { findEmcrAccount } from '@/lib/data/emcr-accounts';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
 import {
@@ -11,9 +10,9 @@ import {
   setPatientSessionCookie,
 } from '@/app/lib/dal';
 import { issueRefreshToken, REFRESH_TOKEN_TTL_SECONDS } from '@/app/lib/refresh-tokens';
-import Patient from '@/models/Patient';
+import { getSignInPatient } from '@/lib/data/patient-auth';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
-import { findAccountForSession, type EmcrAccountLean } from '@/lib/emcr/account';
+import { findAccountForSession } from '@/lib/emcr/account';
 import {
   accountPasswordMatches,
   passwordProblem,
@@ -112,8 +111,7 @@ export async function POST(request: NextRequest) {
           ? await reissueGuardianSession(request, session, phoneProven)
           : await rotateAfterChange(request, session, phoneProven, body.deviceId);
 
-    await connectDB();
-    const fresh = await EmcrAccount.findById(account._id).lean<EmcrAccountLean | null>();
+    const fresh = await findEmcrAccount({ id: account._id });
     logger.info('eMCR account password set', { accountId: String(account._id), reset: !currentPassword && !!account.passwordSetAt });
     const response = NextResponse.json({ success: true, account: fresh ? await accountView(fresh) : null, ...rotated?.bodyFields });
     return rotated ? rotated.apply(response) : response;
@@ -147,8 +145,7 @@ async function reissueGuardianSession(
   session: NonNullable<Awaited<ReturnType<typeof verifyPatientAuth>>>,
   phoneProven: boolean
 ) {
-  await connectDB();
-  const patient = await Patient.findById(session.patientId).select('patientCode email sessionVersion');
+  const patient = await getSignInPatient(session.patientId);
   if (!patient || !session.acc) return null;
   const claims = {
     tid: phoneProven ? undefined : session.tid,

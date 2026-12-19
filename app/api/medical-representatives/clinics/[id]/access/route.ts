@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import RepAccessRequest from '@/models/RepAccessRequest';
+import { accessRequestExists, cancelAccessRequest, createAccessRequest } from '@/lib/data/reps';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { getClinicForReps } from '@/lib/rep-visits';
@@ -33,7 +32,6 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const parsed = await parseBody(request, schema);
     if (isValidationError(parsed)) return parsed;
 
-    await connectDB();
     const [clinic, profile] = await Promise.all([getClinicForReps(id), loadRepProfileForVisits(rep)]);
     if (!clinic || !clinic.settings.enabled) return notFound('Clinic');
     if (!profile) return notFound('Representative');
@@ -47,30 +45,25 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     const declinedSince = new Date(Date.now() - ASK_AGAIN_AFTER_DAYS * 24 * 60 * 60 * 1000);
     const [pending, declined] = await Promise.all([
-      RepAccessRequest.exists({ tenantId: clinic.id, medicalRepresentativeId: profile._id, status: 'pending' }),
-      RepAccessRequest.exists({ tenantId: clinic.id, medicalRepresentativeId: profile._id, status: 'declined', respondedAt: { $gte: declinedSince } }),
+      accessRequestExists(clinic.id, profile._id, 'pending'),
+      accessRequestExists(clinic.id, profile._id, 'declined', declinedSince),
     ]);
     if (pending) return visitError(409, 'Your request is already with this clinic.', 'ALREADY_REQUESTED');
     if (declined) return visitError(409, `This clinic declined recently. You can ask again ${ASK_AGAIN_AFTER_DAYS} days after.`, 'RECENTLY_DECLINED');
 
-    let created;
-    try {
-      created = await RepAccessRequest.create({
-        tenantId: clinic.id,
-        medicalRepresentativeId: profile._id,
-        userId: rep.userObjectId,
-        repName: repDisplayName(profile),
-        repCompany: profile.company,
-        message: parsed.data.message,
-      });
-    } catch (error: any) {
-      // Two taps at once: the unique pending index lets one through.
-      if (error?.code === 11000) return visitError(409, 'Your request is already with this clinic.', 'ALREADY_REQUESTED');
-      throw error;
-    }
+    const created = await createAccessRequest({
+      tenantId: clinic.id,
+      repId: profile._id,
+      userId: rep.owner.userId,
+      repName: repDisplayName(profile),
+      repCompany: profile.company,
+      message: parsed.data.message,
+    });
+    // Two taps at once: the unique pending index lets one through.
+    if (!created) return visitError(409, 'Your request is already with this clinic.', 'ALREADY_REQUESTED');
 
-    await notifyClinicOfAccessRequest(clinic.id, created._id, { name: repDisplayName(profile), company: profile.company }, parsed.data.message);
-    return NextResponse.json({ success: true, message: 'Request sent. The clinic will answer it.', data: { id: String(created._id), status: 'pending' } });
+    await notifyClinicOfAccessRequest(clinic.id, created.id, { name: repDisplayName(profile), company: profile.company }, parsed.data.message);
+    return NextResponse.json({ success: true, message: 'Request sent. The clinic will answer it.', data: { id: created.id, status: 'pending' } });
   } catch (error) {
     console.error('Rep access request error:', error);
     return NextResponse.json({ success: false, error: 'Internal server error' }, { status: 500 });
@@ -85,11 +78,7 @@ export async function DELETE(_request: NextRequest, { params }: { params: Promis
     const { id } = await params;
     if (!isValidId(id)) return notFound('Clinic');
 
-    await connectDB();
-    const updated = await RepAccessRequest.findOneAndUpdate(
-      { tenantId: id, userId: rep.userObjectId, status: 'pending' },
-      { $set: { status: 'cancelled' } }
-    ).lean();
+    const updated = await cancelAccessRequest(id, rep.owner.userId);
     if (!updated) return notFound('Request');
     return NextResponse.json({ success: true, message: 'Request withdrawn' });
   } catch (error) {

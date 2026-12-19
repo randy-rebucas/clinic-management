@@ -1,11 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Service from '@/models/Service';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter } from '@/lib/api/tenant-session';
-import { parseBody, isValidationError, escapeRegex } from '@/lib/api/validate';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
+import { codesWithPrefix, createService, listServices, ServiceCodeTakenError } from '@/lib/data/services';
+import { parseBody, isValidationError } from '@/lib/api/validate';
 import { createAuditLog } from '@/lib/audit';
-import { sanitizeSearch } from '@/lib/utils';
 import { codePrefix, nextCode } from '@/lib/services';
 import { SERVICE_CATEGORIES, serviceCreateSchema } from './schema';
 
@@ -19,32 +17,13 @@ export async function GET(request: NextRequest) {
   if (isTenantSessionError(ctx)) return ctx;
 
   try {
-    await connectDB();
-
     const searchParams = request.nextUrl.searchParams;
     const category = searchParams.get('category');
-    const active = searchParams.get('active');
-    const search = searchParams.get('search');
-
-    const query: Record<string, unknown> = tenantFilter(ctx.tenantId);
-
-    if (active === 'false') query.active = false;
-    else if (active !== 'all') query.active = true;
-    if (category && (SERVICE_CATEGORIES as readonly string[]).includes(category)) {
-      query.category = category;
-    }
-    if (search) {
-      const safeSearch = sanitizeSearch(search);
-      query.$or = [
-        { name: { $regex: safeSearch, $options: 'i' } },
-        { code: { $regex: safeSearch, $options: 'i' } },
-        { description: { $regex: safeSearch, $options: 'i' } },
-      ];
-    }
-
-    const services = await Service.find(query)
-      .sort({ category: 1, name: 1 })
-      .limit(200);
+    const services = await listServices(ctx.tenantId, {
+      active: searchParams.get('active'),
+      category: category && (SERVICE_CATEGORIES as readonly string[]).includes(category) ? category : null,
+      search: searchParams.get('search')?.trim().slice(0, 100),
+    });
 
     return NextResponse.json({ success: true, data: services });
   } catch (error) {
@@ -72,21 +51,16 @@ export async function POST(request: NextRequest) {
   const chosenCode = Boolean(parsed.data.code);
 
   try {
-    await connectDB();
-
     // A made-up code takes the next number after every code with its prefix, on or off the
     // list; a clash with a code saved at the same moment is retried with the following one.
     for (let attempt = 0; ; attempt++) {
       if (!chosenCode) {
-        const prefix = codePrefix(parsed.data.category);
-        const taken = await Service.find(tenantFilter(ctx.tenantId, { code: { $regex: `^${escapeRegex(prefix)}`, $options: 'i' } }))
-          .select('code')
-          .lean<{ code: string }[]>();
-        const code = nextCode(taken.map((t) => t.code), parsed.data.category);
+        const taken = await codesWithPrefix(ctx.tenantId, codePrefix(parsed.data.category));
+        const code = nextCode(taken, parsed.data.category);
         body.code = attempt === 0 ? code : code.replace(/\d+$/, (n) => String(parseInt(n, 10) + attempt).padStart(3, '0'));
       }
       try {
-        const service = await Service.create({ ...body, tenantId: ctx.tenantObjectId });
+        const service = await createService(ctx.tenantId, body);
         await createAuditLog({
           userId: ctx.session.userId,
           userEmail: ctx.session.email,
@@ -104,24 +78,18 @@ export async function POST(request: NextRequest) {
           message: 'Service created successfully'
         }, { status: 201 });
       } catch (error: any) {
-        if (error?.code === 11000 && !chosenCode && attempt < 3) continue;
+        if (error instanceof ServiceCodeTakenError && !chosenCode && attempt < 3) continue;
         throw error;
       }
     }
   } catch (error: any) {
-    console.error('Error creating service:', error);
-    if (error?.name === 'ValidationError') {
-      return NextResponse.json(
-        { success: false, error: 'Invalid service data' },
-        { status: 400 }
-      );
-    }
-    if (error?.code === 11000) {
+    if (error instanceof ServiceCodeTakenError) {
       return NextResponse.json(
         { success: false, error: `Another service already has the code ${String(body.code)}. Choose a different code, or leave it blank to get one.` },
         { status: 409 }
       );
     }
+    console.error('Error creating service:', error);
     return NextResponse.json(
       { success: false, error: 'Failed to create service' },
       { status: 500 }

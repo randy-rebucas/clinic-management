@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), info: vi.fn() } }));
 vi.mock('@/app/lib/patient-auth', async () => {
   const { NextResponse } = await import('next/server');
@@ -11,7 +10,8 @@ vi.mock('@/app/lib/patient-auth', async () => {
     patientAuthError: () => NextResponse.json({ success: false, error: 'Not authenticated. Please login.' }, { status: 401 }),
   };
 });
-vi.mock('@/models/Patient', () => ({ default: { updateOne: vi.fn(), findById: vi.fn(), exists: vi.fn() } }));
+vi.mock('@/lib/data/patient-app-account', () => ({ setPatientPhoto: vi.fn(), patientProfile: vi.fn(), updatePatientSelf: vi.fn() }));
+vi.mock('@/lib/data/patient-auth', () => ({ getSignInPatient: vi.fn() }));
 vi.mock('@/lib/audit', () => ({ recordPatientRefused: vi.fn() }));
 const photoLimit = vi.hoisted(() => ({ limited: false, keys: [] as string[] }));
 vi.mock('@/lib/middleware/rate-limit', async () => {
@@ -25,7 +25,8 @@ vi.mock('@/lib/middleware/rate-limit', async () => {
 });
 
 import { verifyPatientAuth } from '@/app/lib/patient-auth';
-import Patient from '@/models/Patient';
+import { patientProfile, setPatientPhoto } from '@/lib/data/patient-app-account';
+import { getSignInPatient } from '@/lib/data/patient-auth';
 import { DELETE, PUT } from '@/app/api/patients/me/photo/route';
 import { GET as getMe } from '@/app/api/patients/me/route';
 import { MAX_PHOTO_BYTES, checkPhoto } from '@/lib/patient-photo';
@@ -42,7 +43,7 @@ describe('PUT/DELETE /api/patients/me/photo', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(verifyPatientAuth).mockResolvedValue({ patientId: PATIENT_ID, type: 'patient' } as any);
-    vi.mocked(Patient.updateOne).mockResolvedValue({ matchedCount: 1, modifiedCount: 1 } as any);
+    vi.mocked(setPatientPhoto).mockResolvedValue(true);
     photoLimit.limited = false;
     photoLimit.keys = [];
   });
@@ -51,21 +52,18 @@ describe('PUT/DELETE /api/patients/me/photo', () => {
     vi.mocked(verifyPatientAuth).mockResolvedValue(null);
     expect((await put({ image: jpegUri() })).status).toBe(401);
     expect((await del()).status).toBe(401);
-    expect(Patient.updateOne).not.toHaveBeenCalled();
+    expect(setPatientPhoto).not.toHaveBeenCalled();
   });
 
   it("saves a JPEG on the session's own active record", async () => {
     const res = await put({ image: jpegUri() });
     expect(res.status).toBe(200);
     expect((await res.json()).data.profileImage).toBe(jpegUri());
-    expect(Patient.updateOne).toHaveBeenCalledWith(
-      { _id: PATIENT_ID, active: { $ne: false } },
-      { $set: { profileImage: jpegUri() } }
-    );
+    expect(setPatientPhoto).toHaveBeenCalledWith(PATIENT_ID, jpegUri());
   });
 
   it('403 when the record is inactive', async () => {
-    vi.mocked(Patient.updateOne).mockResolvedValue({ matchedCount: 0, modifiedCount: 0 } as any);
+    vi.mocked(setPatientPhoto).mockResolvedValue(false);
     expect((await put({ image: jpegUri() })).status).toBe(403);
     expect((await del()).status).toBe(403);
   });
@@ -78,13 +76,13 @@ describe('PUT/DELETE /api/patients/me/photo', () => {
     expect((await put({})).status).toBe(400);
     const big = Buffer.concat([JPEG, Buffer.alloc(MAX_PHOTO_BYTES)]);
     expect((await put({ image: jpegUri(big) })).status).toBeGreaterThanOrEqual(400);
-    expect(Patient.updateOne).not.toHaveBeenCalled();
+    expect(setPatientPhoto).not.toHaveBeenCalled();
   });
 
   it('DELETE unsets the picture', async () => {
     const res = await del();
     expect(res.status).toBe(200);
-    expect(Patient.updateOne).toHaveBeenCalledWith({ _id: PATIENT_ID, active: { $ne: false } }, { $unset: { profileImage: 1 } });
+    expect(setPatientPhoto).toHaveBeenCalledWith(PATIENT_ID, null);
   });
 
   it('checkPhoto accepts PNG and WebP by signature', () => {
@@ -99,13 +97,13 @@ describe('PUT/DELETE /api/patients/me/photo', () => {
     const res = await put({ image: jpegUri() });
     expect(res.status).toBe(429);
     expect(photoLimit.keys).toEqual([`patient-photo:${PATIENT_ID}`]);
-    expect(Patient.updateOne).not.toHaveBeenCalled();
+    expect(setPatientPhoto).not.toHaveBeenCalled();
   });
 
   describe('acting for a family member', () => {
     const CHILD = '507f1f77bcf86cd799439044';
     const dob = (dateOfBirth: Date | undefined) =>
-      vi.mocked(Patient.findById).mockReturnValue({ select: () => ({ lean: async () => ({ dateOfBirth }) }) } as any);
+      vi.mocked(getSignInPatient).mockResolvedValue({ _id: CHILD, dateOfBirth } as any);
     const yearsAgo = (n: number) => new Date(Date.UTC(new Date().getUTCFullYear() - n, 0, 1));
 
     it("may set and remove a minor's picture", async () => {
@@ -128,7 +126,7 @@ describe('PUT/DELETE /api/patients/me/photo', () => {
         expect((await putRes.json()).code).toBe('PHOTO_SELF_ONLY');
         expect((await del()).status).toBe(403);
       }
-      expect(Patient.updateOne).not.toHaveBeenCalled();
+      expect(setPatientPhoto).not.toHaveBeenCalled();
     });
 
     it('refuses when the birth date is unknown', async () => {
@@ -141,51 +139,49 @@ describe('PUT/DELETE /api/patients/me/photo', () => {
 
 describe('GET /api/patients/me picture fields', () => {
   const me = (query = '') => getMe(new NextRequest(`http://localhost/api/patients/me${query}`));
-  let selected = '';
+  const profile = (withPhoto: boolean, image: string | null) => ({
+    doc: { _id: PATIENT_ID, firstName: 'Ana', active: true, tenantIds: [] },
+    active: true,
+    tenantIds: [],
+    hasPassword: true,
+    hasProfileImage: !!image,
+    ...(withPhoto ? { profileImage: image } : {}),
+  });
 
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(verifyPatientAuth).mockResolvedValue({ patientId: PATIENT_ID, type: 'patient' } as any);
-    vi.mocked(Patient.findById).mockReturnValue({
-      select: (fields: string) => {
-        selected = fields;
-        const doc: Record<string, unknown> = { _id: PATIENT_ID, firstName: 'Ana', active: true, tenantIds: [], password: 'hash' };
-        if (fields.includes('+profileImage')) doc.profileImage = jpegUri();
-        return { lean: async () => doc };
-      },
-    } as any);
-    vi.mocked(Patient.exists).mockResolvedValue({ _id: PATIENT_ID } as any);
+    vi.mocked(patientProfile).mockImplementation(async (_id, withPhoto) => profile(withPhoto, jpegUri()) as any);
   });
 
   it('leaves the picture out by default but says whether there is one', async () => {
     const res = await me();
     const { data } = await res.json();
-    expect(selected).not.toContain('profileImage');
+    expect(patientProfile).toHaveBeenCalledWith(PATIENT_ID, false);
     expect(data).not.toHaveProperty('profileImage');
     expect(data.hasProfileImage).toBe(true);
     expect(data.hasPassword).toBe(true);
     expect(data).not.toHaveProperty('password');
-    expect(Patient.exists).toHaveBeenCalledWith({ _id: PATIENT_ID, profileImage: { $exists: true, $nin: [null, ''] } });
+    expect(data).not.toHaveProperty('active');
+    expect(data).not.toHaveProperty('tenantIds');
+    expect(data.firstName).toBe('Ana');
   });
 
   it('hasProfileImage false when there is none', async () => {
-    vi.mocked(Patient.exists).mockResolvedValue(null);
+    vi.mocked(patientProfile).mockImplementation(async (_id, withPhoto) => profile(withPhoto, null) as any);
     const { data } = await (await me()).json();
     expect(data.hasProfileImage).toBe(false);
   });
 
   it('sends the picture with ?include=photo', async () => {
     const { data } = await (await me('?include=photo')).json();
-    expect(selected).toContain('+profileImage');
+    expect(patientProfile).toHaveBeenCalledWith(PATIENT_ID, true);
     expect(data.profileImage).toBe(jpegUri());
     expect(data.hasProfileImage).toBe(true);
-    expect(Patient.exists).not.toHaveBeenCalled();
   });
 
   it('?include=photo with no picture gives profileImage null', async () => {
-    vi.mocked(Patient.findById).mockReturnValue({
-      select: () => ({ lean: async () => ({ _id: PATIENT_ID, active: true }) }),
-    } as any);
+    vi.mocked(patientProfile).mockImplementation(async (_id, withPhoto) => profile(withPhoto, null) as any);
     const { data } = await (await me('?include=photo')).json();
     expect(data.profileImage).toBeNull();
     expect(data.hasProfileImage).toBe(false);

@@ -1,17 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import MobileDevice, { PUSH_CATEGORIES, PushCategory } from '@/models/MobileDevice';
+import { patientDevicePrefs, setPatientDevicePrefs } from '@/lib/data/devices';
+import { PUSH_CATEGORIES, type PushCategory } from '@/lib/push-categories';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
 import { jsonObject } from '@/lib/api/validate';
-
-type PushPrefs = Record<PushCategory, boolean>;
-
-/** Every category, with unset ones reported as on (the send-time default). */
-function normalize(prefs: Partial<PushPrefs> | undefined): PushPrefs {
-  return Object.fromEntries(PUSH_CATEGORIES.map((c) => [c, prefs?.[c] !== false])) as PushPrefs;
-}
 
 /**
  * GET /api/patients/me/devices/preferences?deviceId=...
@@ -29,19 +21,11 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-    const device = await MobileDevice.findOne({
-      patientId: new Types.ObjectId(session.patientId),
-      deviceId,
-      revokedAt: null,
-    })
-      .select('pushPrefs')
-      .lean<{ pushPrefs?: Partial<PushPrefs> } | null>();
-
-    if (!device) {
+    const prefs = await patientDevicePrefs(session.patientId, deviceId);
+    if (!prefs) {
       return NextResponse.json({ success: false, error: 'Device not found', code: 'DEVICE_NOT_FOUND' }, { status: 404 });
     }
-    return NextResponse.json({ success: true, data: normalize(device.pushPrefs) });
+    return NextResponse.json({ success: true, data: prefs });
   } catch (error) {
     logger.error('Error reading patient push preferences', error as Error);
     return NextResponse.json({ success: false, error: 'Failed to load notification settings' }, { status: 500 });
@@ -72,14 +56,14 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json({ success: false, error: 'deviceId is required' }, { status: 400 });
   }
 
-  const set: Record<string, boolean> = {};
+  const set: Partial<Record<PushCategory, boolean>> = {};
   for (const category of PUSH_CATEGORIES) {
     const value = body[category];
     if (value === undefined) continue;
     if (typeof value !== 'boolean') {
       return NextResponse.json({ success: false, error: `${category} must be true or false` }, { status: 400 });
     }
-    set[`pushPrefs.${category}`] = value;
+    set[category] = value;
   }
   if (!Object.keys(set).length) {
     return NextResponse.json(
@@ -89,21 +73,17 @@ export async function PATCH(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-    const device = await MobileDevice.findOneAndUpdate(
-      { patientId: new Types.ObjectId(session.patientId), deviceId, revokedAt: null },
-      { $set: set },
-      { new: true }
-    )
-      .select('pushPrefs')
-      .lean<{ pushPrefs?: Partial<PushPrefs> } | null>();
-
-    if (!device) {
+    const prefs = await setPatientDevicePrefs(session.patientId, deviceId, set);
+    if (!prefs) {
       return NextResponse.json({ success: false, error: 'Device not found', code: 'DEVICE_NOT_FOUND' }, { status: 404 });
     }
 
-    logger.info('Patient push preferences updated', { patientId: session.patientId, deviceId, ...set });
-    return NextResponse.json({ success: true, data: normalize(device.pushPrefs) });
+    logger.info('Patient push preferences updated', {
+      patientId: session.patientId,
+      deviceId,
+      ...Object.fromEntries(Object.entries(set).map(([k, v]) => [`pushPrefs.${k}`, v])),
+    });
+    return NextResponse.json({ success: true, data: prefs });
   } catch (error) {
     logger.error('Error updating patient push preferences', error as Error);
     return NextResponse.json({ success: false, error: 'Failed to save notification settings' }, { status: 500 });

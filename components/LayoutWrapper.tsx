@@ -24,9 +24,12 @@ export default function LayoutWrapper({ children, initialUser }: LayoutWrapperPr
   const [user, setUser] = useState<HeaderUser>(initialUser);
 
   // Follow the server if the signed-in account changes (e.g. after a platform "view as" switch).
-  useEffect(() => {
+  const serverUser = JSON.stringify([initialUser.id, initialUser.name, initialUser.role, initialUser.email]);
+  const [seenServerUser, setSeenServerUser] = useState(serverUser);
+  if (serverUser !== seenServerUser) {
+    setSeenServerUser(serverUser);
     setUser(initialUser);
-  }, [initialUser.id, initialUser.name, initialUser.role, initialUser.email]); // eslint-disable-line react-hooks/exhaustive-deps
+  }
 
   // The profile page reports a rename so the header's name and initials follow at once.
   useEffect(() => {

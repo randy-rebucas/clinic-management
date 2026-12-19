@@ -1,8 +1,7 @@
 import { NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
-import { hmoInsights } from '@/lib/hmo-claims';
+import { hmoInsights } from '@/lib/data/hmo-claims';
 
 /** GET: the claims page's figures: still to send, owed by payers by days since sent, and per payer. */
 export async function GET() {
@@ -12,7 +11,6 @@ export async function GET() {
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     return NextResponse.json({ success: true, data: await hmoInsights(ctx.tenantId) });
   } catch (error) {
     console.error('Error loading HMO claim figures:', error);

@@ -1,6 +1,5 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import type { Model } from 'mongoose';
 import {
   deleteFromCloudinary,
   fetchCloudinaryAsset,
@@ -42,12 +41,13 @@ export class AttachmentStoreError extends Error {
 }
 
 /**
- * Store an uploaded file and return the `url` to save on the attachment. `parent` is the record's
- * model and filter, used to check inline room when Cloudinary is not configured.
+ * Store an uploaded file and return the `url` to save on the attachment. `usedBytes` gives the
+ * bytes the record's files already take, used to check inline room when Cloudinary is not
+ * configured.
  */
 export async function storeAttachment(
   file: { buffer: Buffer; contentType: string; filename: string },
-  opts: { tenantId: string; kind: AttachmentKind; parent: { model: Model<any>; filter: Record<string, unknown> } }
+  opts: { tenantId: string; kind: AttachmentKind; usedBytes: () => Promise<number> }
 ): Promise<string> {
   if (isCloudinaryConfigured()) {
     const tenantSlug = await getTenantSubdomain(opts.tenantId);
@@ -61,11 +61,7 @@ export async function storeAttachment(
     return result.data.secure_url;
   }
 
-  const [used] = await opts.parent.model.aggregate([
-    { $match: opts.parent.filter },
-    { $project: { bytes: { $sum: { $map: { input: { $ifNull: ['$attachments', []] }, as: 'a', in: { $ifNull: ['$$a.size', 0] } } } } } },
-  ]);
-  if ((used?.bytes ?? 0) + file.buffer.length > INLINE_BUDGET_BYTES) {
+  if ((await opts.usedBytes()) + file.buffer.length > INLINE_BUDGET_BYTES) {
     throw new AttachmentStoreError(
       'This record has no room for more files. Ask your administrator to set up file storage (Cloudinary).',
       413

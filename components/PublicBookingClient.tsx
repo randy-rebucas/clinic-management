@@ -33,6 +33,9 @@ interface BookingFormData {
   patientLastName: string;
   patientEmail: string;
   patientPhone: string;
+  /** yyyy-MM-dd; required for a new patient record (Postgres keeps birth date and sex NOT NULL). */
+  dateOfBirth: string;
+  sex: '' | 'male' | 'female' | 'other';
   doctorId: string;
   appointmentDate: string;
   appointmentTime: string;
@@ -168,6 +171,8 @@ export default function PublicBookingClient({ subdomain, rootDomain }: { subdoma
     patientLastName: '',
     patientEmail: '',
     patientPhone: '',
+    dateOfBirth: '',
+    sex: '',
     doctorId: '',
     appointmentDate: '',
     appointmentTime: '',
@@ -319,6 +324,8 @@ export default function PublicBookingClient({ subdomain, rootDomain }: { subdoma
       // Add tenantId if clinic is selected
       const payload: any = {
         ...formData,
+        sex: formData.sex || undefined,
+        dateOfBirth: formData.dateOfBirth || undefined,
         doctorId: selectedDoctor,
         appointmentDate: selectedDate,
         turnstileToken: captchaToken ?? undefined,
@@ -359,6 +366,8 @@ export default function PublicBookingClient({ subdomain, rootDomain }: { subdoma
           patientLastName: '',
           patientEmail: '',
           patientPhone: '',
+          dateOfBirth: '',
+          sex: '',
           doctorId: '',
           appointmentDate: '',
           appointmentTime: '',
@@ -738,6 +747,39 @@ export default function PublicBookingClient({ subdomain, rootDomain }: { subdoma
                       placeholder="0917 123 4567"
                       className={inputClass}
                     />
+                  </div>
+                  <div>
+                    <label htmlFor="booking-dob" className={labelClass}>
+                      Date of birth <span className="text-red-500">*</span>
+                    </label>
+                    <input
+                      id="booking-dob"
+                      type="date"
+                      required
+                      autoComplete="bday"
+                      max={new Date().toISOString().slice(0, 10)}
+                      value={formData.dateOfBirth}
+                      onChange={(e) => setFormData({ ...formData, dateOfBirth: e.target.value })}
+                      className={inputClass}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="booking-sex" className={labelClass}>
+                      Sex <span className="text-red-500">*</span>
+                    </label>
+                    <select
+                      id="booking-sex"
+                      required
+                      autoComplete="sex"
+                      value={formData.sex}
+                      onChange={(e) => setFormData({ ...formData, sex: e.target.value as BookingFormData['sex'] })}
+                      className={inputClass}
+                    >
+                      <option value="" disabled>Choose…</option>
+                      <option value="female">Female</option>
+                      <option value="male">Male</option>
+                      <option value="other">Other</option>
+                    </select>
                   </div>
                 </div>
               </fieldset>

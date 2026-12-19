@@ -1,12 +1,10 @@
 // Prescription Expiry Warnings Automation
 // Alerts patients before prescriptions expire
 
-import connectDB from '@/lib/mongodb';
-import Prescription from '@/models/Prescription';
+import { addSentMarkers, prescriptionsForCourseChecks } from '@/lib/data/prescriptions';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
-import { Types } from 'mongoose';
 import {
   forEachTenant,
   automationEnabled,
@@ -18,9 +16,10 @@ import {
   BATCH_LIMIT,
   type AutomationTenant,
 } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface PrescriptionExpiryWarning {
-  prescriptionId: Types.ObjectId;
+  prescriptionId: string;
   prescription: any;
   patient: any;
   expiryDate: Date;
@@ -59,7 +58,7 @@ function determineWarningLevel(daysUntilExpiry: number): 'urgent' | 'warning' | 
 async function sendExpiryWarning(
   warning: PrescriptionExpiryWarning,
   tz: string,
-  tenantId: Types.ObjectId
+  tenantId: IdLike
 ): Promise<{ sent: boolean; error?: string }> {
   try {
     const patient = warning.patient;
@@ -140,15 +139,13 @@ async function processTenant(tenant: AutomationTenant): Promise<ExpiryWarningsRe
   if (!automationEnabled(settings, 'autoPrescriptionExpiryWarnings')) return out;
 
   const now = new Date();
-  const prescriptions = await Prescription.find({
-    tenantId: tenant.tenantObjectId,
-    status: { $in: ['active', 'dispensed', 'partially-dispensed'] },
-    issuedAt: { $gte: new Date(now.getTime() - MAX_COURSE_DAYS * 24 * 60 * 60 * 1000) },
-  })
-    .select('_id prescriptionCode issuedAt medications patient expiryWarningsSent')
-    .populate('patient', 'firstName lastName email phone')
-    .sort({ issuedAt: -1 })
-    .limit(BATCH_LIMIT * 4);
+  const prescriptions = await prescriptionsForCourseChecks(
+    tenant.tenantId,
+    ['active', 'dispensed', 'partially-dispensed'],
+    new Date(now.getTime() - MAX_COURSE_DAYS * 24 * 60 * 60 * 1000),
+    BATCH_LIMIT * 4,
+    { withPatient: true }
+  );
 
   for (const prescription of prescriptions) {
     try {
@@ -158,12 +155,12 @@ async function processTenant(tenant: AutomationTenant): Promise<ExpiryWarningsRe
       const daysUntilExpiry = daysUntilInTz(expiryDate, tenant.timezone, now);
       if (daysUntilExpiry < 0) continue;
 
-      const due = pendingThreshold(daysUntilExpiry, WARNING_THRESHOLDS, prescription.expiryWarningsSent);
+      const due = pendingThreshold(daysUntilExpiry, WARNING_THRESHOLDS, prescription.expiryWarningsSent as number[] | undefined);
       if (!due) continue;
       out.processed++;
 
       const warning: PrescriptionExpiryWarning = {
-        prescriptionId: prescription._id as Types.ObjectId,
+        prescriptionId: prescription._id,
         prescription,
         patient: prescription.patient,
         expiryDate,
@@ -171,13 +168,10 @@ async function processTenant(tenant: AutomationTenant): Promise<ExpiryWarningsRe
         warningLevel: determineWarningLevel(daysUntilExpiry),
       };
 
-      const result = await sendExpiryWarning(warning, tenant.timezone, tenant.tenantObjectId);
+      const result = await sendExpiryWarning(warning, tenant.timezone, tenant.tenantId);
       if (result.sent) {
         out.warningsSent++;
-        await Prescription.updateOne(
-          { _id: prescription._id, tenantId: tenant.tenantObjectId },
-          { $addToSet: { expiryWarningsSent: { $each: due.crossed } } }
-        );
+        await addSentMarkers(tenant.tenantId, prescription._id, 'expiryWarningsSent', due.crossed);
       } else if (result.error) {
         out.errors++;
       }
@@ -197,10 +191,9 @@ async function processTenant(tenant: AutomationTenant): Promise<ExpiryWarningsRe
  * Without a tenantId every active tenant is processed.
  */
 export async function processPrescriptionExpiryWarnings(
-  tenantId?: string | Types.ObjectId
+  tenantId?: string | IdLike
 ): Promise<ExpiryWarningsResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoPrescriptionExpiryWarnings' });
     const total: ExpiryWarningsResult = { success: runs.every((r) => r.success), processed: 0, warningsSent: 0, errors: 0, warnings: [] };
     for (const run of runs) {

@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Invoice from '@/models/Invoice';
-import Doctor from '@/models/Doctor';
+import { getInvoice } from '@/lib/data/invoices';
+import { getClinicPatient } from '@/lib/data/patients';
+import { getVisitRow, visitDocs } from '@/lib/data/visits';
+import { getDoctorRow } from '@/lib/data/doctors';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { getSettings } from '@/lib/settings';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { escapeHtml as e, PROTECTED_DOCUMENT_HEADERS, withScriptNonce } from '@/lib/document-protection';
@@ -25,17 +25,19 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   if (!isValidId(id)) return notFound('Claim');
 
   try {
-    await connectDB();
-    const inv = await Invoice.findOne({ _id: new Types.ObjectId(id), tenantId: ctx.tenantObjectId })
-      .populate({ path: 'patient', select: 'firstName lastName middleName sex dateOfBirth address phone', match: patientTenantFilter(ctx.tenantId) })
-      .populate({ path: 'visit', select: 'visitCode date diagnoses', match: tenantFilter(ctx.tenantId) })
-      .lean<any>();
+    const inv: Record<string, any> | null = await getInvoice(ctx.tenantId, id);
     if (!inv?.philhealth) return notFound('Claim');
-    const [settings, tz, doctor] = await Promise.all([
+    const [settings, tz, doctor, patient, visit] = await Promise.all([
       getSettings(ctx.tenantId),
       getTenantTimezone(ctx.tenantId),
-      inv.professionalFeeDoctor ? Doctor.findOne({ _id: inv.professionalFeeDoctor, tenantId: ctx.tenantObjectId }).select('title firstName lastName licenseNumber philhealthPan').lean<any>() : null,
+      inv.professionalFeeDoctor ? getDoctorRow(ctx.tenantId, inv.professionalFeeDoctor) : null,
+      inv.patient ? getClinicPatient(ctx.tenantId, inv.patient) : null,
+      inv.visit
+        ? getVisitRow(ctx.tenantId, inv.visit).then(async (row) => (row ? (await visitDocs([row], {}))[0] : null))
+        : null,
     ]);
+    inv.patient = patient;
+    inv.visit = visit;
     const ph = inv.philhealth;
     const p = inv.patient || {};
     const phs = philhealthSettingsOf(settings.philhealthSettings);

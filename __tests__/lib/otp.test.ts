@@ -1,42 +1,46 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), warn: vi.fn(), info: vi.fn() } }));
 
-/** In-memory stand-in with the same matching rules the code relies on. */
-const store = vi.hoisted(() => ({ rows: [] as any[] }));
+/** In-memory stand-in for the Postgres storage, with the same matching rules. */
+const store = vi.hoisted(() => ({ rows: [] as any[], seq: 0 }));
 
-vi.mock('@/models/OtpChallenge', () => {
-  const matches = (row: any, filter: any) =>
-    Object.entries(filter).every(([key, want]: [string, any]) => {
-      const have = row[key];
-      if (want && typeof want === 'object' && '$gt' in want) return have > want.$gt;
-      if (want && typeof want === 'object' && '$lt' in want) return have < want.$lt;
-      return String(have) === String(want);
-    });
-  const chain = (value: any) => ({ select: () => Promise.resolve(value), then: (ok: any, no: any) => Promise.resolve(value).then(ok, no) });
+vi.mock('@/lib/data/otp-challenges', () => {
+  const matches = (row: any, sel: any) =>
+    row.scope === sel.scope &&
+    ('patientId' in sel
+      ? row.patientId === sel.patientId
+      : row.phoneE164 === sel.phone && (!sel.purpose || row.purpose === sel.purpose) && (!sel.tenantId || row.tenantId === sel.tenantId));
+  const newest = (rows: any[]) => rows.sort((a, b) => b.updatedAt - a.updatedAt)[0];
   return {
-    default: {
-      updateOne: vi.fn(async (filter: any, update: any) => {
-        let row = store.rows.find((r) => matches(r, filter));
-        if (!row) {
-          row = { _id: `c${store.rows.length}`, ...filter };
-          store.rows.push(row);
-        }
-        Object.assign(row, update.$set);
-        for (const key of Object.keys(update.$unset ?? {})) delete row[key];
-      }),
-      findOneAndUpdate: vi.fn((filter: any, update: any) => {
-        const row = store.rows.find((r) => matches(r, filter));
-        if (row) row.attempts += update.$inc.attempts;
-        return chain(row ? { ...row } : null);
-      }),
-      findOneAndDelete: vi.fn((filter: any) => {
-        const index = store.rows.findIndex((r) => matches(r, filter));
-        return chain(index < 0 ? null : store.rows.splice(index, 1)[0]);
-      }),
-    },
+    saveOtpChallenge: vi.fn(async (input: any) => {
+      let row = store.rows.find((r) => r.scope === input.scope && r.phoneE164 === input.phone);
+      if (!row) {
+        row = { id: `c${store.rows.length}`, scope: input.scope, phoneE164: input.phone };
+        store.rows.push(row);
+      }
+      const { scope: _s, phone: _p, ...rest } = input;
+      Object.assign(row, rest, { attempts: 0, updatedAt: ++store.seq });
+    }),
+    claimOtpAttempt: vi.fn(async (sel: any, max: number) => {
+      const row = newest(store.rows.filter((r) => matches(r, sel) && r.expiresAt > new Date() && r.attempts < max));
+      if (!row) return null;
+      row.attempts += 1;
+      return { ...row };
+    }),
+    dropOtpChallenge: vi.fn(async (sel: any) => {
+      const row = newest(store.rows.filter((r) => matches(r, sel)));
+      if (!row) return null;
+      store.rows.splice(store.rows.indexOf(row), 1);
+      return { attempts: row.attempts };
+    }),
+    spendOtpChallenge: vi.fn(async (id: string, attempts: number) => {
+      const index = store.rows.findIndex((r) => r.id === id && r.attempts === attempts);
+      if (index < 0) return false;
+      store.rows.splice(index, 1);
+      return true;
+    }),
   };
 });
 
@@ -86,7 +90,7 @@ describe('lib/otp', () => {
       await startOtp({ scope: 'patient', phone: PHONE, patientId: '507f1f77bcf86cd799439011', message });
       await startOtp({ scope: 'patient', phone: PHONE, message });
       expect(store.rows).toHaveLength(1);
-      expect(store.rows[0].patientId).toBeUndefined();
+      expect(store.rows[0].patientId).toBeNull();
     });
 
     it('locks after the maximum attempts, even for the right code', async () => {
@@ -147,7 +151,7 @@ describe('lib/otp', () => {
       expect(await startOtp({ scope: 'emcr', phone: PHONE, message })).toBe(true);
       expect(twilio.start).toHaveBeenCalledWith({ to: PHONE, channel: 'sms' });
       expect(sms.send).not.toHaveBeenCalled();
-      expect(store.rows[0].codeHash).toBeUndefined();
+      expect(store.rows[0].codeHash).toBeNull();
     });
 
     it('reports a failed start', async () => {

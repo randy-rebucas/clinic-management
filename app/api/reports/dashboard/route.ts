@@ -1,17 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Appointment from '@/models/Appointment';
-import Visit from '@/models/Visit';
-import Invoice from '@/models/Invoice';
-import Doctor from '@/models/Doctor';
-import { requirePermission } from '@/app/lib/auth-helpers';
+import { countClinicPatients } from '@/lib/data/patients';
 import {
-  requireTenantSession,
-  isTenantSessionError,
-  tenantFilter,
-  patientTenantFilter,
-} from '@/lib/api/tenant-session';
+  activeDoctorCount,
+  appointmentCount,
+  dashboardAppointments,
+  invoiceDashboardFigures,
+  visitCount,
+  type DashboardAppointment,
+} from '@/lib/data/reports';
+import { requirePermission } from '@/app/lib/auth-helpers';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { dayRangeInTz, dayRangeOffsetInTz } from '@/lib/tz';
 import { periodRange } from '../_lib/report-range';
@@ -27,8 +25,6 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
     const searchParams = request.nextUrl.searchParams;
     const period = searchParams.get('period') || 'today'; // today, week, month
     const tz = await getTenantTimezone(tenantId);
@@ -41,79 +37,31 @@ export async function GET(request: NextRequest) {
         : periodRange('daily', tz, now);
 
     const { start: todayStart, end: todayEnd } = dayRangeInTz(now, tz);
-    const scope = tenantFilter(tenantId);
-
-    const [
-      totalPatients,
-      totalDoctors,
-      todayAppointments,
-      periodAppointments,
-      periodVisits,
-      periodInvoiceAgg,
-      outstandingAgg,
-      paymentAgg,
-    ] = await Promise.all([
-      Patient.countDocuments(patientTenantFilter(tenantId)),
-      Doctor.countDocuments({ ...scope, status: 'active' }),
-      Appointment.countDocuments({
-        ...scope,
-        appointmentDate: { $gte: todayStart, $lte: todayEnd },
-        status: { $in: ['scheduled', 'confirmed'] },
-      }),
-      Appointment.countDocuments({
-        ...scope,
-        appointmentDate: { $gte: dateRange.start, $lte: dateRange.end },
-      }),
-      Visit.countDocuments({
-        ...scope,
-        date: { $gte: dateRange.start, $lte: dateRange.end },
-        status: { $ne: 'cancelled' },
-      }),
-      Invoice.aggregate([
-        { $match: { ...scope, createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
-        { $group: { _id: null, revenue: { $sum: { $ifNull: ['$totalPaid', 0] } }, billed: { $sum: { $ifNull: ['$total', 0] } } } },
-      ]),
-      Invoice.aggregate([
-        { $match: { ...scope, status: { $in: ['unpaid', 'partial'] } } },
-        { $group: { _id: null, outstanding: { $sum: { $ifNull: ['$outstandingBalance', 0] } }, count: { $sum: 1 } } },
-      ]),
-      Invoice.aggregate([
-        { $match: { ...scope, createdAt: { $gte: dateRange.start, $lte: dateRange.end } } },
-        { $unwind: '$payments' },
-        { $group: { _id: { $ifNull: ['$payments.method', 'unknown'] }, amount: { $sum: { $ifNull: ['$payments.amount', 0] } } } },
-      ]),
-    ]);
-
-    const periodRevenue = periodInvoiceAgg[0]?.revenue || 0;
-    const periodBilled = periodInvoiceAgg[0]?.billed || 0;
-    const totalOutstanding = outstandingAgg[0]?.outstanding || 0;
-    const outstandingInvoiceCount = outstandingAgg[0]?.count || 0;
-
-    const recentAppointments = await Appointment.find({
-      ...scope,
-      appointmentDate: { $gte: todayStart, $lte: todayEnd },
-    })
-      .populate('patient', 'firstName lastName')
-      .populate('doctor', 'firstName lastName')
-      .sort({ appointmentTime: 1 })
-      .limit(10)
-      .lean();
-
     const nextWeek = dayRangeOffsetInTz(7, now, tz).end;
-    const upcomingAppointments = await Appointment.find({
-      ...scope,
-      appointmentDate: { $gt: todayEnd, $lte: nextWeek },
-      status: { $in: ['scheduled', 'confirmed'] },
-    })
-      .populate('patient', 'firstName lastName')
-      .populate('doctor', 'firstName lastName')
-      .sort({ appointmentDate: 1, appointmentTime: 1 })
-      .limit(10)
-      .lean();
-
-    const paymentMethodBreakdown: Record<string, number> = {};
-    paymentAgg.forEach((row: any) => {
-      paymentMethodBreakdown[row._id] = row.amount;
+    const [totalPatients, totalDoctors, todayAppointments, periodAppointments, periodVisits, money, recentAppointments, upcomingAppointments] =
+      await Promise.all([
+        countClinicPatients(tenantId),
+        activeDoctorCount(tenantId),
+        appointmentCount(tenantId, { start: todayStart, end: todayEnd, statuses: ['scheduled', 'confirmed'] }),
+        appointmentCount(tenantId, { start: dateRange.start, end: dateRange.end }),
+        visitCount(tenantId, dateRange.start, dateRange.end),
+        invoiceDashboardFigures(tenantId, dateRange.start, dateRange.end),
+        dashboardAppointments(tenantId, { from: todayStart, until: todayEnd, limit: 10 }),
+        dashboardAppointments(tenantId, { after: todayEnd, until: nextWeek, statuses: ['scheduled', 'confirmed'], limit: 10 }),
+      ]);
+    const periodRevenue = money.revenue;
+    const periodBilled = money.billed;
+    const totalOutstanding = money.outstanding;
+    const outstandingInvoiceCount = money.outstandingCount;
+    const paymentMethodBreakdown = money.paymentsByMethod;
+    const row = (apt: DashboardAppointment) => ({
+      _id: apt._id,
+      appointmentCode: apt.appointmentCode,
+      patient: apt.patient ? `${apt.patient.firstName} ${apt.patient.lastName}` : 'Unknown',
+      doctor: apt.doctor ? `Dr. ${apt.doctor.firstName} ${apt.doctor.lastName}` : 'TBD',
+      date: apt.date,
+      time: apt.time,
+      status: apt.status,
     });
 
     return NextResponse.json({
@@ -135,24 +83,8 @@ export async function GET(request: NextRequest) {
           totalOutstanding: parseFloat(totalOutstanding.toFixed(2)),
           outstandingInvoiceCount,
         },
-        recentAppointments: recentAppointments.map((apt: any) => ({
-          _id: apt._id,
-          appointmentCode: apt.appointmentCode,
-          patient: apt.patient ? `${apt.patient.firstName} ${apt.patient.lastName}` : 'Unknown',
-          doctor: apt.doctor ? `Dr. ${apt.doctor.firstName} ${apt.doctor.lastName}` : 'TBD',
-          date: apt.appointmentDate,
-          time: apt.appointmentTime,
-          status: apt.status,
-        })),
-        upcomingAppointments: upcomingAppointments.map((apt: any) => ({
-          _id: apt._id,
-          appointmentCode: apt.appointmentCode,
-          patient: apt.patient ? `${apt.patient.firstName} ${apt.patient.lastName}` : 'Unknown',
-          doctor: apt.doctor ? `Dr. ${apt.doctor.firstName} ${apt.doctor.lastName}` : 'TBD',
-          date: apt.appointmentDate,
-          time: apt.appointmentTime,
-          status: apt.status,
-        })),
+        recentAppointments: recentAppointments.map(row),
+        upcomingAppointments: upcomingAppointments.map(row),
         paymentMethodBreakdown,
         generatedAt: new Date().toISOString(),
       },

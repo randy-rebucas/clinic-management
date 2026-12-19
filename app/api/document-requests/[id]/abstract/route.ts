@@ -1,8 +1,5 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import DocumentRequest from '@/models/DocumentRequest';
-import '@/models/User';
+import { getDocumentRequest, saveClinicalAbstract } from '@/lib/data/document-requests';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { createAuditLog } from '@/lib/audit';
@@ -13,11 +10,9 @@ import logger from '@/lib/logger';
 
 type Params = { params: Promise<{ id: string }> };
 
-async function findAbstractRequest(id: string, tenantObjectId: Types.ObjectId) {
+async function findAbstractRequest(id: string, tenantId: string) {
   if (!isValidId(id)) return null;
-  return DocumentRequest.findOne({ _id: id, tenantId: tenantObjectId, kind: 'clinical_abstract' })
-    .populate({ path: 'abstractAuthor', select: 'name' })
-    .lean<any>();
+  return getDocumentRequest(tenantId, id, { kind: 'clinical_abstract' });
 }
 
 /**
@@ -32,8 +27,7 @@ export async function GET(_request: NextRequest, { params }: Params) {
   if (denied) return denied;
 
   try {
-    await connectDB();
-    const found = await findAbstractRequest((await params).id, ctx.tenantObjectId);
+    const found = await findAbstractRequest((await params).id, ctx.tenantId);
     if (!found) return notFound('Request');
 
     const saved = !!found.abstractSavedAt;
@@ -72,18 +66,14 @@ export async function PUT(request: NextRequest, { params }: Params) {
   if (isValidationError(parsed)) return parsed;
 
   try {
-    await connectDB();
     const { id } = await params;
-    const found = await findAbstractRequest(id, ctx.tenantObjectId);
+    const found = await findAbstractRequest(id, ctx.tenantId);
     if (!found) return notFound('Request');
 
     const abstract = Object.fromEntries(Object.entries(parsed.data).filter(([, v]) => v));
     const savedAt = new Date();
-    const updated = await DocumentRequest.updateOne(
-      { _id: found._id, tenantId: ctx.tenantObjectId, status: 'pending' },
-      { $set: { abstract, abstractAuthor: new Types.ObjectId(ctx.session.userId), abstractSavedAt: savedAt } }
-    );
-    if (!updated.modifiedCount) {
+    const saved = await saveClinicalAbstract(ctx.tenantId, id, abstract, ctx.session.userId, savedAt);
+    if (!saved) {
       return NextResponse.json({ success: false, error: 'This request was already answered, so its abstract can’t change.' }, { status: 409 });
     }
 

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { clearTeamInvite } from '@/lib/data/reps';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
 import { requireRepSession, isRepSessionError } from '../../../_lib/rep-session';
 import { requireTeamManager, isTeamError } from '../../../_lib/rep-team';
@@ -16,8 +16,7 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
     if (!isValidId(id)) return notFound('Invite');
     const ctx = await requireTeamManager(rep);
     if (isTeamError(ctx)) return ctx;
-    const res = await MedicalRepresentative.updateOne({ _id: id, 'teamInvite.teamId': ctx.team._id }, { $unset: { teamInvite: 1 } });
-    if (!res.modifiedCount) return notFound('Invite');
+    if (!(await clearTeamInvite(id, ctx.team._id))) return notFound('Invite');
     return NextResponse.json({ success: true, message: 'Invite withdrawn' });
   } catch (error) {
     console.error('Withdraw rep team invite error:', error);

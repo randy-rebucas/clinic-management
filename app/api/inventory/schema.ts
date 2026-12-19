@@ -56,11 +56,3 @@ export const inventoryUpdateSchema = z
     message: 'A restock adds a quantity above 0',
     path: ['delta'],
   });
-
-export function medicinePopulate(tenantFilterValue: Record<string, unknown>) {
-  return {
-    path: 'medicineId',
-    select: 'name genericName',
-    match: tenantFilterValue,
-  };
-}

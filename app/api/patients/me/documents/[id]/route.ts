@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import Document from '@/models/Document';
+import { patientDocument } from '@/lib/data/patient-app-records';
 import logger from '@/lib/logger';
 import { createAuditLog } from '@/lib/audit';
 import { fileUpstreamResponse, loadDocumentFile } from '@/lib/document-file';
@@ -20,11 +20,8 @@ export async function GET(
     const ctx = await ownedRecordContext(request, id, 'Document', 'documents');
     if (isOwnedRecordError(ctx)) return ctx;
 
-    const document = await Document.findOne({
-      ...ctx.filter,
-      status: 'active',
-      isConfidential: { $ne: true },
-    }).lean<any>();
+    // Same visibility as the list: active and not confidential.
+    const document = await patientDocument(ctx.scope, ctx.id);
     if (!document) return recordNotFound('Document');
 
     const file = await loadDocumentFile(document);
@@ -33,7 +30,7 @@ export async function GET(
     }
 
     after(() => createAuditLog({
-      userEmail: ctx.patient.email,
+      userEmail: ctx.patient.email ?? undefined,
       userRole: 'patient',
       tenantId: document.tenantId?.toString(),
       action: 'download',

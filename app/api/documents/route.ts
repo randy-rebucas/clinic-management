@@ -1,13 +1,11 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Document from '@/models/Document';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
+import { visitExists } from '@/lib/data/visits';
+import { clinicPatientExists } from '@/lib/data/patients';
+import { createDocument, documentAnswer, listDocuments, type DocumentFilters, type NewDocument } from '@/lib/data/documents';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { getDocumentType, inferDocumentCategory } from '@/lib/document-utils';
 import { uploadDocumentToCloudinary, isCloudinaryConfigured } from '@/lib/cloudinary';
-import { Types } from 'mongoose';
 import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 import { validateUpload, DOCUMENT_UPLOAD_TYPES } from '@/lib/upload-validation';
 import { withStreamUrls } from '@/lib/document-file';
@@ -18,16 +16,15 @@ import {
   medicalCertificateMetaSchema,
   labResultMetaSchema,
 } from '@/lib/document-schema';
-import { nextSequence, formatCode, maxCodeSeed } from '@/lib/counters';
-import { escapeRegex } from '@/lib/api/validate';
 import { createAuditLog } from '@/lib/audit';
 import { EXPIRING_DAYS } from '@/lib/documents';
 import { getTenantSubdomain } from '@/lib/tenant';
+import { stripNul } from '@/lib/api/validate';
 
 export async function GET(request: NextRequest) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   // Documents have their own permission. This used to check patients:read, which let medical
   // representatives (who may read patients) list every patient's files.
@@ -37,75 +34,35 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
     const searchParams = request.nextUrl.searchParams;
     const patientId = searchParams.get('patientId');
     const category = searchParams.get('category');
     const documentType = searchParams.get('documentType');
     const status = searchParams.get('status') || 'active';
-    const search = searchParams.get('search')?.trim().slice(0, 100);
     const visitId = searchParams.get('visitId');
     const pageParam = searchParams.get('page');
     const paged = pageParam !== null;
     const page = Math.max(1, parseInt(pageParam || '1', 10) || 1);
     const limit = Math.min(Math.max(parseInt(searchParams.get('limit') || (paged ? '25' : '50'), 10) || 50, 1), 200);
 
-    const and: Record<string, unknown>[] = [
-      { tenantId: tenantObjectId },
-      // "all" is active and archived; deleted documents are never listed.
-      { status: status === 'all' ? { $in: ['active', 'archived'] } : status === 'archived' ? 'archived' : 'active' },
-    ];
+    if ((patientId && !isValidId(patientId)) || (visitId && !isValidId(visitId))) return NextResponse.json({ success: true, data: [], total: 0 });
+    const filters: DocumentFilters = {
+      status: status === 'all' ? 'all' : status === 'archived' ? 'archived' : 'active',
+      patientId: patientId || undefined,
+      visitId: visitId || undefined,
+      category: category && (DOCUMENT_CATEGORIES as readonly string[]).includes(category) ? category : undefined,
+      documentType: documentType ? String(documentType).slice(0, 20) : undefined,
+      unfiled: searchParams.get('filed') === 'none',
+      confidential: searchParams.get('confidential') === '1',
+      expiringBy: searchParams.get('expiring') === '1' ? new Date(Date.now() + EXPIRING_DAYS * 86400000) : undefined,
+      search: searchParams.get('search')?.trim().slice(0, 100),
+    };
 
-    if (patientId) {
-      if (!isValidId(patientId)) return NextResponse.json({ success: true, data: [], total: 0 });
-      and.push({ patient: new Types.ObjectId(patientId) });
-    }
-    if (category && (DOCUMENT_CATEGORIES as readonly string[]).includes(category)) and.push({ category });
-    if (documentType) and.push({ documentType: String(documentType).slice(0, 20) });
-    if (visitId) {
-      if (!isValidId(visitId)) return NextResponse.json({ success: true, data: [], total: 0 });
-      and.push({ visit: new Types.ObjectId(visitId) });
-    }
-    // Not filed to any patient yet.
-    if (searchParams.get('filed') === 'none') and.push({ $or: [{ patient: { $exists: false } }, { patient: null }] });
-    if (searchParams.get('confidential') === '1') and.push({ isConfidential: true });
-    // Expired, or expiring within the window (certificates count by their "valid until").
-    if (searchParams.get('expiring') === '1') {
-      const horizon = new Date(Date.now() + EXPIRING_DAYS * 86400000);
-      and.push({ $or: [{ expiryDate: { $lte: horizon } }, { expiryDate: { $exists: false }, 'medicalCertificate.validUntil': { $lte: horizon } }] });
-    }
-    // Partial words match (the text index only matched whole words), and patients by name.
-    if (search) {
-      const rx = new RegExp(escapeRegex(search), 'i');
-      const words = search.split(/\s+/).filter(Boolean).map((w) => new RegExp(escapeRegex(w), 'i'));
-      const patients = await Patient.find({ tenantIds: tenantObjectId, $and: words.map((w) => ({ $or: [{ firstName: w }, { lastName: w }, { patientCode: w }] })) })
-        .select('_id')
-        .limit(200)
-        .lean();
-      and.push({
-        $or: [{ title: rx }, { documentCode: rx }, { originalFilename: rx }, { tags: rx }, ...(patients.length ? [{ patient: { $in: patients.map((p) => p._id) } }] : [])],
-      });
-    }
-    const query = { $and: and };
-
-    const [documents, total] = await Promise.all([
-      Document.find(query)
-        // List fields only: never the file itself (inline files are whole data URLs) or OCR text.
-        .select('-ocrText -url -metadata')
-        .populate({ path: 'patient', select: 'firstName lastName patientCode', match: { tenantIds: tenantObjectId } })
-        .populate('uploadedBy', 'name')
-        .populate({ path: 'visit', select: 'visitCode date', match: { tenantId: tenantObjectId } })
-        .sort({ uploadDate: -1, _id: -1 })
-        .skip(paged ? (page - 1) * limit : 0)
-        .limit(limit)
-        .lean(),
-      Document.countDocuments(query),
-    ]);
+    const { rows: documents, total } = await listDocuments(tenantId, filters, { offset: paged ? (page - 1) * limit : 0, limit });
 
     return NextResponse.json({
       success: true,
-      data: documents.map((d: any) => withStreamUrls(d)),
+      data: documents.map((d) => withStreamUrls(d)),
       total,
       ...(paged ? { pagination: { page, limit, total, pages: Math.max(1, Math.ceil(total / limit)) } } : {}),
     });
@@ -121,7 +78,7 @@ export async function GET(request: NextRequest) {
 function parseJsonField<T extends z.ZodType>(raw: FormDataEntryValue | null, schema: T): z.infer<T> | null | 'invalid' {
   if (typeof raw !== 'string' || !raw) return null;
   try {
-    const result = schema.safeParse(JSON.parse(raw));
+    const result = schema.safeParse(stripNul(JSON.parse(raw)));
     return result.success ? result.data : 'invalid';
   } catch {
     return 'invalid';
@@ -131,7 +88,7 @@ function parseJsonField<T extends z.ZodType>(raw: FormDataEntryValue | null, sch
 export async function POST(request: NextRequest) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'documents', 'write');
   if (permissionCheck) {
@@ -139,7 +96,6 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
     const formData = await request.formData();
     const str = (key: string, max = 500) => {
       const v = formData.get(key);
@@ -178,7 +134,7 @@ export async function POST(request: NextRequest) {
     }
 
     if (patientId) {
-      if (!isValidId(patientId) || !(await Patient.exists({ _id: patientId, tenantIds: tenantObjectId }))) {
+      if (!isValidId(patientId) || !(await clinicPatientExists(tenantId, patientId))) {
         return NextResponse.json(
           { success: false, error: 'Invalid patient selected. Please select a patient from this clinic.' },
           { status: 400 }
@@ -187,7 +143,7 @@ export async function POST(request: NextRequest) {
     }
     if (visitId) {
       // The visit must be this clinic's, and the chosen patient's.
-      if (!isValidId(visitId) || !(await Visit.exists({ _id: visitId, tenantId: tenantObjectId, ...(patientId ? { patient: patientId } : {}) }))) {
+      if (!isValidId(visitId) || !(await visitExists(tenantId, visitId, patientId ? { patientId: String(patientId) } : {}))) {
         return NextResponse.json({ success: false, error: 'That visit isn’t one of this patient’s visits.' }, { status: 400 });
       }
     }
@@ -239,18 +195,12 @@ export async function POST(request: NextRequest) {
       fileUrl = `data:${check.contentType};base64,${check.buffer.toString('base64')}`;
     }
 
-    const seq = await nextSequence(
-      tenantObjectId,
-      'document',
-      maxCodeSeed(Document, 'documentCode', { tenantId: tenantObjectId, documentCode: { $regex: /^DOC-\d{1,9}$/ } })
-    );
-
-    const documentData: any = {
-      tenantId: tenantObjectId,
-      documentCode: formatCode('DOC', seq),
+    const certificate = finalCategory === 'medical_certificate' && medicalCertificateData && medicalCertificateData !== 'invalid' ? medicalCertificateData : null;
+    const toDate = (v: unknown) => (v ? new Date(v as string) : null);
+    const values: NewDocument = {
       title: title || check.filename,
-      description,
-      category: finalCategory,
+      description: description ?? null,
+      category: finalCategory as NewDocument['category'],
       documentType,
       filename: check.filename,
       originalFilename: check.filename,
@@ -258,30 +208,32 @@ export async function POST(request: NextRequest) {
       size: check.buffer.length,
       url: fileUrl,
       scanned,
-      uploadedBy: session.userId,
+      uploadedById: session.userId,
       uploadDate: new Date(),
       status: 'active',
       tags,
-      notes,
+      notes: notes ?? null,
       isConfidential,
-      metadata: cloudinaryMeta,
+      metadata: cloudinaryMeta ?? null,
+      expiryDate: expiryDate ?? null,
+      patientId: patientId ? patientId.toLowerCase() : null,
+      visitId: visitId ? visitId.toLowerCase() : null,
+      referral: finalCategory === 'referral' && referralData && referralData !== 'invalid' ? (referralData as NewDocument['referral']) : null,
+      imaging: finalCategory === 'imaging' && imagingData && imagingData !== 'invalid' ? (imagingData as NewDocument['imaging']) : null,
+      labResultMetadata: finalCategory === 'laboratory_result' && labResultData && labResultData !== 'invalid' ? (labResultData as NewDocument['labResultMetadata']) : null,
     };
-    if (expiryDate) documentData.expiryDate = expiryDate;
-
-    if (patientId) documentData.patient = new Types.ObjectId(patientId);
-    if (visitId) documentData.visit = new Types.ObjectId(visitId);
-
-    if (finalCategory === 'referral' && referralData) documentData.referral = referralData;
-    if (finalCategory === 'imaging' && imagingData) documentData.imaging = imagingData;
-    if (finalCategory === 'medical_certificate' && medicalCertificateData && medicalCertificateData !== 'invalid') {
-      // The model requires an issue date; one left blank is the day it was filed. Its "valid
-      // until" is the document's expiry, so the expiry alerts pick certificates up.
-      documentData.medicalCertificate = { ...medicalCertificateData, issueDate: medicalCertificateData.issueDate || new Date() };
-      if (medicalCertificateData.validUntil && !expiryDate) documentData.expiryDate = new Date(medicalCertificateData.validUntil);
+    if (certificate) {
+      // An issue date left blank is the day it was filed. Its "valid until" is the document's
+      // expiry, so the expiry alerts pick certificates up.
+      values.medicalCertificateIssueDate = toDate(certificate.issueDate) ?? new Date();
+      values.medicalCertificateValidUntil = toDate(certificate.validUntil);
+      values.medicalCertificatePurpose = certificate.purpose ?? null;
+      values.medicalCertificateRestrictions = certificate.restrictions ?? null;
+      if (certificate.validUntil && !expiryDate) values.expiryDate = new Date(certificate.validUntil);
     }
-    if (finalCategory === 'laboratory_result' && labResultData) documentData.labResultMetadata = labResultData;
 
-    const document = await Document.create(documentData);
+    const created = await createDocument(tenantId, values);
+    const document = { _id: created.id, documentCode: created.documentCode };
 
     after(() => createAuditLog({
       userId: session.userId,
@@ -296,24 +248,9 @@ export async function POST(request: NextRequest) {
       description: `Uploaded document ${document.documentCode}${isConfidential ? ' (staff only)' : ''}`,
     }));
 
-    await document.populate({ path: 'patient', select: 'firstName lastName patientCode', match: { tenantIds: tenantObjectId } });
-    await document.populate('uploadedBy', 'name');
-
-    return NextResponse.json({ success: true, data: withStreamUrls(document.toObject()) }, { status: 201 });
+    return NextResponse.json({ success: true, data: withStreamUrls(await documentAnswer(tenantId, created)) }, { status: 201 });
   } catch (error: any) {
     console.error('Error creating document:', error);
-    if (error.name === 'ValidationError' || error.name === 'CastError') {
-      return NextResponse.json(
-        { success: false, error: 'Invalid document data' },
-        { status: 400 }
-      );
-    }
-    if (error.code === 11000) {
-      return NextResponse.json(
-        { success: false, error: 'Document code already exists' },
-        { status: 409 }
-      );
-    }
     return NextResponse.json(
       { success: false, error: 'Failed to create document' },
       { status: 500 }

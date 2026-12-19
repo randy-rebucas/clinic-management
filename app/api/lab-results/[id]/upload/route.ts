@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import LabResult from '@/models/LabResult';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
+import { addLabAttachment, getLabRow, labAttachmentBytes, labDocs, populateLabs } from '@/lib/data/lab-results';
 import { validateUpload } from '@/lib/upload-validation';
 import { AttachmentStoreError, storeAttachment } from '@/lib/attachment-file';
 import { LAB_STAFF_TRANSITIONS, isLabRole } from '@/lib/lab-results';
@@ -13,13 +12,12 @@ export async function POST(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'lab-results', 'update');
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Lab result');
 
@@ -32,11 +30,11 @@ export async function POST(
       return NextResponse.json({ success: false, error: check.error }, { status: check.status });
     }
 
-    const labResult = await LabResult.findOne(tenantFilter(tenantId, { _id: id }));
-    if (!labResult) return notFound('Lab result');
+    const current = await getLabRow(tenantId, id);
+    if (!current) return notFound('Lab result');
 
     const labStaff = isLabRole(session.role);
-    if (labStaff && !LAB_STAFF_TRANSITIONS[labResult.status]) {
+    if (labStaff && !LAB_STAFF_TRANSITIONS[current.status]) {
       return NextResponse.json(
         { success: false, error: 'This result has been reviewed or cancelled; changes now go through the clinician' },
         { status: 403 }
@@ -59,41 +57,31 @@ export async function POST(
     const url = await storeAttachment(check, {
       tenantId,
       kind: 'lab-result',
-      parent: { model: LabResult, filter: tenantFilter(tenantId, { _id: id }) },
+      usedBytes: () => labAttachmentBytes(current.id),
     });
-    labResult.attachments.push({
-      filename: check.filename,
-      contentType: check.contentType,
-      size: check.buffer.length,
-      url,
-      uploadDate: new Date(),
-      notes: typeof notes === 'string' && notes ? notes.slice(0, 2000) : undefined,
-      uploadedBy: session.userId,
-    } as any);
-
     // Only a file sent as the result completes an open request; a request form or sample photo doesn't.
-    const completedNow = formData.get('complete') === '1' && (labResult.status === 'ordered' || labResult.status === 'in-progress');
-    if (completedNow) {
-      labResult.status = 'completed';
-      if (!labResult.resultDate) {
-        labResult.resultDate = new Date();
-      }
-      if (!labResult.performedBy) labResult.performedBy = session.userId as any;
-      // Completed by the lab: the patient is told after a clinician reviews it.
-      if (labStaff) labResult.awaitingReview = true;
-    }
+    const added = await addLabAttachment(
+      tenantId,
+      id,
+      {
+        filename: check.filename,
+        contentType: check.contentType,
+        size: check.buffer.length,
+        url,
+        notes: typeof notes === 'string' && notes ? notes.slice(0, 2000) : undefined,
+        uploadedById: session.userId,
+      },
+      formData.get('complete') === '1' ? { by: session.userId, labStaff } : null
+    );
+    if (!added) return notFound('Lab result');
+    const { row: saved, completedNow } = added;
 
-    await labResult.save();
-    await labResult.populate({ path: 'patient', select: 'firstName lastName patientCode email phone', match: { tenantIds: tenantObjectId } });
-    await labResult.populate({ path: 'visit', select: 'visitCode date', match: { tenantId: tenantObjectId } });
-    await labResult.populate('orderedBy', 'name email');
-
-    if (completedNow && labResult.awaitingReview) {
-      const held = { _id: labResult._id, orderedBy: labResult.orderedBy, request: labResult.request };
+    if (completedNow && saved.awaitingReview) {
+      const held = { _id: saved.id, orderedBy: saved.orderedById, request: { testType: saved.requestTestType ?? undefined } };
       after(async () => {
         try {
           const { notifyDoctorToReview } = await import('@/lib/automations/lab-notifications');
-          await notifyDoctorToReview(held, tenantObjectId);
+          await notifyDoctorToReview(held, tenantId);
         } catch (error) {
           console.error('Error asking for lab result review:', error);
         }
@@ -101,14 +89,14 @@ export async function POST(
     }
 
     // Same as completing it by hand: tell the patient and the ordering doctor.
-    if (completedNow && !labResult.awaitingReview && !labResult.notificationSent) {
-      const labResultId = labResult._id;
+    if (completedNow && !saved.awaitingReview && !saved.notificationSent) {
+      const labResultId = saved.id;
       after(async () => {
         try {
           const { sendLabResultNotification } = await import('@/lib/automations/lab-notifications');
           await sendLabResultNotification({
             labResultId,
-            tenantId: tenantObjectId,
+            tenantId,
             sendSMS: true,
             sendEmail: true,
             sendNotification: true,
@@ -120,8 +108,8 @@ export async function POST(
     }
 
     // File contents never go back in JSON; they open through ./files/[fileId].
-    const data = labResult.toObject();
-    data.attachments = (data.attachments ?? []).map(({ url: _stored, ...rest }: { url?: string }) => rest);
+    const [data] = await labDocs([saved], { attachments: true });
+    await populateLabs(tenantId, [data], {});
     return NextResponse.json({ success: true, data });
   } catch (error: any) {
     if (error instanceof AttachmentStoreError) {

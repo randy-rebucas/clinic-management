@@ -1,7 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import VoucherPurchase from '@/models/VoucherPurchase';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
 import { requirePlatformApi, isPlatformError } from '@/lib/platform-auth';
@@ -9,6 +7,7 @@ import { createAuditLog } from '@/lib/audit';
 import { decryptData } from '@/lib/encryption';
 import { formatActivationCode } from '@/lib/emcr/activation';
 import { checkPendingPayment, emailVoucherCode } from '@/lib/emcr/voucher-purchase';
+import { getVoucherPurchase, setVoucherEmail } from '@/lib/data/voucher-purchases';
 
 /**
  * GET /api/platform/vouchers/online/[id]: the purchase's code in clear (paid purchases only).
@@ -20,8 +19,7 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   const { id } = await params;
   if (!isValidId(id)) return notFound('Purchase');
 
-  await connectDB();
-  const purchase = await VoucherPurchase.findById(id).select('+codeEncrypted status email').lean<any>();
+  const purchase = await getVoucherPurchase(id);
   if (!purchase) return notFound('Purchase');
   if (purchase.status !== 'paid') {
     return NextResponse.json({ success: false, error: 'This checkout isn’t paid, so it has no working code.' }, { status: 409 });
@@ -31,7 +29,7 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
     userRole: 'platform-admin',
     action: 'read',
     resource: 'settings',
-    resourceId: purchase._id,
+    resourceId: purchase.id,
     description: `Viewed the code of online eMCR voucher ${id} (${purchase.email})`,
     metadata: { platform: true, emcrVoucherPurchase: id },
   });
@@ -59,8 +57,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (isValidationError(parsed)) return parsed;
   const body = parsed.data;
 
-  await connectDB();
-  const purchase = await VoucherPurchase.findById(id).select('+codeEncrypted').lean<any>();
+  const purchase = await getVoucherPurchase(id);
   if (!purchase) return notFound('Purchase');
 
   if (body.action === 'check') {
@@ -70,7 +67,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       userRole: 'platform-admin',
       action: 'update',
       resource: 'settings',
-      resourceId: purchase._id,
+      resourceId: purchase.id,
       description: `Checked PayMongo for online eMCR voucher ${id}: ${r.state}`,
       metadata: { platform: true, emcrVoucherPurchase: id },
     });
@@ -84,15 +81,15 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     return NextResponse.json({ success: false, error: 'This checkout isn’t paid, so there is no code to send.' }, { status: 409 });
   }
   const to = body.email ?? purchase.email;
-  const sent = await emailVoucherCode(purchase._id, to, decryptData(purchase.codeEncrypted), purchase.token);
+  const sent = await emailVoucherCode(purchase.id, to, decryptData(purchase.codeEncrypted), purchase.token);
   if (!sent) return NextResponse.json({ success: false, error: 'The email couldn’t be sent. Check the email settings, or read the code to the patient.' }, { status: 502 });
-  if (to !== purchase.email) await VoucherPurchase.updateOne({ _id: purchase._id }, { $set: { email: to } });
+  if (to !== purchase.email) await setVoucherEmail(purchase.id, to);
   await createAuditLog({
     userEmail: admin.email,
     userRole: 'platform-admin',
     action: 'update',
     resource: 'settings',
-    resourceId: purchase._id,
+    resourceId: purchase.id,
     description: `Resent the code of online eMCR voucher ${id} to ${to}${to !== purchase.email ? ` (was ${purchase.email})` : ''}`,
     metadata: { platform: true, emcrVoucherPurchase: id },
   });

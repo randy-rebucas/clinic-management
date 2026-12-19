@@ -15,7 +15,7 @@ import { isCloudinaryConfigured, uploadToCloudinary, fetchCloudinaryAsset, parse
 import { storeAttachment, attachmentResponse, AttachmentStoreError, INLINE_BUDGET_BYTES } from '@/lib/attachment-file';
 
 const file = { buffer: Buffer.from('%PDF-1.4 hello'), contentType: 'application/pdf', filename: 'cbc.pdf' };
-const parent = (bytes: number) => ({ model: { aggregate: vi.fn().mockResolvedValue([{ bytes }]) } as any, filter: { _id: 'x' } });
+const usedBytes = (bytes: number) => async () => bytes;
 
 describe('storeAttachment', () => {
   beforeEach(() => vi.clearAllMocks());
@@ -23,19 +23,19 @@ describe('storeAttachment', () => {
   it('stores on Cloudinary as an authenticated asset when configured', async () => {
     vi.mocked(isCloudinaryConfigured).mockReturnValue(true);
     vi.mocked(uploadToCloudinary).mockResolvedValue({ success: true, data: { secure_url: 'https://res.cloudinary.com/c/raw/authenticated/v1/a' } as any });
-    const url = await storeAttachment(file, { tenantId: 't1', kind: 'visit', parent: parent(0) });
+    const url = await storeAttachment(file, { tenantId: 't1', kind: 'visit', usedBytes: usedBytes(0) });
     expect(url).toMatch(/^https:\/\/res\.cloudinary\.com/);
     expect(vi.mocked(uploadToCloudinary).mock.calls[0][1]).toMatchObject({ deliveryType: 'authenticated', folder: 'myclinicsoft/sunrise-clinic/visit-files', tags: ['tenant_t1'], resourceType: 'raw' });
   });
 
   it('falls back to inline while the record has room', async () => {
     vi.mocked(isCloudinaryConfigured).mockReturnValue(false);
-    expect(await storeAttachment(file, { tenantId: 't1', kind: 'patient', parent: parent(0) })).toMatch(/^data:application\/pdf;base64,/);
+    expect(await storeAttachment(file, { tenantId: 't1', kind: 'patient', usedBytes: usedBytes(0) })).toMatch(/^data:application\/pdf;base64,/);
   });
 
   it('refuses inline storage that would overfill the record', async () => {
     vi.mocked(isCloudinaryConfigured).mockReturnValue(false);
-    await expect(storeAttachment(file, { tenantId: 't1', kind: 'patient', parent: parent(INLINE_BUDGET_BYTES) })).rejects.toBeInstanceOf(AttachmentStoreError);
+    await expect(storeAttachment(file, { tenantId: 't1', kind: 'patient', usedBytes: usedBytes(INLINE_BUDGET_BYTES) })).rejects.toBeInstanceOf(AttachmentStoreError);
   });
 });
 

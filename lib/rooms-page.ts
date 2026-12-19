@@ -1,10 +1,8 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Room from '@/models/Room';
-import Queue from '@/models/Queue';
-import Appointment from '@/models/Appointment';
-import '@/models/Doctor';
+import { liveRoomEntries, queueCountsByRoom } from '@/lib/data/queue';
+import { roomBookingCounts } from '@/lib/data/appointments';
+import { listRooms } from '@/lib/data/rooms';
+import { isHexId } from '@/lib/db/ids';
 import { getPermissionChecker } from '@/app/lib/auth-helpers';
 import { getSettings } from '@/lib/settings';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
@@ -28,66 +26,26 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 type Session = { userId: string; tenantId?: string; role: string; roleId?: string };
 
-interface LeanRoom {
-  _id: Types.ObjectId;
-  name: string;
-  roomNumber?: string;
-  building?: string;
-  floor?: number;
-  roomType?: string;
-  capacity?: number;
-  equipment?: string[];
-  amenities?: string[];
-  status?: string;
-  notes?: string;
-  createdAt: Date;
-}
-
 /**
  * Everything /admin/rooms shows: every room, who is in each one now (from the queue), how often
  * bookings name it (the booking's room is free text, matched by name or number), consultations
  * finished in it, and the room names typed on bookings that match nothing on the list.
  */
 export async function loadRoomsPage(session: Session): Promise<RoomsPageData> {
-  if (!session.tenantId || !Types.ObjectId.isValid(session.tenantId)) throw new Error('No clinic on this session');
-  const tenantId = new Types.ObjectId(session.tenantId);
-  await connectDB();
+  if (!session.tenantId || !isHexId(session.tenantId)) throw new Error('No clinic on this session');
+  const tenantId = session.tenantId;
 
   const now = new Date();
-  const [check, settings, tz] = await Promise.all([getPermissionChecker(session), getSettings(String(tenantId)), getTenantTimezone(tenantId)]);
+  const [check, settings, tz] = await Promise.all([getPermissionChecker(session), getSettings(tenantId), getTenantTimezone(tenantId)]);
   const today = dayRangeInTz(now, tz);
   const since = new Date(today.start.getTime() - ROOM_USAGE_DAYS * DAY_MS);
 
   const [rooms, live, finished, history, bookings] = await Promise.all([
-    Room.find({ tenantId })
-      .select('name roomNumber building floor roomType capacity equipment amenities status notes createdAt')
-      .sort({ name: 1 })
-      .limit(MAX_ROOMS)
-      .lean<LeanRoom[]>(),
-    Queue.find({ tenantId, room: { $ne: null }, status: { $in: ['in-progress', 'waiting'] } })
-      .select('room status queueNumber startedAt doctor')
-      .populate({ path: 'doctor', select: 'firstName lastName', match: { tenantId } })
-      .lean<{ room: Types.ObjectId; status: string; queueNumber: string; startedAt?: Date; doctor?: { firstName?: string; lastName?: string } | null }[]>(),
-    Queue.aggregate<{ _id: Types.ObjectId; n: number }>([
-      { $match: { tenantId, room: { $ne: null }, status: 'completed', completedAt: { $gte: since } } },
-      { $group: { _id: '$room', n: { $sum: 1 } } },
-    ]),
-    Queue.aggregate<{ _id: Types.ObjectId; n: number }>([
-      { $match: { tenantId, room: { $ne: null } } },
-      { $group: { _id: '$room', n: { $sum: 1 } } },
-    ]),
-    Appointment.aggregate<{ _id: string; label: string; past: number; today: number; ahead: number }>([
-      { $match: { tenantId, appointmentDate: { $gte: since }, status: { $ne: 'cancelled' }, room: { $type: 'string', $nin: ['', null] } } },
-      {
-        $group: {
-          _id: { $toLower: { $trim: { input: '$room' } } },
-          label: { $first: { $trim: { input: '$room' } } },
-          past: { $sum: { $cond: [{ $lt: ['$appointmentDate', today.start] }, 1, 0] } },
-          today: { $sum: { $cond: [{ $and: [{ $gte: ['$appointmentDate', today.start] }, { $lte: ['$appointmentDate', today.end] }] }, 1, 0] } },
-          ahead: { $sum: { $cond: [{ $gt: ['$appointmentDate', today.end] }, 1, 0] } },
-        },
-      },
-    ]),
+    listRooms(tenantId, { limit: MAX_ROOMS }),
+    liveRoomEntries(tenantId),
+    queueCountsByRoom(tenantId, since),
+    queueCountsByRoom(tenantId),
+    roomBookingCounts(tenantId, since, today),
   ]);
 
   const doctorName = (d?: { firstName?: string; lastName?: string } | null) => {
@@ -102,13 +60,13 @@ export async function loadRoomsPage(session: Session): Promise<RoomsPageData> {
       inUse.set(id, [...(inUse.get(id) ?? []), { queueNumber: q.queueNumber, doctor: doctorName(q.doctor), since: q.startedAt ? formatInTz(q.startedAt, 'h:mm a', tz) : null }]);
     } else waiting.set(id, (waiting.get(id) ?? 0) + 1);
   }
-  const consults = new Map(finished.map((f) => [String(f._id), f.n]));
-  const used = new Map(history.map((h) => [String(h._id), h.n]));
+  const consults = new Map(finished.map((f) => [f.room, f.n]));
+  const used = new Map(history.map((h) => [h.room, h.n]));
 
   // Bookings write the room as text; collapse spacing so "Room  101" and "room 101" meet.
   const booked = new Map<string, { label: string; past: number; today: number; ahead: number }>();
   for (const b of bookings) {
-    const key = roomKey(b._id);
+    const key = roomKey(b.key);
     const cur = booked.get(key);
     booked.set(key, cur ? { ...cur, past: cur.past + b.past, today: cur.today + b.today, ahead: cur.ahead + b.ahead } : { label: b.label, past: b.past, today: b.today, ahead: b.ahead });
   }
@@ -125,7 +83,7 @@ export async function loadRoomsPage(session: Session): Promise<RoomsPageData> {
       counts.today += b.today;
       counts.ahead += b.ahead;
     }
-    const id = String(r._id);
+    const id = r.id;
     return {
       _id: id,
       name: r.name,

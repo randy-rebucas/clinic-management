@@ -1,6 +1,4 @@
 import 'server-only';
-import '@/models/Specialization';
-import '@/models/Appointment';
 import { directionOf } from '@/lib/referrals';
 import { referralLetterUnavailable } from '@/lib/referral-letter';
 import { doctorSummary } from '../../../_lib/doctor-summary';
@@ -12,28 +10,12 @@ import { doctorSummary } from '../../../_lib/doctor-summary';
  * a whitelist, so a field added to the model later stays staff-only until it is listed here.
  *
  * Patient-to-patient referrals ("a friend referred you") are a marketing record, not a medical
- * one, and name another patient, so they are never listed.
+ * one, and name another patient, so they are never listed (lib/data/patient-app-records.ts). The
+ * doctors come populated with their specialization; the appointment only when it is this person's.
  */
 export const PATIENT_REFERRAL_SELECT =
   'tenantId referralCode type status urgency specialty reason referringDoctor referringClinic referringContact.name ' +
   'receivingDoctor receivingClinic referredDate acceptedDate completedDate declinedDate followUpDate appointment patient createdAt';
-
-export const PATIENT_REFERRAL_FILTER = { type: { $ne: 'patient_to_patient' } } as const;
-
-const DOCTOR_SELECT = 'firstName lastName title specializationId';
-
-/** Populates for the patient view. The appointment only resolves when it is this person's. */
-export function patientReferralPopulates(patientIds: unknown[]) {
-  return [
-    { path: 'referringDoctor', select: DOCTOR_SELECT, populate: { path: 'specializationId', select: 'name' } },
-    { path: 'receivingDoctor', select: DOCTOR_SELECT, populate: { path: 'specializationId', select: 'name' } },
-    {
-      path: 'appointment',
-      select: 'appointmentCode appointmentDate appointmentTime scheduledAt status modality',
-      match: { patient: { $in: patientIds } },
-    },
-  ];
-}
 
 type Lean = Record<string, any>;
 

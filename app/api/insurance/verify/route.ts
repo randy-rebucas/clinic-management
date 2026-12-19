@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { clinicPatientExists, clinicPatientIdsAmong } from '@/lib/data/patients';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 import { verifyInsurance, batchVerifyInsurance } from '@/lib/automations/insurance-verification';
 
@@ -36,14 +35,9 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
     if (patientIds) {
-      const uniqueIds = [...new Set(patientIds)];
-      const owned = await Patient.find(patientTenantFilter(ctx.tenantId, { _id: { $in: uniqueIds } }))
-        .select('_id')
-        .lean<{ _id: unknown }[]>();
-      const ownedIds = new Set(owned.map((p) => String(p._id)));
+      const uniqueIds = [...new Set(patientIds.map((id) => id.toLowerCase()))];
+      const ownedIds = await clinicPatientIdsAmong(ctx.tenantId, uniqueIds);
       if (ownedIds.size !== uniqueIds.length) {
         return NextResponse.json(
           { success: false, error: 'One or more patients not found' },
@@ -58,8 +52,7 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    const patient = await Patient.findOne(patientTenantFilter(ctx.tenantId, { _id: patientId })).select('_id').lean();
-    if (!patient) {
+    if (!(await clinicPatientExists(ctx.tenantId, patientId!))) {
       return NextResponse.json(
         { success: false, error: 'Patient not found' },
         { status: 404 }

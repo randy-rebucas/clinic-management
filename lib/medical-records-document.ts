@@ -3,7 +3,7 @@ import type { IssuedSeal } from '@/lib/document-seal';
 import { escapeHtml as e, protectionHead, sealedDocumentParts, watermarkOverlay } from '@/lib/document-protection';
 import { RECORDS_SECTION_LIMIT, type MedicalRecords } from '@/lib/medical-records';
 import { PURPOSE_LABELS } from '@/lib/document-requests';
-import type { DocumentRequestPurpose } from '@/models/DocumentRequest';
+import type { DocumentRequestPurpose } from '@/lib/domain/DocumentRequest';
 
 /**
  * The copy of a patient's medical records a clinic releases on request (staff preview:

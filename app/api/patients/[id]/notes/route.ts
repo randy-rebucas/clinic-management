@@ -1,12 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import PatientNote from '@/models/PatientNote';
-import Patient from '@/models/Patient';
+import { createPatientNote, listPatientNotes } from '@/lib/data/patient-notes';
+import { patientContacts } from '@/lib/data/patients';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, patientTenantFilter, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
-import { Types } from 'mongoose';
 import { logPatientChange } from '../../_lib/patient-audit';
 
 /**
@@ -27,14 +25,14 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
-    const { id } = await params;
+    const { id: rawId } = await params;
 
-    if (!isValidId(id)) {
+    if (!isValidId(rawId)) {
       return NextResponse.json({ success: false, error: 'Invalid patient ID' }, { status: 400 });
     }
+    const id = rawId.toLowerCase();
 
-    const patient = await Patient.exists(patientTenantFilter(tenantId, { _id: id }));
+    const [patient] = await patientContacts([id], { tenantId });
     if (!patient) {
       return NextResponse.json({ success: false, error: 'Patient not found' }, { status: 404 });
     }
@@ -43,22 +41,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const skip = Math.max(parseInt(request.nextUrl.searchParams.get('skip') ?? '0') || 0, 0);
     const visibility = request.nextUrl.searchParams.get('visibility');
 
-    const query: any = tenantFilter(tenantId, { patient: new Types.ObjectId(id) });
-
     // Private notes are visible to their author only.
-    const ownPrivate = { visibility: 'private', 'author.userId': new Types.ObjectId(session.userId) };
-    if (visibility === 'private') {
-      Object.assign(query, ownPrivate);
-    } else if (visibility === 'internal' || visibility === 'shared') {
-      query.visibility = visibility;
-    } else {
-      query.$or = [{ visibility: { $in: ['internal', 'shared'] } }, ownPrivate];
-    }
-
-    const [notes, total] = await Promise.all([
-      PatientNote.find(query).sort({ createdAt: -1 }).limit(limit).skip(skip).lean(),
-      PatientNote.countDocuments(query),
-    ]);
+    const { notes, total } = await listPatientNotes({ tenantId, patientId: id, readerId: session.userId, visibility, limit, skip });
 
     return NextResponse.json({
       success: true,
@@ -90,40 +74,36 @@ const createNoteSchema = z.object({
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'patients', 'write');
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
-    const { id } = await params;
+    const { id: rawId } = await params;
 
-    if (!isValidId(id)) {
+    if (!isValidId(rawId)) {
       return NextResponse.json({ success: false, error: 'Invalid patient ID' }, { status: 400 });
     }
+    const id = rawId.toLowerCase();
 
     const parsed = await parseBody(request, createNoteSchema);
     if (isValidationError(parsed)) return parsed;
     const { content, visibility, priority, tags } = parsed.data;
 
-    const patient = await Patient.exists(patientTenantFilter(tenantId, { _id: id }));
+    const [patient] = await patientContacts([id], { tenantId });
     if (!patient) {
       return NextResponse.json({ success: false, error: 'Patient not found' }, { status: 404 });
     }
 
-    const note = await PatientNote.create({
-      patient: new Types.ObjectId(id),
-      author: {
-        userId: new Types.ObjectId(session.userId),
-        name: session.name || session.email,
-        role: session.role,
-      },
+    const note = await createPatientNote({
+      tenantId,
+      patientId: id,
+      author: { userId: session.userId, name: String(session.name || session.email), role: String(session.role) },
       content,
       visibility,
       priority,
       tags: tags.filter((t) => t.length > 0),
-      tenantId: tenantObjectId,
     });
 
     // The note's text stays on the note; the log says that one was written, and how it's shared.

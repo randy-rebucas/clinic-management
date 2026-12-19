@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import ApiKey, { API_SCOPES } from '@/models/ApiKey';
+import { API_SCOPES } from '@/lib/domain/ApiKey';
+import { countActiveApiKeys, createApiKey } from '@/lib/data/developer';
 import { isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { requireDeveloperAdmin } from '@/lib/api/developer-session';
@@ -22,21 +22,20 @@ export async function POST(request: NextRequest) {
   const parsed = await parseBody(request, CreateSchema);
   if (isValidationError(parsed)) return parsed;
 
-  await connectDB();
-  const active = await ApiKey.countDocuments({ tenantId: ctx.tenantObjectId, revokedAt: null });
+  const active = await countActiveApiKeys(ctx.tenantId);
   if (active >= MAX_ACTIVE_KEYS) {
     return NextResponse.json({ success: false, error: `A clinic can have ${MAX_ACTIVE_KEYS} active keys. Revoke one first.` }, { status: 409 });
   }
 
   const { key, keyId, secretHash, preview } = generateApiKey();
-  const doc = await ApiKey.create({
-    tenantId: ctx.tenantObjectId,
+  const doc = await createApiKey({
+    tenantId: ctx.tenantId,
     name: parsed.data.name,
     keyId,
     secretHash,
     preview,
     scopes: [...new Set(parsed.data.scopes)],
-    createdBy: ctx.session.userId,
+    createdById: ctx.session.userId,
     createdByEmail: ctx.session.email,
   });
 
@@ -47,9 +46,9 @@ export async function POST(request: NextRequest) {
     tenantId: ctx.tenantId,
     action: 'create',
     resource: 'settings',
-    resourceId: String(doc._id),
+    resourceId: doc.id,
     description: `Created API key "${parsed.data.name}" (${preview}) with ${doc.scopes.join(', ')}`,
   });
 
-  return NextResponse.json({ success: true, data: { id: String(doc._id), key, preview, name: doc.name, scopes: doc.scopes } }, { status: 201 });
+  return NextResponse.json({ success: true, data: { id: doc.id, key, preview, name: doc.name, scopes: doc.scopes } }, { status: 201 });
 }

@@ -1,11 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Membership from '@/models/Membership';
+import { recordPoints } from '@/lib/data/memberships';
 import { getPermissionChecker, refuseAccess } from '@/app/lib/auth-helpers';
 import { createAuditLog } from '@/lib/audit';
-import { requireTenantSession, isTenantSessionError, tenantFilter, isValidId, notFound } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 import { membershipPermissions } from '@/lib/membership-access';
 
@@ -57,55 +55,25 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   }
 
   try {
-    await connectDB();
-
     const amount = Math.abs(points);
-    let balanceChange: number;
-    const inc: Record<string, number> = {};
-    if (transactionType === 'earn') {
-      balanceChange = amount;
-      inc.totalPointsEarned = amount;
-    } else if (transactionType === 'redeem') {
-      balanceChange = -amount;
-      inc.totalPointsRedeemed = amount;
-    } else {
-      balanceChange = points;
-    }
-    inc.points = balanceChange;
+    // The balance moves by this; a correction carries its own sign.
+    const balanceChange = transactionType === 'earn' ? amount : transactionType === 'redeem' ? -amount : points;
 
-    const now = new Date();
-    const filter: Record<string, unknown> = tenantFilter(ctx.tenantId, { _id: id });
-    if (transactionType !== 'adjustment') {
-      filter.status = 'active';
-      filter.$or = [{ expiryDate: null }, { expiryDate: { $gte: now } }];
-    }
-    // Guard decrements in the filter so concurrent redemptions can't take the balance negative.
-    if (balanceChange < 0) {
-      filter.points = { $gte: -balanceChange };
-    }
-
-    const membership = await Membership.findOneAndUpdate(
-      filter,
-      {
-        $inc: inc,
-        $push: {
-          transactions: {
-            type: transactionType,
-            points: transactionType === 'adjustment' ? points : amount,
-            description,
-            relatedEntity: relatedEntity || undefined,
-            performedBy: new Types.ObjectId(ctx.session.userId),
-            createdAt: now,
-          },
-        },
-      },
-      { new: true, runValidators: true }
-    );
-
-    if (!membership) {
-      const current = await Membership.findOne(tenantFilter(ctx.tenantId, { _id: id })).select('status expiryDate points').lean<{ status: string; expiryDate?: Date; points: number }>();
-      if (!current) return notFound('Membership');
-      if (transactionType !== 'adjustment' && (current.status !== 'active' || (current.expiryDate && current.expiryDate < now))) {
+    const saved = await recordPoints(ctx.tenantId, id, {
+      type: transactionType,
+      entryPoints: transactionType === 'adjustment' ? points : amount,
+      balanceChange,
+      earned: transactionType === 'earn' ? amount : 0,
+      redeemed: transactionType === 'redeem' ? amount : 0,
+      description,
+      relatedEntity: relatedEntity || undefined,
+      performedById: ctx.session.userId,
+      inDateOnly: transactionType !== 'adjustment',
+    });
+    if (saved === 'not-found') return notFound('Membership');
+    if ('refused' in saved) {
+      const current = saved.current;
+      if (saved.refused === 'not-in-date') {
         const why = current.status === 'active' ? 'expired' : current.status;
         return NextResponse.json({ success: false, error: `The membership is ${why}, so points can't be earned or used. Renew or reactivate it first.` }, { status: 409 });
       }
@@ -114,6 +82,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         { status: 400 }
       );
     }
+    const membership = { _id: saved.id, patient: saved.patientId, membershipNumber: saved.membershipNumber, points: saved.points, totalPointsEarned: saved.totalPointsEarned, totalPointsRedeemed: saved.totalPointsRedeemed };
 
     await createAuditLog({
       userId: ctx.session.userId,

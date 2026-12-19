@@ -1,16 +1,5 @@
 import 'server-only';
-import type { Model } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
-import Role from '@/models/Role';
-import Tenant from '@/models/Tenant';
-import Admin from '@/models/Admin';
-import Doctor from '@/models/Doctor';
-import Nurse from '@/models/Nurse';
-import Receptionist from '@/models/Receptionist';
-import Accountant from '@/models/Accountant';
-import MedicalTechnologist from '@/models/MedicalTechnologist';
-import AuditLog from '@/models/AuditLog';
+import { getOwnProfile, listOwnSignInActivity, loadAccountRow, OWN_PROFILE_FIELDS } from '@/lib/data/account';
 import { createSession, revokeUserSessions, type SessionPayload } from '@/app/lib/dal';
 
 /**
@@ -19,18 +8,13 @@ import { createSession, revokeUserSessions, type SessionPayload } from '@/app/li
  * when there is one; User.name is kept in step with it.
  */
 
-export const PROFILE_FIELDS = ['adminProfile', 'doctorProfile', 'nurseProfile', 'receptionistProfile', 'accountantProfile', 'medicalTechnologistProfile'] as const;
-export type ProfileField = (typeof PROFILE_FIELDS)[number];
+export const PROFILE_FIELDS = OWN_PROFILE_FIELDS;
+export type ProfileField = (typeof OWN_PROFILE_FIELDS)[number];
 
-// Every staff profile model requires a phone except Admin.
-const PROFILE_MODELS: Record<ProfileField, { model: Model<any>; phoneRequired: boolean }> = {
-  adminProfile: { model: Admin, phoneRequired: false },
-  doctorProfile: { model: Doctor, phoneRequired: true },
-  nurseProfile: { model: Nurse, phoneRequired: true },
-  receptionistProfile: { model: Receptionist, phoneRequired: true },
-  accountantProfile: { model: Accountant, phoneRequired: true },
-  medicalTechnologistProfile: { model: MedicalTechnologist, phoneRequired: true },
-};
+/** Every staff profile requires a phone except Admin. */
+export function profilePhoneRequired(field: ProfileField): boolean {
+  return field !== 'adminProfile';
+}
 
 export interface AccountProfile {
   field: ProfileField;
@@ -64,72 +48,45 @@ export interface Account {
   doctorId: string | null;
 }
 
-type UserRow = {
-  _id: { toString(): string };
-  name: string;
-  email: string;
-  tenantId?: { toString(): string };
-  role?: { name?: string; displayName?: string } | null;
-  totpEnabled?: boolean;
-  createdAt?: Date;
-} & Partial<Record<ProfileField, { toString(): string } | null>>;
-
 export function profileFieldOf(user: object): ProfileField | null {
   return PROFILE_FIELDS.find((field) => !!(user as Record<string, unknown>)[field]) ?? null;
 }
 
-export function profileModel(field: ProfileField) {
-  return PROFILE_MODELS[field];
-}
-
-function roleLabel(role: UserRow['role']): string {
+function roleLabel(role: { name?: string; displayName?: string } | null): string {
   if (role?.displayName) return role.displayName;
   const name = role?.name ?? 'staff';
   return name.split('-').map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
 }
 
 export async function loadAccount(userId: string): Promise<Account | null> {
-  await connectDB();
-  void Role; // registered for populate
-  const user = await User.findById(userId)
-    .select(`name email tenantId role totpEnabled createdAt ${PROFILE_FIELDS.join(' ')}`)
-    .populate('role', 'name displayName')
-    .lean<UserRow | null>();
+  const user = await loadAccountRow(userId);
   if (!user) return null;
 
   const field = profileFieldOf(user);
   let profile: AccountProfile | null = null;
   if (field) {
-    const { model, phoneRequired } = PROFILE_MODELS[field];
-    const doc = await model
-      .findById(user[field])
-      .select('firstName lastName phone title')
-      .lean<{ _id: { toString(): string }; firstName?: string; lastName?: string; phone?: string; title?: string } | null>();
+    const doc = await getOwnProfile(field, user[field]!);
     if (doc) {
       profile = {
         field,
-        id: doc._id.toString(),
+        id: doc.id,
         firstName: doc.firstName ?? '',
         lastName: doc.lastName ?? '',
         phone: doc.phone ?? '',
         title: doc.title ?? '',
-        phoneRequired,
+        phoneRequired: profilePhoneRequired(field),
       };
     }
   }
 
-  const tenant = user.tenantId
-    ? await Tenant.findById(user.tenantId).select('name displayName').lean<{ name?: string; displayName?: string } | null>()
-    : null;
-
   return {
-    id: user._id.toString(),
+    id: user.id,
     name: user.name,
     email: user.email,
-    roleName: user.role?.name ?? 'staff',
-    roleLabel: roleLabel(user.role),
-    clinicName: tenant?.displayName || tenant?.name || null,
-    createdAt: user.createdAt ? new Date(user.createdAt).toISOString() : null,
+    roleName: user.roleName ?? 'staff',
+    roleLabel: roleLabel({ name: user.roleName, displayName: user.roleDisplayName }),
+    clinicName: user.clinicDisplayName || user.clinicName || null,
+    createdAt: user.createdAt ? user.createdAt.toISOString() : null,
     totpEnabled: !!user.totpEnabled,
     profile,
     doctorId: field === 'doctorProfile' && profile ? profile.id : null,
@@ -147,16 +104,11 @@ export async function signOutOtherSessions(session: SessionPayload): Promise<voi
 
 /** The user's own recent sign-ins and password changes, newest first. */
 export async function loadAccountActivity(userId: string, limit = 8): Promise<AccountActivity[]> {
-  await connectDB();
-  const rows = await AuditLog.find({ userId, action: { $in: ['login', 'password_change'] }, success: { $ne: false } })
-    .select('action timestamp ipAddress userAgent')
-    .sort({ timestamp: -1 })
-    .limit(limit)
-    .lean<Array<{ _id: { toString(): string }; action: 'login' | 'password_change'; timestamp: Date; ipAddress?: string; userAgent?: string }>>();
+  const rows = await listOwnSignInActivity(userId, limit);
   return rows.map((r) => ({
-    id: r._id.toString(),
-    action: r.action,
-    at: new Date(r.timestamp).toISOString(),
+    id: r.id,
+    action: r.action as AccountActivity['action'],
+    at: r.at.toISOString(),
     ipAddress: r.ipAddress || null,
     userAgent: r.userAgent || null,
   }));

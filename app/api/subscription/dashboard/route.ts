@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { refuseAccess } from '@/app/lib/auth-helpers';
-import connectDB from '@/lib/mongodb';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getSubscriptionUsage } from '@/lib/subscription-limits';
 import { getStorageUsageSummary } from '@/lib/storage-tracking';
@@ -24,8 +23,6 @@ export async function GET(_request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
     // Get subscription status
     const subscriptionStatus = await checkSubscriptionStatus(tenantId);
     

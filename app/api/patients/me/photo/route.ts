@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { setPatientPhoto } from '@/lib/data/patient-app-account';
+import { getSignInPatient } from '@/lib/data/patient-auth';
+import { isHexId } from '@/lib/db/ids';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
 import { checkPhoto, MAX_PHOTO_BODY_BYTES } from '@/lib/patient-photo';
@@ -23,9 +24,8 @@ const photoLimiter = rateLimit({
  * Only an active record may change its picture. Follows the family-profile header like the rest of
  * /me, so a guardian can set the picture of a child they manage.
  */
-async function setPhoto(patientId: string, value: string | null) {
-  const update = value === null ? { $unset: { profileImage: 1 } } : { $set: { profileImage: value } };
-  return Patient.updateOne({ _id: patientId, active: { $ne: false } }, update);
+async function setPhoto(patientId: string, value: string | null): Promise<boolean> {
+  return setPatientPhoto(patientId, value);
 }
 
 type PhotoSession = NonNullable<Awaited<ReturnType<typeof verifyPatientAuth>>>;
@@ -39,7 +39,8 @@ type PhotoSession = NonNullable<Awaited<ReturnType<typeof verifyPatientAuth>>>;
  */
 async function refuseForAdultFamilyMember(session: PhotoSession): Promise<NextResponse | null> {
   if (!session.guardianId && session.rel !== 'guardian') return null;
-  const record = await Patient.findById(session.patientId).select('dateOfBirth').lean<{ dateOfBirth?: Date } | null>();
+  const id = String(session.patientId).toLowerCase();
+  const record = isHexId(id) ? await getSignInPatient(id) : null;
   if (record && isMinor(record.dateOfBirth)) return null;
   return bad('Only they can change their own picture.', 403, 'PHOTO_SELF_ONLY');
 }
@@ -69,13 +70,12 @@ export async function PUT(request: NextRequest) {
   if (!checked.ok) return bad(checked.error);
 
   try {
-    await connectDB();
     const refused = await refuseForAdultFamilyMember(session);
     if (refused) return refused;
     const limited = await photoLimiter(request, `patient-photo:${session.patientId}`);
     if (limited) return limited;
-    const result = await setPhoto(session.patientId, checked.dataUri);
-    if (result.matchedCount === 0) return bad('Account is inactive. Please contact the clinic.', 403);
+    const saved = await setPhoto(session.patientId, checked.dataUri);
+    if (!saved) return bad('Account is inactive. Please contact the clinic.', 403);
     logger.info('Patient set profile picture', { patientId: session.patientId });
     return NextResponse.json({ success: true, data: { profileImage: checked.dataUri } });
   } catch (error) {
@@ -93,11 +93,10 @@ export async function DELETE(request: NextRequest) {
   if (!session) return patientAuthError(request);
 
   try {
-    await connectDB();
     const refused = await refuseForAdultFamilyMember(session);
     if (refused) return refused;
-    const result = await setPhoto(session.patientId, null);
-    if (result.matchedCount === 0) return bad('Account is inactive. Please contact the clinic.', 403);
+    const removed = await setPhoto(session.patientId, null);
+    if (!removed) return bad('Account is inactive. Please contact the clinic.', 403);
     logger.info('Patient removed profile picture', { patientId: session.patientId });
     return NextResponse.json({ success: true, data: { profileImage: null } });
   } catch (error) {

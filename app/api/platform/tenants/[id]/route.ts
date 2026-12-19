@@ -1,9 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
-import User from '@/models/User';
+import { tenantAccountState, updateTenantAccount } from '@/lib/data/subscriptions';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
 import { requirePlatformApi, isPlatformError } from '@/lib/platform-auth';
@@ -33,11 +30,10 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   if (isValidationError(parsed)) return parsed;
   const { status, extendDays, reason } = parsed.data;
 
-  await connectDB();
-  const tenant = await Tenant.findById(id).select('status subscription.expiresAt subscription.status').lean<any>();
+  const tenant = await tenantAccountState(id);
   if (!tenant) return notFound('Clinic');
 
-  const set: Record<string, unknown> = {};
+  const set: { status?: 'active' | 'suspended'; expiresAt?: Date; reopen?: boolean } = {};
   const changes: Array<{ field: string; oldValue?: unknown; newValue?: unknown }> = [];
 
   if (status && status !== tenant.status) {
@@ -45,21 +41,18 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     changes.push({ field: 'status', oldValue: tenant.status, newValue: status });
   }
   if (extendDays) {
-    const current = tenant.subscription?.expiresAt ? new Date(tenant.subscription.expiresAt) : null;
+    const current = tenant.expiresAt;
     const from = current && current.getTime() > Date.now() ? current : new Date();
     const next = new Date(from.getTime() + extendDays * DAY);
-    set['subscription.expiresAt'] = next;
-    if (tenant.subscription?.status === 'expired') set['subscription.status'] = 'active';
+    set.expiresAt = next;
+    if (tenant.subscriptionStatus === 'expired') set.reopen = true;
     changes.push({ field: 'subscription.expiresAt', oldValue: current?.toISOString() ?? null, newValue: next.toISOString() });
   }
 
   if (changes.length) {
-    await Tenant.updateOne({ _id: id }, { $set: set });
+    // Suspending ends every session in the clinic; sign-in is refused while it is not active.
+    await updateTenantAccount(id, set);
     clearTenantCache();
-    if (set.status === 'suspended') {
-      // End every session in the clinic; sign-in is refused while the clinic is not active.
-      await User.updateMany({ tenantId: new Types.ObjectId(id) }, { $inc: { sessionVersion: 1 } });
-    }
     await createAuditLog({
       userEmail: admin.email,
       userRole: 'platform-admin',

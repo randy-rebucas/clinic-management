@@ -1,18 +1,17 @@
 // Welcome Message Automation
 // Sends welcome messages to new patients
 
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
-import { Types } from 'mongoose';
+import { isHexId, type IdLike } from '@/lib/db/ids';
+import { patientContacts } from '@/lib/data/patients';
 import { automationEnabled, delivered } from './shared';
 
 export interface WelcomeMessageOptions {
-  patientId: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId; // legacy, for backward compatibility
-  tenantIds?: (string | Types.ObjectId)[]; // multi-tenant support
+  patientId: string | IdLike;
+  tenantId?: string | IdLike; // legacy, for backward compatibility
+  tenantIds?: (string | IdLike)[]; // multi-tenant support
   sendSMS?: boolean;
   sendEmail?: boolean;
   sendNotification?: boolean;
@@ -27,20 +26,18 @@ export async function sendWelcomeMessage(options: WelcomeMessageOptions): Promis
   error?: string;
 }> {
   try {
-    await connectDB();
-
     const rawTenant = options.tenantIds?.[0] ?? options.tenantId;
-    if (!rawTenant || !Types.ObjectId.isValid(String(rawTenant))) {
+    const tenantId = rawTenant ? String(rawTenant).toLowerCase() : '';
+    if (!isHexId(tenantId)) {
       return { success: false, sent: false, error: 'Tenant is required' };
     }
-    const tenantId = new Types.ObjectId(String(rawTenant));
 
-    const settings = await getSettings(tenantId.toString());
+    const settings = await getSettings(tenantId);
     if (!automationEnabled(settings, 'autoWelcomeMessages')) {
       return { success: true, sent: false };
     }
 
-    const patient = await Patient.findOne({ _id: options.patientId, tenantIds: tenantId });
+    const [patient] = await patientContacts([options.patientId], { tenantId });
     if (!patient) {
       return { success: false, sent: false, error: 'Patient not found' };
     }

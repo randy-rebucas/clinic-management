@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { getSignInPatient } from '@/lib/data/patient-auth';
+import { isHexId } from '@/lib/db/ids';
 import logger from '@/lib/logger';
 import { createAuditLog, recordPatientRefused } from '@/lib/audit';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
@@ -15,19 +15,18 @@ import {
 } from '@/lib/patient-family';
 import { findAccountForSession, listAccountDependents } from '@/lib/emcr/account';
 import { checkPhoneProof, otpFailureResponse, otpRequiredResponse } from '../../auth/shared';
-
-type SelfRecord = { _id: unknown; firstName: string; lastName: string; active?: boolean; email?: string; tenantIds?: unknown[] };
+import { readJson } from '@/lib/api/validate';
 
 async function loadSelf(patientId: string) {
-  await connectDB();
-  return Patient.findById(patientId).select('firstName lastName active email tenantIds').lean<SelfRecord | null>();
+  const id = String(patientId).toLowerCase();
+  return isHexId(id) ? getSignInPatient(id) : null;
 }
 
 /**
  * GET /api/patients/me/family
  * The signed-in person, the family members they manage, and minors registered with their phone
  * number that they can add. Always about the signed-in person (`X-Patient-Profile` is ignored).
- * → { self: { id, firstName, lastName } | null, guardianOnly, members: FamilyMember[], suggestions: FamilySuggestion[] }
+ * → { self: { id, recordIds, firstName, lastName } | null, guardianOnly, members: FamilyMember[], suggestions: FamilySuggestion[] }
  * `self` is null (and `guardianOnly` true) for an eMCR account with no record of its own: the
  * session is signed in on one of `members`.
  */
@@ -65,7 +64,8 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       success: true,
       data: {
-        self: { id: session.patientId, firstName: self.firstName, lastName: self.lastName },
+        // A clinic-scoped session isn't told about the person's records at other clinics.
+        self: { id: session.patientId, recordIds: session.tid ? [session.patientId] : ids.map(String), firstName: self.firstName, lastName: self.lastName },
         guardianOnly: false,
         members,
         suggestions,
@@ -101,7 +101,7 @@ export async function POST(request: NextRequest) {
 
   let body: unknown;
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request format' }, { status: 400 });
   }
@@ -132,7 +132,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const dependent = await Patient.findById(dependentId).select('tenantIds').lean<{ tenantIds?: unknown[] } | null>();
+    const dependent = await loadSelf(dependentId);
     await createAuditLog({
       userId: session.patientId,
       userEmail: session.email,

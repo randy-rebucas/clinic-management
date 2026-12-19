@@ -1,10 +1,8 @@
 import Link from 'next/link';
-import { Types } from 'mongoose';
 import type { ComponentType, ReactNode } from 'react';
 import { Building2, ExternalLink, Eye, LifeBuoy, Megaphone, MessagesSquare, Send, ShieldCheck, Users, X } from 'lucide-react';
 import { requirePlatformPage } from '@/lib/platform-auth';
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
+import { clinicDisplayNames } from '@/lib/data/tenants';
 import { ANNOUNCEMENT_WINDOW_DAYS, loadAnnouncements, type AnnouncementRow } from '@/lib/platform-console';
 import AnnouncementForm from '@/components/platform/AnnouncementForm';
 import { CARD, H2, LINK, ago, day } from '@/components/platform/shared';
@@ -67,14 +65,16 @@ export default async function PlatformNotificationsPage({ searchParams }: { sear
   await requirePlatformPage();
   const { clinic: clinicId } = await searchParams;
 
-  await connectDB();
   const [clinic, { rows, window: w }] = await Promise.all([
-    clinicId && Types.ObjectId.isValid(clinicId)
-      ? Tenant.findById(clinicId).select('name displayName').lean<{ _id: Types.ObjectId; name: string; displayName?: string } | null>()
+    clinicId && /^[0-9a-f]{24}$/i.test(clinicId)
+      ? clinicDisplayNames([clinicId.toLowerCase()]).then((m) => {
+          const name = m.get(clinicId.toLowerCase());
+          return name ? { _id: clinicId.toLowerCase(), name } : null;
+        })
       : null,
     loadAnnouncements(),
   ]);
-  const clinicName = clinic ? clinic.displayName || clinic.name : null;
+  const clinicName = clinic ? clinic.name : null;
   const readPct = w.tracked ? Math.round((w.read / w.tracked) * 100) : null;
 
   return (

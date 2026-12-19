@@ -2,11 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { randomBytes } from 'crypto';
 import bcrypt from 'bcryptjs';
-import connectDB from '@/lib/mongodb';
 import logger from '@/lib/logger';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import RepAppSignup from '@/models/RepAppSignup';
-import User from '@/models/User';
+import { repEmailTaken, upsertAppSignup, userEmailTaken } from '@/lib/data/reps';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { isValidationError, parseBody, zEmail, zPersonName, zPhone, zShortText } from '@/lib/api/validate';
 import { normalizePhone } from '@/lib/phone';
@@ -77,14 +74,13 @@ export async function POST(request: NextRequest) {
     const emailLimited = await applyRateLimit(request, rateLimiters.repSignupEmail, email);
     if (emailLimited) return emailLimited;
 
-    await connectDB();
     const signup = newSignupId();
     const answer = NextResponse.json(
       { success: true, signupId: signup.id, expiresInMinutes: EMAIL_CODE_TTL_MINUTES },
       { headers: { 'Cache-Control': 'no-store' } }
     );
 
-    const taken = !!((await MedicalRepresentative.exists({ email })) || (await User.exists({ email })));
+    const taken = (await repEmailTaken(email)) || (await userEmailTaken(email));
     // Taken: a decoy signup whose code never matches (verify answers wrong, then locked, as for a
     // new address); the owner gets an email explaining instead of a code.
     const code = taken
@@ -94,29 +90,21 @@ export async function POST(request: NextRequest) {
           expiresAt: new Date(Date.now() + EMAIL_CODE_TTL_MINUTES * 60 * 1000),
         }
       : await newEmailCode();
-    await RepAppSignup.updateOne(
-      { email },
-      {
-        $set: {
-          tokenHash: signup.hash,
-          fields: {
-            firstName: body.firstName,
-            lastName: body.lastName,
-            company: body.company,
-            territory: body.territory || undefined,
-            title: body.title || undefined,
-          },
-          phoneE164: phone,
-          emailCodeHash: code.hash,
-          emailCodeExpiresAt: code.expiresAt,
-          emailCodeAttempts: 0,
-          expiresAt: new Date(Date.now() + APP_SIGNUP_TTL_MS),
-          ...(taken ? { decoy: true } : {}),
-        },
-        $unset: { emailVerifiedAt: 1, phoneVerifiedAt: 1, ...(taken ? {} : { decoy: 1 as const }) },
+    await upsertAppSignup(email, {
+      tokenHash: signup.hash,
+      fields: {
+        firstName: body.firstName,
+        lastName: body.lastName,
+        company: body.company,
+        territory: body.territory || undefined,
+        title: body.title || undefined,
       },
-      { upsert: true }
-    );
+      phoneE164: phone,
+      emailCodeHash: code.hash,
+      emailCodeExpiresAt: code.expiresAt,
+      expiresAt: new Date(Date.now() + APP_SIGNUP_TTL_MS),
+      decoy: taken,
+    });
 
     if (taken) {
       await sendAlreadyRegisteredEmail(email);

@@ -1,12 +1,10 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import EmcrAccount from '@/models/EmcrAccount';
-import EmcrInvite from '@/models/EmcrInvite';
+import { anyEmcrDependentLink, ensureEmcrAccountByPhone, findEmcrAccount } from '@/lib/data/emcr-accounts';
+import { anyGuardianLinks } from '@/lib/data/patient-family';
+import { clinicRecordsOnPhone, openInviteFor, patientContacts, type PatientContact } from '@/lib/data/emcr-invites';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import logger from '@/lib/logger';
 import { normalizePhone } from '@/lib/phone';
 import { FAMILY_RELATIONSHIPS, isMinor, personRecordIds } from '@/lib/patient-family';
@@ -22,17 +20,10 @@ import {
   sendInviteSms,
 } from '@/lib/emcr/invite';
 import { generateTempPassword, setAccountPassword } from '@/lib/emcr/password';
-import type { EmcrAccountLean } from '@/lib/emcr/account';
 import { fullLoginId } from '@/lib/emcr/login-id';
+import { readJson } from '@/lib/api/validate';
 
-type PatientRow = {
-  _id: Types.ObjectId;
-  firstName?: string;
-  lastName?: string;
-  dateOfBirth?: Date;
-  phone?: string;
-  active?: boolean;
-};
+type PatientRow = PatientContact;
 
 const InviteSchema = z
   .object({
@@ -54,24 +45,15 @@ const TEMP_PASSWORD_REFUSALS = {
 } as const;
 
 /** Other minors at this clinic registered with the same phone: likely siblings, offered as extras on a guardian invite. */
-async function siblingsOnPhone(tenantId: Types.ObjectId, patient: PatientRow): Promise<PatientRow[]> {
+async function siblingsOnPhone(tenantId: string, patient: PatientRow): Promise<PatientRow[]> {
   if (!patient.phone) return [];
-  const records = await Patient.find({
-    _id: { $ne: patient._id },
-    tenantIds: tenantId,
-    phone: { $in: phoneVariants(patient.phone) },
-    active: { $ne: false },
-  })
-    .select('firstName lastName dateOfBirth')
-    .limit(20)
-    .lean<PatientRow[]>();
+  const records = await clinicRecordsOnPhone(tenantId, phoneVariants(patient.phone), patient._id, 20);
   return records.filter((r) => isMinor(r.dateOfBirth));
 }
 
-async function load(id: string, tenantId: Types.ObjectId) {
-  return Patient.findOne(patientTenantFilter(tenantId, { _id: id }))
-    .select('firstName lastName dateOfBirth phone active')
-    .lean<PatientRow | null>();
+async function load(id: string, tenantId: string): Promise<PatientRow | null> {
+  const [patient] = await patientContacts([id], { tenantId });
+  return patient ?? null;
 }
 
 /**
@@ -90,22 +72,17 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Patient');
-    const tenantId = ctx.tenantObjectId;
+    const tenantId = ctx.tenantId;
     const patient = await load(id, tenantId);
     if (!patient) return notFound('Patient');
 
     const ids = await personRecordIds(patient._id);
     const [ownAccount, managed, open, siblings] = await Promise.all([
-      EmcrAccount.findOne({ selfPatientId: { $in: ids } }).select('loginId').lean<{ loginId?: string } | null>(),
-      Patient.exists({ _id: { $in: ids }, 'guardians.0': { $exists: true } }).then(
-        async (hasGuardians) => !!hasGuardians || !!(await EmcrAccount.exists({ 'dependents.patientId': { $in: ids } }))
-      ),
-      EmcrInvite.findOne({ tenantId, patientId: patient._id, usedAt: { $exists: false }, revokedAt: { $exists: false }, expiresAt: { $gt: new Date() } })
-        .select('mode channel phone expiresAt')
-        .lean<{ mode: string; channel: string; phone: string; expiresAt: Date } | null>(),
+      findEmcrAccount({ selfPatientIds: ids }),
+      anyGuardianLinks(ids).then(async (hasGuardians) => hasGuardians || (await anyEmcrDependentLink(ids))),
+      openInviteFor(tenantId, patient._id),
       siblingsOnPhone(tenantId, patient),
     ]);
 
@@ -119,7 +96,7 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
           minor: isMinor(patient.dateOfBirth),
           phone: patient.phone ?? null,
           siblings: siblings.map((s) => ({
-            id: String(s._id),
+            id: s._id,
             name: `${s.firstName ?? ''} ${s.lastName ?? ''}`.trim(),
             dateOfBirth: s.dateOfBirth ? new Date(s.dateOfBirth).toISOString().slice(0, 10) : null,
           })),
@@ -160,7 +137,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request format' }, { status: 400 });
   }
@@ -169,10 +146,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   const body = parsed.data;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Patient');
-    const tenantId = ctx.tenantObjectId;
+    const tenantId = ctx.tenantId;
     const patient = await load(id, tenantId);
     if (!patient) return notFound('Patient');
     if (patient.active === false) {
@@ -193,10 +169,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       );
     }
 
-    let dependentIds: Types.ObjectId[] = [];
+    let dependentIds: string[] = [];
     if (body.mode === 'guardian' && body.dependentIds?.length) {
       const allowed = new Set((await siblingsOnPhone(tenantId, patient)).map((s) => String(s._id)));
-      dependentIds = [...new Set(body.dependentIds)].filter((d) => allowed.has(d)).map((d) => new Types.ObjectId(d));
+      dependentIds = [...new Set(body.dependentIds.map((d) => d.toLowerCase()))].filter((d) => allowed.has(d));
     }
 
     const { code, expiresAt } = await issueInvite({
@@ -213,7 +189,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     let tempPassword: string | null = null;
     let loginId: string | null = null;
     if (body.tempPassword) {
-      const existing = await EmcrAccount.findOne({ phone }).lean<EmcrAccountLean | null>();
+      const existing = await findEmcrAccount({ phone });
       if (existing?.passwordSetBy === 'user') {
         await revokeInvites(tenantId, patient._id);
         return NextResponse.json(
@@ -237,9 +213,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
           { status: 409 }
         );
       }
-      const account =
-        existing ??
-        ((await EmcrAccount.findOneAndUpdate({ phone }, { $setOnInsert: { phone } }, { upsert: true, new: true }).lean()) as EmcrAccountLean);
+      const account = existing ?? (await ensureEmcrAccountByPhone(phone));
       const found = await findUsableInvite(code);
       const linked = found.ok ? await redeemInvite(found.invite, account, { phoneProven: false }) : ({ ok: false, reason: 'used' } as const);
       if (!linked.ok) {
@@ -248,7 +222,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       }
       tempPassword = generateTempPassword();
       await setAccountPassword(account._id, tempPassword, 'staff', tenantId);
-      const withId = await EmcrAccount.findById(account._id).select('loginId').lean<{ loginId?: string } | null>();
+      const withId = await findEmcrAccount({ id: account._id });
       loginId = fullLoginId(withId?.loginId);
     }
 
@@ -312,10 +286,9 @@ export async function DELETE(_request: NextRequest, { params }: { params: Promis
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Patient');
-    const tenantId = ctx.tenantObjectId;
+    const tenantId = ctx.tenantId;
     const patient = await load(id, tenantId);
     if (!patient) return notFound('Patient');
 

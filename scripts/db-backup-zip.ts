@@ -1,31 +1,36 @@
+/**
+ * The db:backup dump, zipped: pnpm db:backup:zip [label]  (production: pnpm prod db:backup:zip).
+ *
+ * Writes backups/backup[-label]-<time>.zip holding one pg_dump custom-format file. The dump is
+ * already compressed; the zip is for handing the file around. Restore: `pnpm db:restore <zip>
+ * --confirm`, or load it into the local database with `pnpm db:local:refresh <zip>`.
+ */
+
 import { config } from 'dotenv';
 import { resolve, join } from 'path';
 import { spawnSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, statSync } from 'fs';
 import { tmpdir } from 'os';
+import { backupName, dumpToFile } from './pg-tools';
+import { describePgUrl } from './dev-db/guard';
 
 config({ path: resolve(process.cwd(), '.env.local') });
 config({ path: resolve(process.cwd(), '.env') });
 
-// Full mongodump of the database, zipped: pnpm db:backup:zip [label]
-// Restore: unzip, then `mongorestore --uri=<uri> <unzipped folder>` (see docs/BACKUP_RESTORE.md).
-
-const MONGODB_URI = process.env.MONGODB_URI;
-if (!MONGODB_URI) {
-  console.error('❌  MONGODB_URI is not set in .env.local / .env');
+const DATABASE_URL = process.env.DATABASE_URL;
+if (!DATABASE_URL) {
+  console.error('❌  DATABASE_URL is not set in .env.local / .env');
   process.exit(1);
 }
 
-const label = process.argv[2] || '';
-const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-const name = label ? `backup-${label.replace(/[^a-z0-9]/gi, '_')}-${timestamp}` : `backup-${timestamp}`;
+const label = process.argv.slice(2).find((a) => !a.startsWith('--')) || '';
+const dumpName = backupName(label, 'dump');
 
 const outputDir = resolve(process.cwd(), 'backups');
 mkdirSync(outputDir, { recursive: true });
-const zipPath = join(outputDir, `${name}.zip`);
+const zipPath = join(outputDir, dumpName.replace(/\.dump$/, '.zip'));
 
 const work = mkdtempSync(join(tmpdir(), 'db-backup-'));
-const dumpDir = join(work, name);
 
 function run(cmd: string, args: string[], cwd?: string) {
   const r = spawnSync(cmd, args, { stdio: 'inherit', cwd });
@@ -33,28 +38,25 @@ function run(cmd: string, args: string[], cwd?: string) {
   if (r.status !== 0) throw new Error(`${cmd} exited with code ${r.status}`);
 }
 
-try {
-  // The URI goes in a config file, not argv, so the credentials don't show in the process list.
-  const cfg = join(work, 'mongodump.yaml');
-  writeFileSync(cfg, `uri: ${JSON.stringify(MONGODB_URI)}\n`, { mode: 0o600 });
-
-  console.log('📦  Dumping database…');
-  run('mongodump', [`--config=${cfg}`, `--out=${dumpDir}`, '--excludeCollection=backuprecords']);
+async function main() {
+  console.log(`📦  Dumping ${describePgUrl(DATABASE_URL!)}…`);
+  await dumpToFile(DATABASE_URL!, join(work, dumpName), ['--exclude-table-data=backup_records']);
 
   console.log('🗜️   Zipping…');
   // bsdtar (Windows 10+, macOS) writes zip with -a; elsewhere fall back to Info-ZIP. On Windows call
   // its own tar by path: Git Bash puts GNU tar first, which reads "C:\..." as a remote host.
-  if (process.platform === 'linux') run('zip', ['-rq', zipPath, name], work);
-  else if (process.platform === 'win32') run(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe'), ['-a', '-c', '-f', zipPath, name], work);
-  else run('tar', ['-a', '-c', '-f', zipPath, name], work);
+  if (process.platform === 'linux') run('zip', ['-q', zipPath, dumpName], work);
+  else if (process.platform === 'win32') run(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe'), ['-a', '-c', '-f', zipPath, dumpName], work);
+  else run('tar', ['-a', '-c', '-f', zipPath, dumpName], work);
 
   const sizeMB = (statSync(zipPath).size / 1024 / 1024).toFixed(2);
   console.log(`\n✅  Backup written to: ${zipPath} (${sizeMB} MB)`);
   console.log('ℹ️   Contains password hashes and patient data — store it encrypted.');
-} catch (err) {
-  console.error('❌  Backup failed:', err instanceof Error ? err.message : err);
-  if (/ENOENT/.test(String(err))) console.error('   Install MongoDB Database Tools (mongodump) and make sure it is on PATH.');
-  process.exitCode = 1;
-} finally {
-  rmSync(work, { recursive: true, force: true });
 }
+
+main()
+  .catch((err) => {
+    console.error('❌  Backup failed:', err instanceof Error ? err.message : err);
+    process.exitCode = 1;
+  })
+  .finally(() => rmSync(work, { recursive: true, force: true }));

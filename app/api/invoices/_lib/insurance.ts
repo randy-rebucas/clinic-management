@@ -1,5 +1,4 @@
-import { Types } from 'mongoose';
-import Hmo from '@/models/Hmo';
+import { getHmoRow } from '@/lib/data/payers';
 
 type InsuranceInput = {
   provider: string;
@@ -17,7 +16,7 @@ export async function resolveInsurance(
 ): Promise<{ ok: true; value: Record<string, unknown> | undefined } | { ok: false; error: string }> {
   if (!insurance) return { ok: true, value: undefined };
   if (!insurance.hmo) return { ok: true, value: insurance };
-  const hmo = await Hmo.findOne({ _id: new Types.ObjectId(insurance.hmo), tenantId: new Types.ObjectId(tenantId) }).select('name').lean<{ name: string } | null>();
+  const hmo = await getHmoRow(tenantId, insurance.hmo);
   if (!hmo) return { ok: false, error: 'That HMO isn’t in this clinic’s list.' };
-  return { ok: true, value: { ...insurance, provider: hmo.name, hmo: new Types.ObjectId(insurance.hmo) } };
+  return { ok: true, value: { ...insurance, provider: hmo.name, hmo: hmo.id } };
 }

@@ -1,6 +1,5 @@
 import mongoose, { Schema, Document, Types } from 'mongoose';
 import { AttachmentSchema, IAttachment } from './Attachment';
-import { attachPatientWebhookHooks } from '@/lib/webhook-model-hooks';
 
 export interface IPatient extends Document {
   // Tenant references for multi-tenant support (can belong to multiple clinics)
@@ -538,7 +537,6 @@ PatientSchema.virtual('fullName').get(function (this: IPatient) {
 });
 
 // patient.created webhook
-attachPatientWebhookHooks(PatientSchema);
 
 // Ensure virtuals are included in JSON output
 PatientSchema.set('toJSON', { virtuals: true });

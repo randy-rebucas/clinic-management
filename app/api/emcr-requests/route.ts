@@ -1,11 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import EmcrAccessRequest from '@/models/EmcrAccessRequest';
-import Patient from '@/models/Patient';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, patientTenantFilter } from '@/lib/api/tenant-session';
-import EmcrAccount from '@/models/EmcrAccount';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
+import { emcrAccountsByIds } from '@/lib/data/emcr-accounts';
+import { countPendingEmcrRequests, listEmcrRequests, patientContacts, type EmcrRequestStatus } from '@/lib/data/emcr-invites';
 import logger from '@/lib/logger';
 
 /**
@@ -26,43 +23,30 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    await connectDB();
     const [rows, pending] = await Promise.all([
-      EmcrAccessRequest.find({ tenantId: ctx.tenantObjectId, status })
-        .sort({ createdAt: status === 'pending' ? 1 : -1 })
-        .limit(200)
-        .lean<any[]>(),
-      EmcrAccessRequest.countDocuments({ tenantId: ctx.tenantObjectId, status: 'pending' }),
+      listEmcrRequests(ctx.tenantId, status as EmcrRequestStatus, 200),
+      countPendingEmcrRequests(ctx.tenantId),
     ]);
-    const patientIds = rows.map((r) => r.patientId).filter(Boolean) as Types.ObjectId[];
-    const patients = patientIds.length
-      ? await Patient.find(patientTenantFilter(ctx.tenantId, { _id: { $in: patientIds }, active: { $ne: false } }))
-          .select('firstName lastName patientCode dateOfBirth phone email')
-          .lean<any[]>()
-      : [];
-    const byId = new Map(patients.map((p) => [String(p._id), p]));
+    const patientIds = rows.map((r) => r.patientId).filter((id): id is string => !!id);
+    const patients = await patientContacts(patientIds, { tenantId: ctx.tenantId, activeOnly: true });
+    const byId = new Map(patients.map((p) => [p._id, p]));
 
     // adult_profile: who is asking, so staff can check consent with the right person.
     const accountIds = rows.filter((r) => r.kind === 'adult_profile' && r.accountId).map((r) => r.accountId);
-    const accounts = accountIds.length
-      ? await EmcrAccount.find({ _id: { $in: accountIds } }).select('phone selfPatientId').lean<any[]>()
-      : [];
-    const holderIds = accounts.map((a) => a.selfPatientId).filter(Boolean);
-    const holderRecords = holderIds.length
-      ? await Patient.find({ _id: { $in: holderIds } }).select('firstName lastName').lean<any[]>()
-      : [];
-    const holderName = new Map(holderRecords.map((h) => [String(h._id), `${h.firstName ?? ''} ${h.lastName ?? ''}`.trim()]));
+    const accounts = await emcrAccountsByIds(accountIds);
+    const holderRecords = await patientContacts(accounts.map((a) => a.selfPatientId).filter(Boolean));
+    const holderName = new Map(holderRecords.map((h) => [h._id, `${h.firstName ?? ''} ${h.lastName ?? ''}`.trim()]));
     const holders = new Map(
       accounts.map((a) => [
-        String(a._id),
-        { name: a.selfPatientId ? holderName.get(String(a.selfPatientId)) ?? null : null, phone: a.phone ?? null },
+        a._id,
+        { name: a.selfPatientId ? (holderName.get(a.selfPatientId) ?? null) : null, phone: a.phone ?? null },
       ])
     );
 
     const requests = rows.map((r) => {
-      const p = r.patientId ? byId.get(String(r.patientId)) : null;
+      const p = r.patientId ? byId.get(r.patientId) : null;
       return {
-        id: String(r._id),
+        id: r.id,
         kind: r.kind,
         status: r.status,
         createdAt: r.createdAt,
@@ -75,10 +59,10 @@ export async function GET(request: NextRequest) {
         contactPhone: r.contactPhone ?? null,
         contactEmail: r.contactEmail ?? null,
         // adult_profile: the eMCR account holder asking (name is null for a parent with no record).
-        holder: r.kind === 'adult_profile' && r.accountId ? holders.get(String(r.accountId)) ?? null : null,
+        holder: r.kind === 'adult_profile' && r.accountId ? (holders.get(r.accountId) ?? null) : null,
         patient: p
           ? {
-              id: String(p._id),
+              id: p._id,
               firstName: p.firstName,
               lastName: p.lastName,
               patientCode: p.patientCode ?? null,

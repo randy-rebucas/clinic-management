@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import logger from '@/lib/logger';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { startVoucherPurchase } from '@/lib/emcr/voucher-purchase';
+import { readJson } from '@/lib/api/validate';
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -14,7 +15,7 @@ export async function POST(request: NextRequest) {
   const limited = await applyRateLimit(request, rateLimiters.publicWrite);
   if (limited) return limited;
 
-  const body = await request.json().catch(() => null);
+  const body = await readJson(request).catch(() => null);
   const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
   if (!email || email.length > 254 || !EMAIL.test(email)) {
     return NextResponse.json({ success: false, error: 'Enter a valid email address so we can send you the code.' }, { status: 400 });

@@ -1,12 +1,8 @@
 import 'server-only';
 import { randomUUID } from 'crypto';
 import { after } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Notification, { type NotificationType, type NotificationSenderKind, type NotificationPriority } from '@/models/Notification';
-import User from '@/models/User';
-import Role from '@/models/Role';
-import PatientMessage from '@/models/PatientMessage';
+import type { NotificationType, NotificationSenderKind, NotificationPriority } from '@/lib/db/schema';
+import { activeClinicPatientIds, activeStaffIds, insertNotifications, insertPatientMessages } from '@/lib/data/notifications';
 
 /**
  * One way to notify people, whoever is sending: the system (automations), clinic staff
@@ -74,39 +70,7 @@ export function pushNotificationToStaff(
 
 /** Active staff of the clinic in the audience (deduplicated, bounded). Tenant-less = medical reps by id only. */
 export async function resolveStaffAudience(tenantId: string | null, audience: StaffAudience): Promise<string[]> {
-  await connectDB();
-  if (!tenantId) {
-    // No clinic: only named users without a clinic (medical representatives).
-    const ids = (audience.userIds ?? []).filter((id) => Types.ObjectId.isValid(id));
-    if (!ids.length) return [];
-    const users = await User.find({ _id: { $in: ids }, status: 'active', $or: [{ tenantId: null }, { tenantId: { $exists: false } }] })
-      .select('_id')
-      .limit(MAX_STAFF_RECIPIENTS)
-      .lean<{ _id: Types.ObjectId }[]>();
-    return users.map((u) => String(u._id));
-  }
-
-  const tid = new Types.ObjectId(tenantId);
-  const or: Record<string, unknown>[] = [];
-  if (audience.allStaff) or.push({});
-  const ids = (audience.userIds ?? []).filter((id) => Types.ObjectId.isValid(id));
-  if (ids.length) or.push({ _id: { $in: ids.map((id) => new Types.ObjectId(id)) } });
-  if (audience.roles?.length) {
-    const roles = await Role.find({
-      name: { $in: audience.roles },
-      $or: [{ tenantId: tid }, { tenantId: { $exists: false } }, { tenantId: null }],
-    })
-      .select('_id')
-      .lean<{ _id: Types.ObjectId }[]>();
-    if (roles.length) or.push({ role: { $in: roles.map((r) => r._id) } });
-  }
-  if (!or.length) return [];
-
-  const users = await User.find({ tenantId: tid, status: 'active', $or: or })
-    .select('_id')
-    .limit(MAX_STAFF_RECIPIENTS)
-    .lean<{ _id: Types.ObjectId }[]>();
-  return [...new Set(users.map((u) => String(u._id)))];
+  return [...new Set(await activeStaffIds(tenantId, audience, MAX_STAFF_RECIPIENTS))];
 }
 
 export interface NotifyStaffOptions {
@@ -137,25 +101,20 @@ export async function notifyStaff(opts: NotifyStaffOptions): Promise<{ recipient
   if (!userIds.length) return { recipients: 0, batchId, notificationIds: [] };
 
   const priority = opts.priority ?? 'normal';
-  const written = await Notification.insertMany(
+  const notificationIds = await insertNotifications(
     userIds.map((id) => ({
-      tenantId: opts.tenantId ? new Types.ObjectId(opts.tenantId) : undefined,
-      user: new Types.ObjectId(id),
+      tenantId: opts.tenantId,
+      userId: id,
       type: opts.type,
       priority,
       title: opts.title,
       message: opts.message,
-      actionUrl: opts.actionUrl,
+      actionUrl: opts.actionUrl ?? null,
       read: false,
-      sender: {
-        kind: opts.sender.kind,
-        userId: opts.sender.userId && Types.ObjectId.isValid(opts.sender.userId) ? new Types.ObjectId(opts.sender.userId) : undefined,
-        name: opts.sender.name,
-      },
+      sender: { kind: opts.sender.kind, userId: opts.sender.userId, name: opts.sender.name },
       metadata: { ...opts.metadata, batchId },
-      expiresAt: opts.expiresAt,
-    })),
-    { ordered: false }
+      expiresAt: opts.expiresAt ?? null,
+    }))
   );
 
   if (opts.push ?? priority !== 'low') {
@@ -168,7 +127,6 @@ export async function notifyStaff(opts: NotifyStaffOptions): Promise<{ recipient
       priority,
     });
   }
-  const notificationIds = Array.isArray(written) ? written.map((doc: { _id: unknown }) => String(doc._id)) : [];
   return { recipients: userIds.length, batchId, notificationIds };
 }
 
@@ -191,32 +149,17 @@ export const MAX_PATIENT_RECIPIENTS = 5000;
  * receive one. Returns how many were written.
  */
 export async function notifyPatients(opts: NotifyPatientOptions): Promise<{ recipients: number; batchId: string; messageIds: string[] }> {
-  await connectDB();
   const batchId = randomUUID();
-  const tid = new Types.ObjectId(opts.tenantId);
-  const Patient = (await import('@/models/Patient')).default;
-  const ids = opts.patientIds.filter((id) => Types.ObjectId.isValid(id)).slice(0, MAX_PATIENT_RECIPIENTS);
-  const patients = await Patient.find({ _id: { $in: ids }, tenantIds: tid, active: { $ne: false } })
-    .select('_id')
-    .lean<{ _id: Types.ObjectId }[]>();
-  if (!patients.length) return { recipients: 0, batchId, messageIds: [] };
+  const ids = await activeClinicPatientIds(opts.tenantId, opts.patientIds, MAX_PATIENT_RECIPIENTS);
+  if (!ids.length) return { recipients: 0, batchId, messageIds: [] };
 
-  const docs = await PatientMessage.insertMany(
-    patients.map((p) => ({
-      tenantId: tid,
-      patient: p._id,
-      kind: opts.kind ?? 'message',
-      title: opts.title,
-      message: opts.message,
-      sender: {
-        kind: opts.sender.kind,
-        userId: opts.sender.userId && Types.ObjectId.isValid(opts.sender.userId) ? new Types.ObjectId(opts.sender.userId) : undefined,
-        name: opts.sender.name,
-        role: opts.sender.role,
-      },
-      batchId,
-    }))
-  );
+  const docs = await insertPatientMessages(opts.tenantId, ids, {
+    kind: opts.kind ?? 'message',
+    title: opts.title,
+    message: opts.message,
+    sender: { kind: opts.sender.kind, userId: opts.sender.userId, name: opts.sender.name, role: opts.sender.role },
+    batchId,
+  });
 
   if (opts.push !== false) {
     later(async () => {
@@ -225,8 +168,8 @@ export async function notifyPatients(opts: NotifyPatientOptions): Promise<{ reci
         await Promise.allSettled(
           docs.slice(i, i + 20).map((d) =>
             sendPushToPatientDevices(
-              String(d.patient),
-              { title: opts.title, body: opts.message.slice(0, 240), tag: `message-${d._id}`, data: { messageId: String(d._id) } },
+              d.patientId,
+              { title: opts.title, body: opts.message.slice(0, 240), tag: `message-${d.id}`, data: { messageId: d.id } },
               { tenantId: opts.tenantId }
             )
           )
@@ -234,5 +177,5 @@ export async function notifyPatients(opts: NotifyPatientOptions): Promise<{ reci
       }
     });
   }
-  return { recipients: docs.length, batchId, messageIds: docs.map((d) => String(d._id)) };
+  return { recipients: docs.length, batchId, messageIds: docs.map((d) => d.id) };
 }

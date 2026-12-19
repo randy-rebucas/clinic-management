@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import SupportRequest from '@/models/SupportRequest';
+import { setSupportStatus } from '@/lib/data/support';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
 import { requirePlatformApi, isPlatformError } from '@/lib/platform-auth';
@@ -19,8 +18,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   const parsed = await parseBody(request, PatchSchema);
   if (isValidationError(parsed)) return parsed;
 
-  await connectDB();
-  const before = await SupportRequest.findByIdAndUpdate(id, { $set: { status: parsed.data.status } }, { new: false, projection: { status: 1, subject: 1, userId: 1, tenantId: 1, source: 1 } }).lean<any>();
+  const before = await setSupportStatus(id, parsed.data.status);
   if (!before) return notFound('Support request');
   if (parsed.data.status === 'resolved' && before.status !== 'resolved') {
     await notifyRequesterInApp(before, id, `Resolved: ${before.subject}`, 'MyClinicSoft support marked your request resolved. Reply if anything is still wrong.');

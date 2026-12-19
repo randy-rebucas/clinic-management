@@ -1,10 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
+import { countOpenBookingsFrom, removeRepClinic } from '@/lib/data/rep-field';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
-import { ACTIVE_CLINIC_STATUSES, localNow, parseVisitDay } from '@/lib/rep-visit-rules';
+import { localNow, parseVisitDay } from '@/lib/rep-visit-rules';
 import { getClinicForReps } from '@/lib/rep-visits';
 import { notifyClinicRepLeft } from '@/lib/rep-access';
 import { requireRepSession, isRepSessionError } from '../../_lib/rep-session';
@@ -27,19 +24,13 @@ export async function DELETE(_request: NextRequest, { params }: { params: Promis
     const { id } = await params;
     if (!isValidId(id)) return notFound('Clinic');
 
-    await connectDB();
     const profile = await loadRepProfileForVisits(rep);
-    if (!profile || !(profile.tenantIds ?? []).some((t) => String(t) === id)) return notFound('Clinic');
+    if (!profile || !profile.tenantIds.includes(id.toLowerCase())) return notFound('Clinic');
 
     const clinic = await getClinicForReps(id);
     if (clinic && !clinic.settings.openToAllReps) {
-      const count = await MedicalRepresentativeVisit.countDocuments({
-        ...rep.ownerFilter,
-        clinicId: new Types.ObjectId(id),
-        status: { $in: ACTIVE_CLINIC_STATUSES },
-        // Visit days are stored as UTC midnight of the Manila day, like the rep's other lists.
-        date: { $gte: parseVisitDay(localNow(REP_TIME_ZONE).day)! },
-      });
+      // Visit days are stored as UTC midnight of the Manila day, like the rep's other lists.
+      const count = await countOpenBookingsFrom(rep.owner, id, parseVisitDay(localNow(REP_TIME_ZONE).day)!);
       if (count > 0) {
         return NextResponse.json(
           { success: false, error: 'Cancel your upcoming visits with this clinic first.', code: 'ACTIVE_VISITS', count },
@@ -48,7 +39,7 @@ export async function DELETE(_request: NextRequest, { params }: { params: Promis
       }
     }
 
-    await MedicalRepresentative.updateOne({ _id: profile._id }, { $pull: { tenantIds: new Types.ObjectId(id) } });
+    await removeRepClinic(profile._id, id);
     await notifyClinicRepLeft(id, { name: repDisplayName(profile), company: profile.company });
 
     return NextResponse.json({

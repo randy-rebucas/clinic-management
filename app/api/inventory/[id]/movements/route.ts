@@ -1,14 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import InventoryItem from '@/models/Inventory';
-import InventoryMovement from '@/models/InventoryMovement';
-import User from '@/models/User';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter, isValidId, notFound } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { dayRangeOffsetInTz, formatInTz } from '@/lib/tz';
-import { USAGE_MATCH } from '@/lib/inventory-movements';
+import { getInventoryRow, itemLedger } from '@/lib/data/inventory';
 
 const WINDOW_DAYS = 60;
 const HISTORY_LIMIT = 50;
@@ -22,7 +17,7 @@ const HISTORY_LIMIT = 50;
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'inventory', 'read');
   if (permissionCheck) return permissionCheck;
@@ -31,26 +26,17 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   if (!isValidId(id)) return notFound('Inventory item');
 
   try {
-    await connectDB();
-    const itemId = new Types.ObjectId(id);
-    const exists = await InventoryItem.exists(tenantFilter(tenantId, { _id: itemId }));
-    if (!exists) return notFound('Inventory item');
+    const item = await getInventoryRow(tenantId, id);
+    if (!item) return notFound('Inventory item');
 
     const tz = await getTenantTimezone(tenantId);
     const now = new Date();
     const start = dayRangeOffsetInTz(-(WINDOW_DAYS - 1), now, tz).start;
-    const scope = { tenantId: tenantObjectId, item: itemId };
-
-    const [recent, total, inWindow, prior, used] = await Promise.all([
-      InventoryMovement.find(scope).sort({ createdAt: -1, _id: -1 }).limit(HISTORY_LIMIT).populate({ path: 'performedBy', select: 'name', model: User }).lean(),
-      InventoryMovement.countDocuments(scope),
-      InventoryMovement.find({ ...scope, createdAt: { $gte: start } }).select('change quantityAfter createdAt').sort({ createdAt: 1, _id: 1 }).lean(),
-      InventoryMovement.findOne({ ...scope, createdAt: { $lt: start } }).select('quantityAfter').sort({ createdAt: -1, _id: -1 }).lean(),
-      InventoryMovement.aggregate([
-        { $match: { ...scope, createdAt: { $gte: new Date(now.getTime() - 30 * 86_400_000) }, ...USAGE_MATCH } },
-        { $group: { _id: null, used: { $sum: { $multiply: ['$change', -1] } } } },
-      ]),
-    ]);
+    const { movements: recent, total, inWindow, prior, used30 } = await itemLedger(tenantId, item.id, {
+      limit: HISTORY_LIMIT,
+      start,
+      usedFrom: new Date(now.getTime() - 30 * 86_400_000),
+    });
 
     // End-of-day stock per day; null until the first recorded change.
     const lastByDay = new Map<string, number>();
@@ -70,7 +56,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         movements: recent,
         total,
         days: total > 0 ? days : [],
-        used30: used[0]?.used ?? 0,
+        used30,
       },
     });
   } catch (error) {

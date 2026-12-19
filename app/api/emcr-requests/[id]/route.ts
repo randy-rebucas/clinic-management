@@ -1,25 +1,29 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import EmcrAccessRequest from '@/models/EmcrAccessRequest';
-import EmcrAccount from '@/models/EmcrAccount';
-import Patient from '@/models/Patient';
-import Tenant from '@/models/Tenant';
+import { isHexId } from '@/lib/db/ids';
+import { addEmcrDependents, findEmcrAccount } from '@/lib/data/emcr-accounts';
+import {
+  approveAdultProfileRequests,
+  decideEmcrRequest,
+  getEmcrRequest,
+  patientContacts,
+  type EmcrAccessRequest,
+} from '@/lib/data/emcr-invites';
+import { clinicDisplayNames } from '@/lib/data/tenants';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { createAuditLog } from '@/lib/audit';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import logger from '@/lib/logger';
 import { addClinicGuardian } from '@/lib/patient-family';
-import { forgetAccountCache, type EmcrAccountLean } from '@/lib/emcr/account';
+import { forgetAccountCache } from '@/lib/emcr/account';
 import { sendSignInInstructions } from '@/lib/emcr/notify';
 
 const DecideSchema = z
   .object({
     action: z.enum(['approve', 'reject']),
     /** Access requests: the clinic record that is this person (staff pick it). */
-    patientId: z.string().refine((v) => Types.ObjectId.isValid(v)).optional(),
+    patientId: z.string().refine((v) => isHexId(v)).optional(),
     note: z.string().trim().max(500).optional(),
   })
   .strict();
@@ -47,33 +51,30 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   const body = parsed.data;
 
   try {
-    await connectDB();
-    const req = await EmcrAccessRequest.findOne({ _id: id, tenantId: ctx.tenantObjectId }).lean<any>();
+    const req = await getEmcrRequest(ctx.tenantId, id);
     if (!req) return notFound('Request');
     if (req.status !== 'pending') return NextResponse.json({ success: false, error: 'This request was already handled.' }, { status: 409 });
 
-    const decided = { decidedBy: new Types.ObjectId(ctx.session.userId), decidedAt: new Date(), ...(body.note ? { note: body.note } : {}) };
+    const decided = { decidedById: ctx.session.userId ?? null, decidedAt: new Date(), ...(body.note ? { note: body.note } : {}) };
 
     if (body.action === 'reject') {
-      await EmcrAccessRequest.updateOne({ _id: req._id, status: 'pending' }, { $set: { status: 'rejected', ...decided } });
+      await decideEmcrRequest(req.id, 'rejected', decided);
       await audit(ctx, request, req, 'rejected');
       return NextResponse.json({ success: true });
     }
 
-    const patientId = body.patientId ?? (req.patientId ? String(req.patientId) : null);
+    const patientId = body.patientId?.toLowerCase() ?? req.patientId ?? null;
     if (!patientId) return NextResponse.json({ success: false, error: 'Choose the patient record this request is for.' }, { status: 400 });
-    const patient = await Patient.findOne(patientTenantFilter(ctx.tenantId, { _id: patientId, active: { $ne: false } }))
-      .select('firstName phone email')
-      .lean<{ _id: Types.ObjectId; firstName?: string; phone?: string; email?: string } | null>();
+    const [patient] = await patientContacts([patientId], { tenantId: ctx.tenantId, activeOnly: true });
     if (!patient) return notFound('Patient');
 
     if (req.kind === 'access') {
-      const tenant = await Tenant.findById(ctx.tenantObjectId).select('name displayName').lean<{ name?: string; displayName?: string } | null>();
+      const clinicName = (await clinicDisplayNames([ctx.tenantId])).get(ctx.tenantId);
       const sent = await sendSignInInstructions({
         firstName: patient.firstName,
         phone: patient.phone,
         email: patient.email,
-        clinicName: tenant?.displayName || tenant?.name,
+        clinicName,
       });
       if (!sent.sms && !sent.email) {
         return NextResponse.json(
@@ -81,38 +82,35 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
           { status: 409 }
         );
       }
-      await EmcrAccessRequest.updateOne({ _id: req._id, status: 'pending' }, { $set: { status: 'approved', patientId: patient._id, ...decided } });
+      await decideEmcrRequest(req.id, 'approved', decided, patient._id);
       await audit(ctx, request, req, 'approved', patient._id);
       return NextResponse.json({ success: true, data: { sentBy: sent.sms ? 'sms' : 'email' } });
     }
 
     // adult_profile
-    const account = await EmcrAccount.findById(req.accountId).lean<EmcrAccountLean | null>();
+    const account = req.accountId ? await findEmcrAccount({ id: req.accountId }) : null;
     if (!account || account.disabled) return NextResponse.json({ success: false, error: 'The eMCR account no longer exists.' }, { status: 409 });
     if (account.selfPatientId) {
       await addClinicGuardian({
         dependentId: patient._id,
         guardianId: account.selfPatientId,
-        tenantId: ctx.tenantObjectId,
-        relationship: req.relationship,
+        tenantId: ctx.tenantId,
+        relationship: req.relationship ?? undefined,
         addedBy: ctx.session.userId,
       });
     } else {
-      await EmcrAccount.updateOne(
-        { _id: account._id },
-        { $pull: { dependents: { patientId: patient._id } } }
-      );
-      await EmcrAccount.updateOne(
-        { _id: account._id },
-        { $push: { dependents: { patientId: patient._id, relationship: req.relationship, source: 'clinic', tenantId: ctx.tenantObjectId, addedAt: new Date() } } }
+      await addEmcrDependents(
+        account._id,
+        [{ patientId: patient._id, ...(req.relationship ? { relationship: req.relationship } : {}), source: 'clinic', tenantId: ctx.tenantId }],
+        { replace: true }
       );
       forgetAccountCache();
     }
     // Settles duplicates of this request at this clinic only: the link opens just this clinic's
     // records, so each other clinic still checks consent at its own desk.
-    await EmcrAccessRequest.updateMany(
-      { kind: 'adult_profile', accountId: account._id, tenantId: ctx.tenantObjectId, status: 'pending', $or: [{ _id: req._id }, { patientId: patient._id }, { firstName: req.firstName, dateOfBirth: req.dateOfBirth }] },
-      { $set: { status: 'approved', ...decided } }
+    await approveAdultProfileRequests(
+      { requestId: req.id, accountId: account._id, tenantId: ctx.tenantId, patientId: patient._id, firstName: req.firstName, dateOfBirth: req.dateOfBirth },
+      decided
     );
     await audit(ctx, request, req, 'approved', patient._id);
     return NextResponse.json({ success: true });
@@ -122,7 +120,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   }
 }
 
-async function audit(ctx: { session: any; tenantId: string }, request: NextRequest, req: any, outcome: string, patientId?: Types.ObjectId) {
+async function audit(ctx: { session: any; tenantId: string }, request: NextRequest, req: EmcrAccessRequest, outcome: string, patientId?: string) {
   await createAuditLog({
     userId: ctx.session.userId,
     userEmail: ctx.session.email,
@@ -130,14 +128,14 @@ async function audit(ctx: { session: any; tenantId: string }, request: NextReque
     tenantId: ctx.tenantId,
     action: 'update',
     resource: 'patient',
-    resourceId: patientId ?? req.patientId,
-    dataSubject: patientId ?? req.patientId,
+    resourceId: patientId ?? req.patientId ?? undefined,
+    dataSubject: patientId ?? req.patientId ?? undefined,
     requestMethod: 'PATCH',
     requestPath: request.nextUrl.pathname,
     description:
       req.kind === 'access'
         ? `eMCR access request ${outcome}${outcome === 'approved' ? ': sign-in instructions sent to the contact on file' : ''}`
         : `eMCR request to manage this patient’s records ${outcome}${req.relationship ? ` (${req.relationship})` : ''}`,
-    metadata: { emcrRequestId: String(req._id), kind: req.kind },
+    metadata: { emcrRequestId: req.id, kind: req.kind },
   });
 }

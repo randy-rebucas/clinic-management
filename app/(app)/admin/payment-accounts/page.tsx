@@ -1,7 +1,5 @@
-import { Types } from 'mongoose';
 import { requireAdmin } from '@/app/lib/auth-helpers';
-import connectDB from '@/lib/mongodb';
-import Doctor from '@/models/Doctor';
+import { listDoctors } from '@/lib/data/doctors';
 import { listAccounts } from '@/lib/payments/accounts';
 import { availableOnlineProviders } from '@/lib/payments/registry';
 import PaymentAccountsClient from '@/components/payments/PaymentAccountsClient';
@@ -13,13 +11,11 @@ export const metadata = { title: 'Payment accounts' };
 export default async function PaymentAccountsPage() {
   const session = await requireAdmin();
   if (!session?.tenantId) throw new Error('No clinic on this session');
-  await connectDB();
   const [accounts, doctors] = await Promise.all([
     listAccounts(session.tenantId),
-    Doctor.find({ tenantId: new Types.ObjectId(session.tenantId), status: { $ne: 'inactive' } })
-      .select('firstName lastName title')
-      .sort({ lastName: 1 })
-      .lean<any[]>(),
+    listDoctors(session.tenantId).then((all) =>
+      all.filter((d) => d.status !== 'inactive').sort((a, b) => String(a.lastName).localeCompare(String(b.lastName)))
+    ),
   ]);
   return (
     <div className="mx-auto max-w-4xl space-y-6 px-4 py-6 sm:px-6 lg:px-8">

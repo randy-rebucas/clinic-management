@@ -1,19 +1,17 @@
 // Follow-up Visit Scheduling Automation
 // Automatically schedules follow-up visits
 
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
-import Appointment from '@/models/Appointment';
+import { appointmentDoc } from '@/lib/data/appointments';
+import { appointmentCreatedWebhook } from '@/lib/webhook-model-hooks';
+import { bookFollowUpAppointment, getVisitRow, populateVisits, visitDoc, visitsNeedingFollowUpBooking } from '@/lib/data/visits';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
 import { dayRangeInTz, formatInTz } from '@/lib/tz';
-import { Types } from 'mongoose';
 import {
   forEachTenant,
   automationEnabled,
   getTenantTimezone,
-  nextAppointmentCode,
   daysUntilInTz,
   displayDate,
   displayTime,
@@ -21,17 +19,17 @@ import {
   BATCH_LIMIT,
   type AutomationTenant,
 } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface FollowupSchedulingOptions {
-  visitId: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId;
+  visitId: string | IdLike;
+  tenantId?: string | IdLike;
   sendNotification?: boolean;
   sendEmail?: boolean;
   sendSMS?: boolean;
 }
 
 const DEFAULT_FOLLOWUP_TIME = '09:00';
-const OPEN_STATUSES = ['pending', 'scheduled', 'confirmed', 'rescheduled'];
 
 /**
  * Schedule follow-up appointment for a visit
@@ -44,14 +42,12 @@ export async function scheduleFollowupAppointment(options: FollowupSchedulingOpt
   reason?: string;
 }> {
   try {
-    await connectDB();
-
     if (!options.tenantId) {
       return { success: false, error: 'Tenant is required' };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
 
-    const settings = await getSettings(tenantId.toString());
+    const tenantId = String(options.tenantId);
+    const settings = await getSettings(tenantId);
     if (!automationEnabled(settings, 'autoFollowupScheduling')) {
       return {
         success: false,
@@ -60,10 +56,7 @@ export async function scheduleFollowupAppointment(options: FollowupSchedulingOpt
       };
     }
 
-    const visit = await Visit.findOne({ _id: options.visitId, tenantId })
-      .populate('patient', 'firstName lastName email phone')
-      .populate('provider', 'name doctorProfile');
-
+    const visit = await getVisitRow(tenantId, String(options.visitId));
     if (!visit) {
       return { success: false, error: 'Visit not found' };
     }
@@ -85,66 +78,44 @@ export async function scheduleFollowupAppointment(options: FollowupSchedulingOpt
       return { success: false, skipped: true, reason: 'Follow-up date is in the past' };
     }
 
-    const patient = visit.patient as any;
-    const provider = visit.provider as any;
+    const [populated] = await populateVisits(tenantId, [visitDoc(visit)], {
+      patientFields: ['firstName', 'lastName', 'email', 'phone'],
+      providerFields: ['name'],
+    });
+    const patient = populated.patient as { _id: string; firstName?: string; lastName?: string; email?: string; phone?: string } | null;
+    const provider = populated.provider as { _id: string; name?: string } | null | undefined;
     if (!patient) {
       return { success: false, error: 'Patient not found' };
     }
 
-    // An appointment already booked for that clinic-local day counts as the follow-up.
+    // An appointment already booked for that clinic-local day counts as the follow-up. The visit
+    // is locked while this is decided, so a concurrent run can't create a second appointment.
     const { start, end } = dayRangeInTz(new Date(visit.followUpDate), tz);
-    const existingAppointment = await Appointment.findOne({
-      tenantId,
-      patient: patient._id,
-      appointmentDate: { $gte: start, $lte: end },
-      status: { $in: OPEN_STATUSES },
-    }).select('_id');
-
-    if (existingAppointment) {
-      await Visit.updateOne(
-        { _id: visit._id, tenantId, followUpAppointmentId: { $exists: false } },
-        { $set: { followUpAppointmentId: existingAppointment._id } }
-      );
+    const ymd = formatInTz(visit.followUpDate, 'yyyy-MM-dd', tz);
+    const booking = await bookFollowUpAppointment(tenantId, visit.id, start, end, {
+      appointmentDate: new Date(`${ymd}T00:00:00.000Z`),
+      appointmentTime: DEFAULT_FOLLOWUP_TIME,
+      status: 'scheduled',
+      reason: 'Follow-up visit',
+      notes: `Follow-up appointment for visit ${visit.visitCode || visit.id}`,
+      duration: 30,
+    });
+    if (!booking) {
+      return { success: false, error: 'Visit not found' };
+    }
+    if (booking.outcome === 'already-booked') {
+      return { success: false, skipped: true, reason: 'Follow-up appointment already scheduled' };
+    }
+    if (booking.outcome === 'existing') {
       return {
         success: false,
         skipped: true,
         reason: 'Appointment already exists for follow-up date',
-        appointment: existingAppointment,
+        appointment: { _id: booking.appointmentId },
       };
     }
-
-    // Claim the visit first so a concurrent run can't create a second appointment.
-    const appointmentId = new Types.ObjectId();
-    const claim = await Visit.updateOne(
-      { _id: visit._id, tenantId, followUpAppointmentId: { $exists: false } },
-      { $set: { followUpAppointmentId: appointmentId } }
-    );
-    if (claim.modifiedCount === 0) {
-      return { success: false, skipped: true, reason: 'Follow-up appointment already scheduled' };
-    }
-
-    let appointment;
-    try {
-      const ymd = formatInTz(visit.followUpDate, 'yyyy-MM-dd', tz);
-      const appointmentCode = await nextAppointmentCode(tenantId);
-      appointment = await Appointment.create({
-        _id: appointmentId,
-        tenantId,
-        patient: patient._id,
-        doctor: provider?.doctorProfile || undefined,
-        provider: provider?._id,
-        appointmentCode,
-        appointmentDate: new Date(`${ymd}T00:00:00.000Z`),
-        appointmentTime: DEFAULT_FOLLOWUP_TIME,
-        status: 'scheduled',
-        reason: 'Follow-up visit',
-        notes: `Follow-up appointment for visit ${visit.visitCode || visit._id}`,
-        duration: 30,
-      });
-    } catch (error) {
-      await Visit.updateOne({ _id: visit._id, tenantId, followUpAppointmentId: appointmentId }, { $unset: { followUpAppointmentId: 1 } });
-      throw error;
-    }
+    const appointment = appointmentDoc(booking.appointment);
+    appointmentCreatedWebhook(appointment);
 
     const dateText = displayDate(visit.followUpDate, tz);
     const timeText = displayTime(DEFAULT_FOLLOWUP_TIME);
@@ -162,7 +133,7 @@ export async function scheduleFollowupAppointment(options: FollowupSchedulingOpt
     if (options.sendSMS && patient.phone) {
       try {
         const message = `Your follow-up appointment has been scheduled for ${dateText} at ${timeText}. Appointment Code: ${appointment.appointmentCode}. We'll send a reminder closer to the date.`;
-        await sendSMS({ tenantId: tenantId, category: 'transactional', template: 'followup', patientId: patient._id, to: patient.phone, message });
+        await sendSMS({ tenantId, category: 'transactional', template: 'followup', patientId: patient._id, to: patient.phone, message });
       } catch (error) {
         console.error('Error sending follow-up appointment SMS:', error);
       }
@@ -194,29 +165,20 @@ async function processTenant(tenant: AutomationTenant): Promise<FollowupResult> 
 
   const { start: todayStart } = dayRangeInTz(new Date(), tenant.timezone);
 
-  const visits = await Visit.find({
-    tenantId: tenant.tenantObjectId,
-    status: 'closed',
-    followUpDate: { $gte: todayStart },
-    followUpAppointmentId: { $exists: false },
-  })
-    .select('_id')
-    .sort({ followUpDate: 1 })
-    .limit(BATCH_LIMIT)
-    .lean();
+  const visits = await visitsNeedingFollowUpBooking(tenant.tenantId, todayStart, BATCH_LIMIT);
 
-  for (const visit of visits as any[]) {
+  for (const visitId of visits) {
     out.processed++;
     try {
       const result = await scheduleFollowupAppointment({
-        visitId: visit._id,
-        tenantId: tenant.tenantObjectId,
+        visitId,
+        tenantId: tenant.tenantId,
         sendNotification: true,
         sendEmail: true,
         sendSMS: true,
       });
       out.results.push({
-        visitId: String(visit._id),
+        visitId,
         success: result.success,
         error: result.error,
         appointmentId: result.appointment?._id?.toString(),
@@ -225,7 +187,7 @@ async function processTenant(tenant: AutomationTenant): Promise<FollowupResult> 
       else if (!result.success && !result.skipped) out.errors++;
     } catch (error) {
       out.errors++;
-      out.results.push({ visitId: String(visit._id), success: false, error: errorMessage(error) });
+      out.results.push({ visitId, success: false, error: errorMessage(error) });
     }
   }
 
@@ -236,9 +198,8 @@ async function processTenant(tenant: AutomationTenant): Promise<FollowupResult> 
  * Process visits with upcoming follow-up dates and schedule appointments.
  * Without a tenantId every active tenant is processed.
  */
-export async function processFollowupScheduling(tenantId?: string | Types.ObjectId): Promise<FollowupResult> {
+export async function processFollowupScheduling(tenantId?: string | IdLike): Promise<FollowupResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoFollowupScheduling' });
     const total: FollowupResult = { success: runs.every((r) => r.success), processed: 0, scheduled: 0, errors: 0, results: [] };
     for (const run of runs) {

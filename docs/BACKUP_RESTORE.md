@@ -74,14 +74,17 @@ is itself audit-logged). To search one in a database again:
 ## 5. Local and manual backups
 
 Local development uses an anonymized copy in Docker: see [LOCAL_DEV_DATABASE.md](LOCAL_DEV_DATABASE.md).
-Commands below that should hit production run through `pnpm prod <script>` (e.g. `pnpm prod db:backup:zip`).
+Commands below that should hit production run through `pnpm prod <script>` (e.g. `pnpm prod db:backup`).
 
-- `scripts/backup/backup.sh` / `restore.sh` wrap `mongodump` / `mongorestore` for ad-hoc copies
-  (e.g. before a risky migration). `restore.sh` writes into whatever `MONGODB_URI` points at, so double-check it.
-- `pnpm db:backup:zip [label]` runs `mongodump` on `MONGODB_URI` and writes `backups/backup-<time>.zip`
-  (needs MongoDB Database Tools on PATH). To restore: unzip, then
-  `mongorestore --uri=<target> backup-<time>/` — add `--drop` only if you mean to replace existing collections.
-- `pnpm db:backup` / `pnpm db:restore` use EJSON. Restore loads into temporary collections and only swaps them
-  in after the whole file has been validated, and it asks for `--confirm`.
+- `pnpm db:backup [label]` runs `pg_dump` on `DATABASE_URL` and writes `backups/backup[-label]-<time>.dump`
+  (PostgreSQL custom format, compressed). `pnpm db:backup:zip [label]` writes the same dump inside a `.zip`.
+  `pg_dump` runs in the `clinic-postgres` Docker container unless a version 17+ client is on PATH, so Docker
+  must be running (`pnpm db:pg:up`) even when dumping Neon.
+- `pnpm db:restore <file.dump|file.zip> --confirm` restores into `DATABASE_URL`: it shows the target, asks you
+  to type the database name, then runs `pg_restore --clean --if-exists --single-transaction`, so it either
+  replaces every table in the backup or changes nothing. Run `pnpm db:migrate` afterwards if the backup is
+  older than the current schema. Backup history (`backup_records`) is left out of dumps.
+- Old MongoDB backups (`mongodump` zips and EJSON `.json` files) can't be restored into Postgres;
+  `scripts/backup/backup.sh` / `restore.sh` still wrap `mongodump` / `mongorestore` for the old database only.
 - Dumps contain patient data and password hashes: store them encrypted, never in the repo, and delete them
   when you're done.

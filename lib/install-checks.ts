@@ -1,7 +1,7 @@
 import 'server-only';
 import { existsSync } from 'fs';
 import { resolve } from 'path';
-import connectDB from '@/lib/mongodb';
+import { countAllRoles, pingDatabase } from '@/lib/data/install-reset';
 import { validateEnv } from '@/lib/env-validation';
 
 export interface InstallCheck {
@@ -63,16 +63,15 @@ export async function performInstallChecks(): Promise<InstallCheck> {
     const lines = message.replace('Environment validation failed:\n', '').split('\n').filter(Boolean);
     envValidation = { valid: false, errors: lines };
   }
-  if (process.env.MONGODB_URI && process.env.SESSION_SECRET) {
-    const mongodbValid = process.env.MONGODB_URI.startsWith('mongodb://') ||
-                        process.env.MONGODB_URI.startsWith('mongodb+srv://');
+  if (process.env.DATABASE_URL && process.env.SESSION_SECRET) {
+    const databaseUrlValid = /^postgres(ql)?:\/\//.test(process.env.DATABASE_URL);
     const sessionSecretValid = process.env.SESSION_SECRET.length >= 32;
 
-    if (mongodbValid && sessionSecretValid && envValidation.valid) {
+    if (databaseUrlValid && sessionSecretValid && envValidation.valid) {
       checks.environmentConfigured = true;
     } else {
-      if (!mongodbValid) {
-        checks.errors.push('MONGODB_URI must be a valid MongoDB connection string');
+      if (!databaseUrlValid) {
+        checks.errors.push('DATABASE_URL must be a valid PostgreSQL connection string');
       }
       if (!sessionSecretValid) {
         checks.errors.push('SESSION_SECRET must be at least 32 characters long');
@@ -88,16 +87,16 @@ export async function performInstallChecks(): Promise<InstallCheck> {
   } else {
     // File exists but variables are missing
     if (envLocalExists) {
-      checks.warnings.push('.env.local file exists but MONGODB_URI or SESSION_SECRET is missing. Please add the required variables to the file.');
+      checks.warnings.push('.env.local file exists but DATABASE_URL or SESSION_SECRET is missing. Please add the required variables to the file.');
     } else {
-      checks.warnings.push('Environment variables not configured. Create .env.local file with MONGODB_URI and SESSION_SECRET.');
+      checks.warnings.push('Environment variables not configured. Create .env.local file with DATABASE_URL and SESSION_SECRET.');
     }
   }
 
   // Test database connection if environment is configured
   if (checks.environmentConfigured) {
     try {
-      await connectDB();
+      await pingDatabase();
       checks.databaseConnected = true;
     } catch (error: any) {
       checks.errors.push(`Database connection failed: ${error.message}`);
@@ -108,8 +107,7 @@ export async function performInstallChecks(): Promise<InstallCheck> {
   // Check if database is reset (no roles exist = reset)
   if (checks.databaseConnected) {
     try {
-      const Role = (await import('@/models/Role')).default;
-      const roleCount = await Role.countDocuments({});
+      const roleCount = await countAllRoles();
       checks.databaseReset = roleCount === 0;
     } catch {
       // If we can't check, assume not reset

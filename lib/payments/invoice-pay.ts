@@ -1,10 +1,20 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Invoice from '@/models/Invoice';
-import PaymentAccount, { isOnlineProvider, type IPaymentAccount } from '@/models/PaymentAccount';
+import { isHexId } from '@/lib/db/ids';
+import {
+  addPayLink,
+  addPaymentClaim,
+  decidePaymentClaim as decideClaim,
+  getPayInvoice,
+  invoiceDocs,
+  invoiceForCheckout,
+  markPaymentRefunded,
+  paymentReferenceExists,
+  type PayInvoice,
+} from '@/lib/data/invoices';
+import { accountByWebhookToken, type PaymentAccountRecord } from '@/lib/data/payment-accounts';
 import { createSignedLinkToken, readSignedLinkToken } from '@/lib/signed-link';
-import { recordInvoicePayments } from '@/lib/invoice-payments';
+import { announceInvoicePaid, recordInvoicePayments } from '@/lib/invoice-payments';
+import { isOnlineProvider } from './providers';
 import { getSettings } from '@/lib/settings';
 import { createAuditLog } from '@/lib/audit';
 import { adapterFor } from './registry';
@@ -34,21 +44,17 @@ export function readPayPageToken(token: string): { tenantId: string; invoiceId: 
   const parts = readSignedLinkToken(PURPOSE, token, 3);
   if (!parts) return null;
   const [tenantId, invoiceId, accountId] = parts;
-  if (!Types.ObjectId.isValid(tenantId) || !Types.ObjectId.isValid(invoiceId)) return null;
-  return { tenantId, invoiceId, accountId: accountId !== 'any' && Types.ObjectId.isValid(accountId) ? accountId : null };
+  const hex = (v: string) => isHexId(v.toLowerCase());
+  if (!hex(tenantId) || !hex(invoiceId)) return null;
+  return { tenantId: tenantId.toLowerCase(), invoiceId: invoiceId.toLowerCase(), accountId: accountId !== 'any' && hex(accountId) ? accountId.toLowerCase() : null };
 }
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
-async function loadInvoice(tenantId: string, invoiceId: string) {
-  return Invoice.findOne({ _id: new Types.ObjectId(invoiceId), tenantId: new Types.ObjectId(tenantId) })
-    .select('invoiceNumber status total outstandingBalance professionalFeeDoctor patient paymentClaims')
-    .populate({ path: 'patient', select: 'email' })
-    .lean<any>();
-}
+const loadInvoice = (tenantId: string, invoiceId: string) => getPayInvoice(tenantId, invoiceId);
 
 /** The accounts this link offers: the one staff chose, else every usable one for the invoice. */
-async function offeredAccounts(t: { tenantId: string; accountId: string | null }, invoice: any): Promise<IPaymentAccount[]> {
+async function offeredAccounts(t: { tenantId: string; accountId: string | null }, invoice: PayInvoice): Promise<PaymentAccountRecord[]> {
   const { accounts } = await invoicePayOptions(t.tenantId, invoice);
   return t.accountId ? accounts.filter((a) => String(a._id) === t.accountId) : accounts;
 }
@@ -74,7 +80,6 @@ export interface PayPageView {
 export async function loadPayPage(token: string): Promise<PayPageView | null> {
   const t = readPayPageToken(token);
   if (!t) return null;
-  await connectDB();
   const invoice = await loadInvoice(t.tenantId, t.invoiceId);
   if (!invoice) return null;
   const settings = await getSettings(t.tenantId);
@@ -86,7 +91,7 @@ export async function loadPayPage(token: string): Promise<PayPageView | null> {
     invoiceNumber: invoice.invoiceNumber,
     owed,
     status,
-    pendingClaim: (invoice.paymentClaims ?? []).some((c: any) => c.status === 'pending'),
+    pendingClaim: invoice.pendingClaims > 0,
     options: accounts.map((a) => {
       const online = isOnlineProvider(a.provider);
       return {
@@ -115,7 +120,6 @@ export type CheckoutOutcome = { ok: true; url: string } | { ok: false; status: n
 export async function startInvoiceCheckout(token: string, accountId: string, origin: string): Promise<CheckoutOutcome> {
   const t = readPayPageToken(token);
   if (!t) return { ok: false, status: 404, error: 'This payment link is invalid or has expired. Ask the clinic for a new one.' };
-  await connectDB();
   const invoice = await loadInvoice(t.tenantId, t.invoiceId);
   if (!invoice || invoice.status === 'refunded') return { ok: false, status: 404, error: 'This bill can’t be paid online.' };
   const owed = round2(Number(invoice.outstandingBalance ?? invoice.total) || 0);
@@ -139,10 +143,7 @@ export async function startInvoiceCheckout(token: string, accountId: string, ori
     email: invoice.patient?.email || undefined,
     metadata: { tenantId: t.tenantId, invoiceId: t.invoiceId, accountId, invoiceNumber: invoice.invoiceNumber },
   });
-  await Invoice.updateOne(
-    { _id: invoice._id, tenantId: new Types.ObjectId(t.tenantId) },
-    { $push: { payLinks: { $each: [{ checkoutId: checkout.id, accountId: account._id, provider: account.provider, amount: owed, createdAt: new Date() }], $slice: -50 } } }
-  );
+  await addPayLink(t.tenantId, invoice._id, { checkoutId: checkout.id, accountId: account._id, provider: account.provider, amount: owed });
   return { ok: true, url: checkout.url };
 }
 
@@ -152,38 +153,29 @@ export type ClaimInput = { accountId: string; amount: number; referenceNo: strin
 export async function submitPaymentClaim(token: string, input: ClaimInput): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
   const t = readPayPageToken(token);
   if (!t) return { ok: false, status: 404, error: 'This payment link is invalid or has expired.' };
-  await connectDB();
   const invoice = await loadInvoice(t.tenantId, t.invoiceId);
   if (!invoice || invoice.status === 'refunded') return { ok: false, status: 404, error: 'This bill can’t be paid here.' };
   const owed = round2(Number(invoice.outstandingBalance ?? invoice.total) || 0);
   if (owed <= 0) return { ok: false, status: 409, error: 'This bill is already paid.' };
   if (input.amount > owed + 0.005) return { ok: false, status: 400, error: `The balance is ₱${owed.toFixed(2)}.` };
-  const pending = (invoice.paymentClaims ?? []).filter((c: any) => c.status === 'pending');
-  if (pending.length >= 3) return { ok: false, status: 429, error: 'The clinic is still checking your earlier payment. Please wait for them.' };
+  if (invoice.pendingClaims >= 3) return { ok: false, status: 429, error: 'The clinic is still checking your earlier payment. Please wait for them.' };
 
   const account = (await offeredAccounts(t, invoice)).find((a) => String(a._id) === input.accountId && !isOnlineProvider(a.provider));
   if (!account) return { ok: false, status: 400, error: 'Choose how you paid.' };
-  await Invoice.updateOne(
-    { _id: invoice._id, tenantId: new Types.ObjectId(t.tenantId) },
-    {
-      $push: {
-        paymentClaims: {
-          accountId: account._id,
-          method: account.provider === 'bank_transfer' ? 'bank_transfer' : 'gcash',
-          amount: round2(input.amount),
-          referenceNo: input.referenceNo,
-          payerName: input.payerName,
-          note: input.note,
-          status: 'pending',
-          submittedAt: new Date(),
-        },
-      },
-    }
-  );
+  const added = await addPaymentClaim(t.tenantId, invoice._id, {
+    accountId: account._id,
+    method: account.provider === 'bank_transfer' ? 'bank_transfer' : 'gcash',
+    amount: round2(input.amount),
+    referenceNo: input.referenceNo,
+    payerName: input.payerName,
+    note: input.note,
+  });
+  if (added === 'not-found') return { ok: false, status: 404, error: 'This bill can’t be paid here.' };
+  if (added === 'too-many') return { ok: false, status: 429, error: 'The clinic is still checking your earlier payment. Please wait for them.' };
   return { ok: true };
 }
 
-/** Staff confirm (records the payment) or reject a patient's claim. */
+/** Staff confirm (records the payment, in the same transaction) or reject a patient's claim. */
 export async function decidePaymentClaim(opts: {
   tenantId: string;
   invoiceId: string;
@@ -192,49 +184,11 @@ export async function decidePaymentClaim(opts: {
   reason?: string;
   userId: string;
 }): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
-  await connectDB();
-  const tid = new Types.ObjectId(opts.tenantId);
-  const claimOid = new Types.ObjectId(opts.claimId);
-  // Claim it first, so a double click can't record the payment twice.
-  const claimed = await Invoice.findOneAndUpdate(
-    { _id: new Types.ObjectId(opts.invoiceId), tenantId: tid, paymentClaims: { $elemMatch: { _id: claimOid, status: 'pending' } } },
-    {
-      $set: {
-        'paymentClaims.$.status': opts.action === 'confirm' ? 'confirmed' : 'rejected',
-        'paymentClaims.$.decidedAt': new Date(),
-        'paymentClaims.$.decidedBy': new Types.ObjectId(opts.userId),
-        ...(opts.reason ? { 'paymentClaims.$.reason': opts.reason } : {}),
-      },
-    },
-    { new: false }
-  )
-    .select('paymentClaims')
-    .lean<any>();
-  if (!claimed) return { ok: false, status: 409, error: 'This claim was already handled.' };
-  if (opts.action === 'reject') return { ok: true };
-
-  const claim = claimed.paymentClaims.find((c: any) => String(c._id) === opts.claimId);
-  const r = await recordInvoicePayments({
-    tenantId: opts.tenantId,
-    invoiceId: opts.invoiceId,
-    payments: [
-      {
-        method: claim.method,
-        amount: claim.amount,
-        referenceNo: claim.referenceNo,
-        processedBy: opts.userId,
-        accountId: claim.accountId,
-        notes: `Confirmed from the patient's pay page${claim.payerName ? ` (paid by ${claim.payerName})` : ''}`,
-      },
-    ],
-  });
-  if (!r.ok) {
-    // Put the claim back so staff can see why and decide again.
-    await Invoice.updateOne(
-      { _id: new Types.ObjectId(opts.invoiceId), tenantId: tid, 'paymentClaims._id': claimOid },
-      { $set: { 'paymentClaims.$.status': 'pending' }, $unset: { 'paymentClaims.$.decidedAt': 1, 'paymentClaims.$.decidedBy': 1 } }
-    );
-    return { ok: false, status: r.status, error: r.error };
+  const r = await decideClaim(opts);
+  if (!r.ok) return r;
+  if (r.paid && r.paid.before !== 'paid' && r.paid.row.status === 'paid') {
+    const [invoice] = await invoiceDocs([r.paid.row]);
+    announceInvoicePaid(invoice);
   }
   return { ok: true };
 }
@@ -246,22 +200,13 @@ export type EventOutcome = { ok: true; detail: string } | { ok: false; retry: bo
  * an invoice of the account's own clinic that started it with this very account; it is then read
  * back from the provider with the account's key, so the amount is the provider's, not the body's.
  */
-export async function applyAccountEvent(account: IPaymentAccount, event: GatewayEvent): Promise<EventOutcome> {
+export async function applyAccountEvent(account: PaymentAccountRecord, event: GatewayEvent): Promise<EventOutcome> {
   if (event.kind === 'ignore') return { ok: true, detail: 'ignored' };
-  await connectDB();
   const tid = account.tenantId;
 
   if (event.kind === 'refunded') {
-    const res = await Invoice.updateOne(
-      { tenantId: tid, payments: { $elemMatch: { referenceNo: event.paymentId, accountId: account._id } } },
-      {
-        $set: {
-          'payments.$.refundedAt': new Date(),
-          ...(event.refundedAmount === 'full' ? {} : { 'payments.$.refundedAmount': event.refundedAmount }),
-        },
-      }
-    );
-    if (res.modifiedCount) {
+    const marked = await markPaymentRefunded(tid, account._id, event.paymentId, event.refundedAmount);
+    if (marked) {
       await createAuditLog({
         tenantId: String(tid),
         action: 'update',
@@ -270,12 +215,10 @@ export async function applyAccountEvent(account: IPaymentAccount, event: Gateway
         metadata: { paymentAccountId: String(account._id), paymentId: event.paymentId, refundedAmount: event.refundedAmount },
       });
     }
-    return { ok: true, detail: res.modifiedCount ? 'refund noted' : 'no matching payment' };
+    return { ok: true, detail: marked ? 'refund noted' : 'no matching payment' };
   }
 
-  const invoice = await Invoice.findOne({ tenantId: tid, payLinks: { $elemMatch: { checkoutId: event.checkoutId, accountId: account._id } } })
-    .select('_id invoiceNumber payments.referenceNo')
-    .lean<any>();
+  const invoice = await invoiceForCheckout(tid, event.checkoutId, account._id);
   if (!invoice) return { ok: true, detail: 'not a checkout of this account' };
 
   const adapter = adapterFor(account.provider);
@@ -287,7 +230,7 @@ export async function applyAccountEvent(account: IPaymentAccount, event: Gateway
     return { ok: true, detail: 'checkout details do not match' };
   }
   if (state.paid <= 0 || !state.paymentId) return { ok: true, detail: 'not paid' };
-  if ((invoice.payments ?? []).some((p: any) => p.referenceNo === state.paymentId)) return { ok: true, detail: 'already recorded' };
+  if (await paymentReferenceExists(tid, invoice._id, state.paymentId)) return { ok: true, detail: 'already recorded' };
 
   const r = await recordInvoicePayments({
     tenantId: tid,
@@ -302,14 +245,15 @@ export async function applyAccountEvent(account: IPaymentAccount, event: Gateway
       },
     ],
   });
+  // Another delivery of this notice recorded it first.
+  if (!r.ok && r.alreadyRecorded) return { ok: true, detail: 'already recorded' };
   // An overpayment (settled another way meanwhile) needs a person: the money is in the clinic's account.
   if (!r.ok) return { ok: false, retry: r.status === 409, error: `Invoice ${invoice.invoiceNumber}: ${r.error}` };
   return { ok: true, detail: 'payment recorded' };
 }
 
 /** For the webhook: the account a notice is addressed to, with its secrets. */
-export async function accountForWebhook(provider: string, token: string): Promise<IPaymentAccount | null> {
+export async function accountForWebhook(provider: string, token: string): Promise<PaymentAccountRecord | null> {
   if (!/^[A-Za-z0-9_-]{20,64}$/.test(token)) return null;
-  await connectDB();
-  return PaymentAccount.findOne({ provider, webhookToken: token }).select('+secretKeyEnc +webhookSecretEnc');
+  return accountByWebhookToken(provider, token);
 }

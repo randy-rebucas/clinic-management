@@ -1,13 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { recordPatientRefused } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
-import Patient from '@/models/Patient';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
-import { parsePagination, resolveTenantFilter } from '../_lib/patient-scope';
+import { patientVitalsVisits } from '@/lib/data/patient-app-records';
+import { parsePagination, resolveTenantScope } from '../_lib/patient-scope';
 import { linkedRecords } from '../_lib/linked-records';
-import { PATIENT_VISIT_VISIBLE } from '../_lib/visit-fields';
+import { activeSessionPatient } from '../_lib/owned-record';
 import { requireActiveEmcr } from '@/lib/emcr/activation';
 
 /**
@@ -22,42 +19,24 @@ export async function GET(request: NextRequest) {
   if (locked) return locked;
 
   try {
-    await connectDB();
-
-    const patient = await Patient.findById(session.patientId).select('active email tenantIds accountId').lean();
-    if (!patient) {
-      return NextResponse.json({ success: false, error: 'Patient not found.' }, { status: 404 });
-    }
-    if ((patient as any).active === false) {
-      await recordPatientRefused(patient as any, request, 'access');
-      return NextResponse.json({ success: false, error: 'Account is inactive.' }, { status: 403 });
-    }
+    const patient = await activeSessionPatient(request, session);
+    if (patient instanceof NextResponse) return patient;
 
     const searchParams = request.nextUrl.searchParams;
     const { limit } = parsePagination(searchParams, { defaultLimit: 20, maxLimit: 100 });
     // This person's records at every clinic (one per clinic when linked by phone).
-    const linked = await linkedRecords(patient as any);
-    const tenant = resolveTenantFilter(linked.tenantIds, session, searchParams.get('tenantId'));
+    const linked = await linkedRecords(patient);
+    const tenant = resolveTenantScope(linked.tenantIds, session, searchParams.get('tenantId'));
     if (!tenant.ok) return tenant.response;
 
-    const query: any = {
-      patient: { $in: linked.patientIds },
-      vitals: { $exists: true },
-      ...tenant.filter,
-      ...PATIENT_VISIT_VISIBLE,
-    };
-
-    const visits = await Visit.find(query)
-      .select('date vitals visitType visitCode')
-      .sort({ date: -1 })
-      .limit(limit)
-      .lean();
+    // Not drafts; newest first, then shown oldest first.
+    const visits = await patientVitalsVisits({ patientIds: linked.patientIds, tenantIds: tenant.scope }, limit);
 
     const vitalsHistory = visits
       .filter((v) => v.vitals && Object.values(v.vitals as object).some((val) => val != null))
       .map((v) => ({
         visitId: v._id,
-        visitCode: v.visitCode,
+        visitCode: v.visitCode ?? undefined,
         visitType: v.visitType,
         date: v.date,
         vitals: v.vitals,

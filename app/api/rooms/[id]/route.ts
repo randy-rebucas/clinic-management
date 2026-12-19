@@ -1,9 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Room from '@/models/Room';
-import Queue from '@/models/Queue';
+import { RoomNameTakenError, deleteRoom, getRoom, roomDoc, roomHasQueueHistory, updateRoom, type RoomValues } from '@/lib/data/rooms';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { createAuditLog } from '@/lib/audit';
 import { ROOM_STATUS, roomStatusOf } from '@/lib/rooms';
@@ -20,14 +18,13 @@ export async function GET(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Room');
 
-    const room = await Room.findOne(tenantFilter(ctx.tenantId, { _id: id })).lean();
+    const room = await getRoom(ctx.tenantId, id);
     if (!room) return notFound('Room');
 
-    return NextResponse.json({ success: true, data: room });
+    return NextResponse.json({ success: true, data: roomDoc(room) });
   } catch (error) {
     console.error('Error fetching room:', error);
     return NextResponse.json({ success: false, error: 'Failed to fetch room' }, { status: 500 });
@@ -55,30 +52,21 @@ export async function PUT(
   const parsed = await parseBody(request, roomUpdateSchema);
   if (isValidationError(parsed)) return parsed;
 
-  const $set: Record<string, unknown> = {};
-  const $unset: Record<string, ''> = {};
+  const set: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(parsed.data)) {
     if (value === undefined) continue;
-    if ((ROOM_CLEARABLE as readonly string[]).includes(key) && (value === '' || value === null)) $unset[key] = '';
-    else $set[key] = value;
+    set[key] = (ROOM_CLEARABLE as readonly string[]).includes(key) && (value === '' || value === null) ? null : value;
   }
 
   try {
-    await connectDB();
+    const saved = await updateRoom(ctx.tenantId, id, set as RoomValues);
+    if (!saved) return notFound('Room');
+    const before = roomDoc(saved.before) as Record<string, unknown>;
+    const after = roomDoc(saved.after) as Record<string, unknown>;
+    const room = after;
 
-    const before = await Room.findOne(tenantFilter(ctx.tenantId, { _id: id })).lean<Record<string, unknown> | null>();
-    if (!before) return notFound('Room');
-
-    const room = await Room.findOneAndUpdate(
-      tenantFilter(ctx.tenantId, { _id: id }),
-      { ...(Object.keys($set).length ? { $set } : {}), ...(Object.keys($unset).length ? { $unset } : {}) },
-      { new: true, runValidators: true }
-    );
-    if (!room) return notFound('Room');
-
-    const after = room.toObject() as Record<string, unknown>;
     const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-    const changes = [...Object.keys($set), ...Object.keys($unset)]
+    const changes = Object.keys(set)
       .filter((field) => !same(before[field], after[field]))
       .map((field) => ({ field, oldValue: before[field] ?? null, newValue: after[field] ?? null }));
     if (changes.length) {
@@ -99,13 +87,10 @@ export async function PUT(
     }
 
     return NextResponse.json({ success: true, data: room, message: 'Room saved' });
-  } catch (error: any) {
+  } catch (error) {
     console.error('Error updating room:', error);
-    if (error?.code === 11000) {
-      return NextResponse.json({ success: false, error: `There is already a room called ${String($set.name)}.` }, { status: 409 });
-    }
-    if (error?.name === 'ValidationError' || error?.name === 'CastError') {
-      return NextResponse.json({ success: false, error: 'Invalid room data' }, { status: 400 });
+    if (error instanceof RoomNameTakenError) {
+      return NextResponse.json({ success: false, error: `There is already a room called ${String(set.name)}.` }, { status: 409 });
     }
     return NextResponse.json({ success: false, error: 'Failed to save the room' }, { status: 500 });
   }
@@ -126,21 +111,20 @@ export async function DELETE(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Room');
 
-    const room = await Room.findOne(tenantFilter(ctx.tenantId, { _id: id }));
+    const room = await getRoom(ctx.tenantId, id);
     if (!room) return notFound('Room');
 
-    if (await Queue.exists({ tenantId: ctx.tenantObjectId, room: room._id })) {
+    if (await roomHasQueueHistory(ctx.tenantId, room.id)) {
       return NextResponse.json(
         { success: false, error: `${room.name} has been used for patients, so it’s kept for their records. Mark it closed instead.` },
         { status: 409 }
       );
     }
 
-    await Room.deleteOne({ _id: room._id, tenantId: ctx.tenantObjectId });
+    await deleteRoom(ctx.tenantId, room.id);
 
     await createAuditLog({
       userId: ctx.session.userId,
@@ -149,7 +133,7 @@ export async function DELETE(
       tenantId: ctx.tenantId,
       action: 'delete',
       resource: 'room',
-      resourceId: String(room._id),
+      resourceId: room.id,
       description: `Removed the room ${room.name}`,
     });
 

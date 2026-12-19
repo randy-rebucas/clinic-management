@@ -1,35 +1,31 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { gunzipSync } from 'zlib';
-import { Types } from 'mongoose';
 
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@vercel/blob', () => ({ put: vi.fn(), get: vi.fn(), del: vi.fn() }));
-vi.mock('@/models/AuditLog', () => ({
-  default: { collection: { find: vi.fn(), findOne: vi.fn(), deleteMany: vi.fn() } },
-}));
-vi.mock('@/models/AuditLogArchive', () => ({
-  default: { create: vi.fn(), find: vi.fn(), deleteOne: vi.fn() },
+vi.mock('@/lib/data/audit', () => ({
+  auditEntriesBetween: vi.fn(),
+  oldestAuditEntryBefore: vi.fn(),
+  recordAuditArchive: vi.fn(),
+  archivesBefore: vi.fn(),
+  deleteAuditArchive: vi.fn(),
 }));
 
 import { put, get, del } from '@vercel/blob';
-import AuditLog from '@/models/AuditLog';
-import AuditLogArchive from '@/models/AuditLogArchive';
+import { archivesBefore, auditEntriesBetween, deleteAuditArchive, oldestAuditEntryBefore, recordAuditArchive } from '@/lib/data/audit';
 import { archiveAuditLogs, deleteExpiredArchives } from '@/lib/audit-archive';
 
 const DAY = 24 * 60 * 60 * 1000;
-const tenantId = new Types.ObjectId();
+const tenantId = '507f1f77bcf86cd799439011';
 const now = new Date('2026-10-29T00:00:00Z');
 
-const entry = (iso: string) => ({ _id: new Types.ObjectId(), tenantId, action: 'read', resource: 'patient', timestamp: new Date(iso) });
+let seq = 0;
+const entry = (iso: string) => ({ id: `e${++seq}`, tenantId, action: 'read', resource: 'patient', timestamp: new Date(iso) });
 
-/** find(filter).sort().toArray() returns entries only for the month the filter asks about. */
+/** Entries come back only for the month asked about. */
 function mockMonths(entries: ReturnType<typeof entry>[]) {
-  vi.mocked(AuditLog.collection.find).mockImplementation(((filter: any) => ({
-    sort: () => ({
-      toArray: async () => entries.filter((e) => e.timestamp >= filter.timestamp.$gte && e.timestamp < filter.timestamp.$lt),
-    }),
-  })) as any);
-  vi.mocked(AuditLog.collection.findOne).mockResolvedValue(entries[0] ?? null);
+  vi.mocked(auditEntriesBetween).mockImplementation((async (_t: string | null, start: Date, end: Date) =>
+    entries.filter((e) => e.timestamp >= start && e.timestamp < end)) as any);
+  vi.mocked(oldestAuditEntryBefore).mockResolvedValue(entries[0]?.timestamp ?? null);
 }
 
 /** The Blob store returns exactly what was uploaded (or `tamper` of it). */
@@ -52,7 +48,7 @@ describe('archiveAuditLogs', () => {
     vi.clearAllMocks();
     process.env.BLOB_READ_WRITE_TOKEN = 'test-token';
     vi.mocked(del).mockResolvedValue(undefined);
-    vi.mocked(AuditLog.collection.deleteMany).mockImplementation((async (f: any) => ({ deletedCount: f._id.$in.length })) as any);
+    vi.mocked(recordAuditArchive).mockImplementation((async (_a: unknown, ids: string[]) => ids.length) as any);
   });
   afterEach(() => {
     delete process.env.BLOB_READ_WRITE_TOKEN;
@@ -71,9 +67,10 @@ describe('archiveAuditLogs', () => {
     expect(result).toEqual({ entries: 2, files: 1 });
     const [file] = [...stored.values()];
     expect(gunzipSync(file).toString('utf8').trim().split('\n')).toHaveLength(2);
-    expect(AuditLogArchive.create).toHaveBeenCalledWith(expect.objectContaining({ month: '2026-06', entries: 2, tenantId }));
-    const deletedIds = vi.mocked(AuditLog.collection.deleteMany).mock.calls.flatMap((c: any) => c[0]._id.$in.map(String));
-    expect(deletedIds.sort()).toEqual(june.map((e) => String(e._id)).sort());
+    expect(recordAuditArchive).toHaveBeenCalledTimes(1);
+    const [archive, ids] = vi.mocked(recordAuditArchive).mock.calls[0];
+    expect(archive).toMatchObject({ month: '2026-06', entries: 2, tenantId });
+    expect([...ids].sort()).toEqual(june.map((e) => e.id).sort());
   });
 
   it('deletes nothing when the stored file does not match what was written', async () => {
@@ -81,8 +78,7 @@ describe('archiveAuditLogs', () => {
     mockStore((b) => Buffer.concat([b, Buffer.from('x')]));
 
     await expect(archiveAuditLogs(tenantId, 90, now)).rejects.toThrow(/Archive check failed/);
-    expect(AuditLog.collection.deleteMany).not.toHaveBeenCalled();
-    expect(AuditLogArchive.create).not.toHaveBeenCalled();
+    expect(recordAuditArchive).not.toHaveBeenCalled();
     expect(del).toHaveBeenCalled();
   });
 
@@ -90,13 +86,13 @@ describe('archiveAuditLogs', () => {
     delete process.env.BLOB_READ_WRITE_TOKEN;
     const result = await archiveAuditLogs(tenantId, 90, now);
     expect(result).toEqual({ entries: 0, files: 0 });
-    expect(AuditLog.collection.findOne).not.toHaveBeenCalled();
+    expect(oldestAuditEntryBefore).not.toHaveBeenCalled();
   });
 
   it('keeps at least 30 days in the database whatever the policy says', async () => {
-    vi.mocked(AuditLog.collection.findOne).mockResolvedValue(null);
+    vi.mocked(oldestAuditEntryBefore).mockResolvedValue(null);
     await archiveAuditLogs(tenantId, 1, now);
-    const cutoff: Date = (vi.mocked(AuditLog.collection.findOne).mock.calls[0] as any[])[0].timestamp.$lt;
+    const cutoff = vi.mocked(oldestAuditEntryBefore).mock.calls[0][1];
     expect(now.getTime() - cutoff.getTime()).toBeGreaterThanOrEqual(30 * DAY);
   });
 });
@@ -111,13 +107,14 @@ describe('deleteExpiredArchives', () => {
   });
 
   it('deletes files whose month is past retention, never less than a year', async () => {
-    const old = { _id: new Types.ObjectId(), pathname: 'audit-logs/x/2020-01-abc.jsonl.gz' };
-    vi.mocked(AuditLogArchive.find).mockReturnValue({ select: () => ({ lean: async () => [old] }) } as any);
+    const old = { id: 'a1', pathname: 'audit-logs/x/2020-01-abc.jsonl.gz' };
+    vi.mocked(archivesBefore).mockResolvedValue([old]);
 
     expect(await deleteExpiredArchives(tenantId, 30, now)).toBe(1);
-    const filter = (vi.mocked(AuditLogArchive.find).mock.calls[0] as any[])[0];
-    expect(filter.month.$lt <= '2025-10').toBe(true); // floor of 365 days, not 30
+    const [owner, month] = vi.mocked(archivesBefore).mock.calls[0];
+    expect(owner).toBe(tenantId);
+    expect(month <= '2025-10').toBe(true); // floor of 365 days, not 30
     expect(del).toHaveBeenCalledWith(old.pathname);
-    expect(AuditLogArchive.deleteOne).toHaveBeenCalledWith({ _id: old._id });
+    expect(deleteAuditArchive).toHaveBeenCalledWith('a1');
   });
 });

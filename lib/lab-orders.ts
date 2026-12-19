@@ -1,9 +1,8 @@
-import { Types } from 'mongoose';
-import LabResult from '@/models/LabResult';
+import { orderTests } from '@/lib/data/lab-results';
 
 /** One test of a lab order, as printed on the order's request form. */
 export interface OrderTestLine {
-  _id: Types.ObjectId;
+  _id: string;
   requestCode?: string;
   status?: string;
   request?: { testType?: string; testCode?: string; description?: string; urgency?: string };
@@ -25,19 +24,20 @@ export function placedAsOrder(lab: { orderCode?: string | null; requestCode?: st
  */
 export async function liveOrderTests(
   lab: { orderCode?: string | null; requestCode?: string | null; tenantId?: unknown },
-  tenantId?: string | Types.ObjectId | null
+  tenantId?: string | null
 ): Promise<OrderTestLine[]> {
   if (!placedAsOrder(lab)) return [];
-  const tid = tenantId ?? (lab.tenantId as Types.ObjectId | undefined);
-  const tests = await LabResult.find({
-    ...(tid ? { tenantId: new Types.ObjectId(String(tid)) } : {}),
-    orderCode: lab.orderCode,
-  })
-    .select('requestCode status request.testType request.testCode request.description request.urgency')
-    .limit(50)
-    .lean<OrderTestLine[]>();
+  const tid = tenantId ?? (lab.tenantId ? String(lab.tenantId) : null);
+  const tests = await orderTests(tid ? tid.toLowerCase() : null, lab.orderCode!);
   if (tests.length < 2) return [];
   return tests
     .filter((t) => t.status !== 'cancelled')
-    .sort((a, b) => String(a.requestCode ?? '').localeCompare(String(b.requestCode ?? ''), undefined, { numeric: true }));
+    .map((t) => ({
+      _id: t._id,
+      requestCode: t.requestCode,
+      status: t.status,
+      request: Object.fromEntries(
+        (['testType', 'testCode', 'description', 'urgency'] as const).filter((k) => t.request?.[k] !== undefined).map((k) => [k, t.request[k]])
+      ),
+    }));
 }

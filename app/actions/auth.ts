@@ -17,9 +17,13 @@ import {
 import { hashInviteToken, isInviteTokenFormat, tempPasswordExpired, validatePasswordPolicy, verifyInviteToken } from '@/lib/user-invite';
 import { sanitizeEmail } from '@/app/lib/security';
 import { getTenantContext } from '@/lib/tenant';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
-import Role from '@/models/Role';
+import {
+  findStaffUserById,
+  findStaffUserForSignIn,
+  findUserByInviteTokenHash,
+  setPasswordFromInvite,
+  type StaffSignInUser,
+} from '@/lib/data/users';
 import { consumeRateLimit, resetRateLimit, getClientIp, rateLimiters } from '@/lib/middleware/rate-limit';
 import { verifyUserTotp } from '@/app/api/auth/2fa/totp';
 import { TURNSTILE_FAILED_MESSAGE, verifyTurnstile } from '@/lib/turnstile';
@@ -93,100 +97,19 @@ async function rememberLoginDevice(accountKey: string): Promise<void> {
   }
 }
 
-type ResolvedRole = { roleName: StaffRole; roleId?: string };
-
-async function resolveRole(user: any, tenantId: string | null): Promise<ResolvedRole> {
-  // Helper function to find role by name with tenant context
-  const findRoleByName = async (name: string): Promise<any> => {
-    if (tenantId) {
-      // First try tenant-scoped role
-      const tenantRole = await Role.findOne({ name, tenantId });
-      if (tenantRole) return tenantRole;
-      // If not found, try global role
-      return await Role.findOne({
-        name,
-        $or: [{ tenantId: { $exists: false } }, { tenantId: null }]
-      });
-    }
-    // No tenant, look for global role
-    return await Role.findOne({ name });
-  };
-
-  // Helper function to determine role from user profile fields
-  const determineRoleFromProfile = (u: any): string | null => {
-    if (u.adminProfile) return 'admin';
-    if (u.doctorProfile) return 'doctor';
-    if (u.nurseProfile) return 'nurse';
-    if (u.receptionistProfile) return 'receptionist';
-    if (u.accountantProfile) return 'accountant';
-    if (u.medicalRepresentativeProfile) return 'medical-representative';
-    if (u.medicalTechnologistProfile) return 'medical-technologist';
-    return null;
-  };
-
-  let roleName: StaffRole = 'receptionist';
-  let roleId: string | undefined;
-
-  const fallback = async () => {
-    // Try to determine role from profile fields
-    const profileRole = determineRoleFromProfile(user);
-    if (profileRole) {
-      const fallbackRole = await findRoleByName(profileRole);
-      if (fallbackRole) {
-        roleName = fallbackRole.name as StaffRole;
-        roleId = fallbackRole._id.toString();
-      }
-    }
-    // If still no roleId, try receptionist as last resort
-    if (!roleId) {
-      const fallbackRole = await findRoleByName('receptionist');
-      if (fallbackRole) {
-        roleId = fallbackRole._id.toString();
-        console.warn('Using receptionist role as fallback', { userId: user._id });
-      }
-    }
-  };
-
-  if (user.role) {
-    if (typeof user.role === 'object' && 'name' in user.role) {
-      roleName = (user.role as any).name as StaffRole;
-      roleId = (user.role as any)._id?.toString();
-    } else {
-      // Role is ObjectId, fetch it (consider tenant context if applicable)
-      let roleDoc;
-      if (tenantId) {
-        roleDoc = await Role.findOne({ _id: user.role, tenantId });
-        if (!roleDoc) {
-          roleDoc = await Role.findOne({
-            _id: user.role,
-            $or: [{ tenantId: { $exists: false } }, { tenantId: null }]
-          });
-        }
-      } else {
-        roleDoc = await Role.findById(user.role);
-      }
-
-      if (roleDoc) {
-        roleName = roleDoc.name as StaffRole;
-        roleId = roleDoc._id.toString();
-      } else {
-        console.error('Login error: Role not found by ID', { roleId: user.role, userId: user._id, tenantId });
-        await fallback();
-      }
-    }
-  } else {
-    console.error('Login error: User has no role assigned', { userId: user._id });
-    await fallback();
-  }
-
-  return { roleName, roleId };
+/**
+ * The role a new session carries. users.role_id is NOT NULL with a foreign key, so the role
+ * always exists; the Mongo-era fallbacks (role missing, guessed from the profile) are gone.
+ */
+function sessionRole(user: StaffSignInUser): { roleName: StaffRole; roleId: string } {
+  return { roleName: user.roleName as StaffRole, roleId: user.roleId };
 }
 
-async function auditLogin(user: any, roleName: string, ip: string, tenantId: string | null) {
+async function auditLogin(user: StaffSignInUser, roleName: string, ip: string, tenantId: string | null) {
   try {
     const { logLogin } = await import('@/lib/audit');
     const userAgent = (await headers()).get('user-agent') ?? undefined;
-    await logLogin(user._id.toString(), user.email, roleName, ip, userAgent, tenantId ?? undefined);
+    await logLogin(user.id, user.email, roleName, ip, userAgent, tenantId ?? undefined);
   } catch (error) {
     // Don't fail login if audit logging fails
     console.error('Error logging login:', error);
@@ -198,13 +121,13 @@ async function auditLogin(user: any, roleName: string, ip: string, tenantId: str
  * and attempts on suspended or closed accounts. Unknown emails have no account to name and
  * are only rate-limited.
  */
-async function auditFailedLogin(user: any, reason: string, ip: string, tenantId: string | null) {
+async function auditFailedLogin(user: StaffSignInUser, reason: string, ip: string, tenantId: string | null) {
   try {
     const { createAuditLog } = await import('@/lib/audit');
     await createAuditLog({
-      userId: user._id.toString(),
+      userId: user.id,
       userEmail: user.email,
-      userRole: (user.role as any)?.name,
+      userRole: user.roleName,
       tenantId: tenantId ?? user.tenantId ?? undefined,
       action: 'login',
       resource: 'system',
@@ -240,13 +163,6 @@ async function auditUnknownEmail(email: string, ip: string, tenantId: string | n
   } catch (error) {
     console.error('Error logging unknown-email sign-in:', error);
   }
-}
-
-function tenantUserQuery(email: string, tenantId: string | null): Record<string, unknown> {
-  // Find user by email within tenant scope if tenant exists
-  return tenantId
-    ? { email, tenantId }
-    : { email, $or: [{ tenantId: { $exists: false } }, { tenantId: null }] };
 }
 
 export async function login(
@@ -305,11 +221,7 @@ export async function login(
       };
     }
 
-    await connectDB();
-
-    const user = await User.findOne(tenantUserQuery(sanitizedEmail, tenantId))
-      .select('+password +tempPassword +tempPasswordExpiresAt')
-      .populate('role', 'name displayName');
+    const user = await findStaffUserForSignIn(sanitizedEmail, tenantId);
 
     // Always run bcrypt so response time does not reveal whether the account exists
     const passwordMatch = await bcrypt.compare(password, user?.password || getDummyHash());
@@ -340,7 +252,7 @@ export async function login(
       };
     }
 
-    if ((user.role as any)?.name === 'medical-representative' || user.medicalRepresentativeProfile) {
+    if (user.roleName === 'medical-representative' || user.isMedicalRep) {
       await auditFailedLogin(user, 'Medical representative account on the staff web login', ip, tenantId);
       return { errors: { email: [MOBILE_APP_ONLY] } };
     }
@@ -348,18 +260,11 @@ export async function login(
     await resetRateLimit(rateLimiters.authAccount.config, ip, accountKey);
 
     if (user.totpEnabled) {
-      await createPending2fa(user._id.toString(), tenantId ?? undefined);
+      await createPending2fa(user.id, tenantId ?? undefined);
       destination = '/login/2fa';
     } else {
-      const { roleName, roleId } = await resolveRole(user, tenantId);
-      await createSession(
-        user._id.toString(),
-        user.email,
-        roleName,
-        roleId,
-        tenantId || undefined,
-        user.sessionVersion ?? 0
-      );
+      const { roleName, roleId } = sessionRole(user);
+      await createSession(user.id, user.email, roleName, roleId, tenantId || undefined, user.sessionVersion);
       await auditLogin(user, roleName, ip, tenantId);
       await rememberLoginDevice(accountKey);
       revalidatePath('/dashboard');
@@ -422,8 +327,7 @@ export async function verifyLoginTotp(
       return { message: `Too many attempts. Please try again in ${waitMinutes} minute(s).` };
     }
 
-    await connectDB();
-    const user = await User.findById(pending.userId).populate('role', 'name displayName');
+    const user = await findStaffUserById(pending.userId);
     if (!user || user.status !== 'active' || !user.totpEnabled) {
       await clearPending2fa();
       return { message: 'Your sign-in attempt expired. Please sign in again.' };
@@ -431,13 +335,13 @@ export async function verifyLoginTotp(
 
     // Same rule as the password step: a pending sign-in started elsewhere (the rep login API)
     // must not end in a staff web session.
-    if ((user.role as any)?.name === 'medical-representative' || user.medicalRepresentativeProfile) {
+    if (user.roleName === 'medical-representative' || user.isMedicalRep) {
       await clearPending2fa();
       await auditFailedLogin(user, 'Medical representative account on the staff web login', ip, tenantId);
       return { message: MOBILE_APP_ONLY };
     }
 
-    if (!(await verifyUserTotp(user._id.toString(), code))) {
+    if (!(await verifyUserTotp(user.id, code))) {
       await auditFailedLogin(user, 'Wrong two-step code', ip, tenantId);
       return { errors: { code: ['Invalid or already used code. Please try again.'] } };
     }
@@ -445,15 +349,8 @@ export async function verifyLoginTotp(
     await resetRateLimit(rateLimiters.authAccount.config, ip, accountKey);
     await clearPending2fa();
 
-    const { roleName, roleId } = await resolveRole(user, tenantId);
-    await createSession(
-      user._id.toString(),
-      user.email,
-      roleName,
-      roleId,
-      tenantId || undefined,
-      user.sessionVersion ?? 0
-    );
+    const { roleName, roleId } = sessionRole(user);
+    await createSession(user.id, user.email, roleName, roleId, tenantId || undefined, user.sessionVersion);
     await auditLogin(user, roleName, ip, tenantId);
     await rememberLoginDevice(staffAccountKey(tenantId, sanitizeEmail(user.email)));
     revalidatePath('/dashboard');
@@ -504,18 +401,8 @@ export async function setPasswordWithToken(
       return { message: `Too many attempts. Please try again in ${Math.max(1, Math.ceil(blocked.retryAfter / 60))} minute(s).` };
     }
 
-    await connectDB();
     const tokenHash = hashInviteToken(token);
-    const user = await User.findOne({ inviteTokenHash: tokenHash })
-      .select('+inviteTokenHash +inviteExpiresAt email tenantId medicalRepresentativeProfile')
-      .lean<{
-        _id: { toString(): string };
-        email: string;
-        tenantId?: { toString(): string };
-        inviteTokenHash?: string;
-        inviteExpiresAt?: Date;
-        medicalRepresentativeProfile?: unknown;
-      } | null>();
+    const user = await findUserByInviteTokenHash(tokenHash);
     if (!user || !verifyInviteToken(token, user)) {
       return { message: INVALID_INVITE };
     }
@@ -530,19 +417,11 @@ export async function setPasswordWithToken(
 
     const passwordHash = await bcrypt.hash(password as string, 12);
     // Conditional on the same token so two concurrent submissions cannot both succeed.
-    const updated = await User.findOneAndUpdate(
-      { _id: user._id, inviteTokenHash: tokenHash, inviteExpiresAt: { $gt: new Date() } },
-      {
-        $set: { password: passwordHash, mustSetPassword: false },
-        $unset: { inviteTokenHash: 1, inviteExpiresAt: 1, tempPassword: 1, tempPasswordExpiresAt: 1 },
-      },
-      { new: false, projection: { _id: 1 } }
-    ).lean();
-    if (!updated) {
+    if (!(await setPasswordFromInvite(user.id, tokenHash, passwordHash))) {
       return { message: INVALID_INVITE };
     }
 
-    const userId = user._id.toString();
+    const userId = user.id;
     await revokeUserSessions(userId);
 
     try {
@@ -550,7 +429,7 @@ export async function setPasswordWithToken(
       await createAuditLog({
         userId,
         userEmail: user.email,
-        tenantId: user.tenantId?.toString(),
+        tenantId: user.tenantId ?? undefined,
         action: 'password_change',
         resource: 'user',
         resourceId: userId,
@@ -564,7 +443,7 @@ export async function setPasswordWithToken(
     return {
       success: true,
       // Medical representatives sign in through the mobile app; there is no web page to send them to.
-      ...(user.medicalRepresentativeProfile ? { mobileApp: true } : { loginPath: '/login' }),
+      ...(user.isMedicalRep ? { mobileApp: true } : { loginPath: '/login' }),
     };
   } catch (error: any) {
     console.error('Set password error:', { message: error?.message, name: error?.name });

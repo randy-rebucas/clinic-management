@@ -1,15 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Doctor from '@/models/Doctor';
+import { addDoctorNote, removeDoctorNote } from '@/lib/data/doctors';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import {
-  requireTenantSession,
-  isTenantSessionError,
-  tenantFilter,
-  isValidId,
-  notFound,
-} from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { doctorLabel, logDoctorChange } from '../../_lib/doctor-audit';
 
@@ -30,41 +23,27 @@ export async function POST(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Doctor');
 
     const parsed = await parseBody(request, noteSchema);
     if (isValidationError(parsed)) return parsed;
 
-    const note = {
-      note: parsed.data.note,
-      createdBy: session.userId,
-      createdAt: new Date(),
-      isImportant: parsed.data.isImportant || false,
-    };
-
-    const doctor = await Doctor.findOneAndUpdate(
-      tenantFilter(tenantId, { _id: id }),
-      { $push: { internalNotes: note } },
-      { new: true }
-    )
-      .select('title firstName lastName internalNotes')
-      .populate('internalNotes.createdBy', 'name')
-      .lean<{ _id: unknown; title?: string; firstName: string; lastName: string; internalNotes?: unknown[] } | null>();
-
-    if (!doctor) {
+    const note = { note: parsed.data.note, createdById: session.userId, isImportant: parsed.data.isImportant || false };
+    const added = await addDoctorNote(tenantId, id, note);
+    if (!added) {
       return notFound('Doctor');
     }
+    const { doctor, notes } = added;
 
     // The note itself stays out of the log: it is staff-only and the profile keeps it.
     await logDoctorChange(ctx, request, {
       action: 'update',
-      doctorId: doctor._id,
+      doctorId: doctor.id,
       description: `Added ${note.isImportant ? 'an important' : 'an'} internal note to ${doctorLabel(doctor)}`,
     });
 
-    return NextResponse.json({ success: true, data: { _id: doctor._id, internalNotes: doctor.internalNotes } });
+    return NextResponse.json({ success: true, data: { _id: doctor.id, internalNotes: notes } });
   } catch (error: any) {
     console.error('Error adding note:', error);
     return NextResponse.json(
@@ -86,7 +65,6 @@ export async function DELETE(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Doctor');
 
@@ -105,28 +83,18 @@ export async function DELETE(
       return NextResponse.json({ success: false, error: 'Invalid note index' }, { status: 400 });
     }
 
-    const doctor = await Doctor.findOne(tenantFilter(tenantId, { _id: id }));
-    if (!doctor) {
-      return notFound('Doctor');
-    }
-
-    const notes = doctor.internalNotes || [];
-    const at = noteId !== null ? notes.findIndex((n: any) => String(n._id) === noteId) : index < notes.length ? index : -1;
-    if (at === -1) return notFound('Note');
-    notes.splice(at, 1);
-    await doctor.save();
+    const removed = await removeDoctorNote(tenantId, id, noteId !== null ? { noteId: noteId.toLowerCase() } : { index });
+    if (removed === 'doctor') return notFound('Doctor');
+    if (removed === 'note') return notFound('Note');
+    const { doctor, notes } = removed;
 
     await logDoctorChange(ctx, request, {
       action: 'update',
-      doctorId: doctor._id,
+      doctorId: doctor.id,
       description: `Removed an internal note from ${doctorLabel(doctor)}`,
     });
 
-    const fresh = await Doctor.findOne(tenantFilter(tenantId, { _id: id }))
-      .select('internalNotes')
-      .populate('internalNotes.createdBy', 'name')
-      .lean();
-    return NextResponse.json({ success: true, data: fresh });
+    return NextResponse.json({ success: true, data: { _id: doctor.id, internalNotes: notes } });
   } catch (error: any) {
     console.error('Error deleting note:', error);
     return NextResponse.json(

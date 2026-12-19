@@ -1,18 +1,16 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { Types } from 'mongoose';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/platform-config', () => ({ getPlatformFees: vi.fn(), getPlanPricing: vi.fn() }));
 vi.mock('@/lib/paymongo', () => ({ createCheckoutSession: vi.fn(), isPayMongoConfigured: vi.fn() }));
-vi.mock('@/models/RepAiUsage', () => ({ default: { updateOne: vi.fn(), findOne: vi.fn() } }));
+vi.mock('@/lib/data/reps', () => ({ reserveAiActionRow: vi.fn(), releaseAiActionRow: vi.fn(), addAiTokens: vi.fn(), aiActionsUsed: vi.fn() }));
 
-import RepAiUsage from '@/models/RepAiUsage';
+import { reserveAiActionRow } from '@/lib/data/reps';
 import { manilaMonth, nextMonthStart, reserveAiAction } from '@/lib/rep-ai-usage';
 import { composeNotes } from '@/lib/rep-ai';
 import type { VisitNoteDraft } from '@/lib/rep-ai-schema';
 
-const USER = new Types.ObjectId();
+const USER = '64b000000000000000000a01';
 
 describe('AI allowance months', () => {
   it('counts months on Manila time', () => {
@@ -30,27 +28,24 @@ describe('AI allowance months', () => {
 describe('reserveAiAction', () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it('takes an action while under the limit', async () => {
-    vi.mocked(RepAiUsage.updateOne).mockResolvedValue({} as any);
-    expect(await reserveAiAction(USER, 20, 'visitNote')).toBe(true);
-    const [filter, update, opts] = vi.mocked(RepAiUsage.updateOne).mock.calls[0] as any;
-    expect(filter.actions).toEqual({ $lt: 20 });
-    expect(update.$inc).toEqual({ actions: 1, 'byFeature.visitNote': 1 });
-    expect(opts).toEqual({ upsert: true });
+  it('takes an action while under the limit, in the Manila month', async () => {
+    vi.mocked(reserveAiActionRow).mockResolvedValue(true);
+    expect(await reserveAiAction(USER, 20, 'visitNote', new Date('2026-11-30T16:00:00Z'))).toBe(true);
+    expect(reserveAiActionRow).toHaveBeenCalledWith(USER, '2026-12', 20, 'visitNote');
   });
 
-  it('says no when the month is used up (the upsert hits the unique index)', async () => {
-    vi.mocked(RepAiUsage.updateOne).mockRejectedValue(Object.assign(new Error('dup'), { code: 11000 }));
+  it('says no when the month is used up (the guarded upsert changes nothing)', async () => {
+    vi.mocked(reserveAiActionRow).mockResolvedValue(false);
     expect(await reserveAiAction(USER, 20, 'visitBrief')).toBe(false);
   });
 
   it('never calls the database with no allowance', async () => {
     expect(await reserveAiAction(USER, 0, 'visitNote')).toBe(false);
-    expect(RepAiUsage.updateOne).not.toHaveBeenCalled();
+    expect(reserveAiActionRow).not.toHaveBeenCalled();
   });
 
   it('passes other errors on', async () => {
-    vi.mocked(RepAiUsage.updateOne).mockRejectedValue(new Error('down'));
+    vi.mocked(reserveAiActionRow).mockRejectedValue(new Error('down'));
     await expect(reserveAiAction(USER, 20, 'visitNote')).rejects.toThrow('down');
   });
 });

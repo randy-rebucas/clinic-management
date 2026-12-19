@@ -62,7 +62,7 @@ describe('logging', () => {
     await logReportOpened(who, request, 'income', { start: start('2026-10-01'), end: end('2026-10-31') }, TZ);
     expect(createAuditLog).not.toHaveBeenCalled();
     expect(recentlyLogged).toHaveBeenLastCalledWith(
-      expect.objectContaining({ action: 'view', resource: 'report', 'metadata.report': 'income', 'metadata.from': '2026-10-01', 'metadata.to': '2026-10-31' }),
+      expect.objectContaining({ action: 'view', resource: 'report', metadata: { report: 'income', from: '2026-10-01', to: '2026-10-31' } }),
       5
     );
   });

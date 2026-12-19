@@ -4,21 +4,20 @@ import { NextRequest } from 'next/server';
 vi.mock('next/server', async (orig) => ({ ...(await orig<typeof import('next/server')>()), after: (fn: () => unknown) => fn() }));
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/email', () => ({ sendEmail: vi.fn().mockResolvedValue({ success: true }), escapeHtml: (s: string) => s }));
 vi.mock('@/lib/platform-auth', () => ({ platformAdminEmails: () => ['ops@myclinicsoft.test'] }));
 vi.mock('@/lib/notify', () => ({ notifyStaff: vi.fn() }));
 vi.mock('@/lib/push-notifications', () => ({ sendPushToUserDevices: vi.fn().mockResolvedValue({ sent: true }) }));
-vi.mock('@/models/MedicalRepresentative', () => ({ default: { findOne: vi.fn() } }));
-vi.mock('@/models/SupportRequest', () => ({ default: { findOne: vi.fn(), updateOne: vi.fn(), create: vi.fn() } }));
+vi.mock('@/lib/data/reps', () => ({ repPushEnabledForUser: vi.fn() }));
+vi.mock('@/lib/data/support', () => ({ appendSupportReply: vi.fn(), createSupportRequest: vi.fn() }));
 vi.mock('@/app/api/medical-representatives/_lib/rep-session', () => ({
   requireRepSession: vi.fn(),
   isRepSessionError: () => false,
+  repOwner: (rep: any) => ({ userId: rep.session.userId, tenantId: null }),
 }));
 
-import { Types } from 'mongoose';
-import SupportRequest from '@/models/SupportRequest';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { appendSupportReply, createSupportRequest } from '@/lib/data/support';
+import { repPushEnabledForUser } from '@/lib/data/reps';
 import { notifyStaff } from '@/lib/notify';
 import { sendPushToUserDevices } from '@/lib/push-notifications';
 import { sendEmail } from '@/lib/email';
@@ -31,9 +30,12 @@ const TENANT = '507f1f77bcf86cd799439011';
 const USER = '507f1f77bcf86cd799439044';
 
 const ticket = (t: Record<string, unknown>) =>
-  vi.mocked(SupportRequest.findOne).mockReturnValue({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(t) }) } as any);
-const repProfile = (p: Record<string, unknown> | null) =>
-  vi.mocked(MedicalRepresentative.findOne).mockReturnValue({ select: () => ({ lean: async () => p }) } as any);
+  vi.mocked(appendSupportReply).mockImplementation(async (opts) => ({
+    ticket: { id: ID, tenantId: null, userId: null, source: null, ...t } as any,
+    status: opts.nextStatus(t.status as any),
+  }));
+const repProfile = (p: { notificationsEnabled: boolean } | null) =>
+  vi.mocked(repPushEnabledForUser).mockResolvedValue(p ? p.notificationsEnabled : null);
 
 describe('support notifications to medical reps', () => {
   beforeEach(() => {
@@ -65,7 +67,7 @@ describe('support notifications to medical reps', () => {
       expect.objectContaining({ title: 'Support replied: Login', body: 'Fixed.', tag: 'notification-b1', priority: 'high', data: { screen: 'support', id: ID, notificationId: 'n1' } }),
       { honorQuietHours: true }
     );
-    expect(vi.mocked(MedicalRepresentative.findOne).mock.calls[0][0]).toEqual({ userId: USER });
+    expect(vi.mocked(repPushEnabledForUser).mock.calls[0][0]).toBe(USER);
   });
 
   it('“resolved” (and older requests with no source and no clinic) take the same route', async () => {
@@ -77,7 +79,7 @@ describe('support notifications to medical reps', () => {
   it('skips the push for a rep who switched notifications off, but keeps the in-app notification', async () => {
     repProfile({ notificationsEnabled: false });
     await notifyRequesterInApp({ userId: USER, source: 'medical-rep' }, ID, 'Resolved: Login', 'Marked resolved.');
-    await vi.waitFor(() => expect(MedicalRepresentative.findOne).toHaveBeenCalled());
+    await vi.waitFor(() => expect(repPushEnabledForUser).toHaveBeenCalled());
     expect(notifyStaff).toHaveBeenCalledTimes(1);
     expect(sendPushToUserDevices).not.toHaveBeenCalled();
   });
@@ -85,7 +87,7 @@ describe('support notifications to medical reps', () => {
   it('pushes nothing when the in-app notification reached no one', async () => {
     vi.mocked(notifyStaff).mockResolvedValue({ recipients: 0, batchId: 'b0', notificationIds: [] });
     await notifyRequesterInApp({ userId: USER, source: 'medical-rep' }, ID, 'Resolved: Login', 'Marked resolved.');
-    expect(MedicalRepresentative.findOne).not.toHaveBeenCalled();
+    expect(repPushEnabledForUser).not.toHaveBeenCalled();
     expect(sendPushToUserDevices).not.toHaveBeenCalled();
   });
 
@@ -100,11 +102,11 @@ describe('support notifications to medical reps', () => {
 });
 
 describe('POST /api/medical-representatives/support', () => {
-  const REQ_ID = new Types.ObjectId('507f1f77bcf86cd7994390ab');
+  const REQ_ID = '507f1f77bcf86cd7994390ab';
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(requireRepSession).mockResolvedValue({ ownerFilter: { userId: new Types.ObjectId(USER) }, session: { email: 'rep@pharma.test', userId: USER } } as any);
-    vi.mocked(SupportRequest.create).mockResolvedValue({ _id: REQ_ID } as any);
+    vi.mocked(requireRepSession).mockResolvedValue({ ownerFilter: { userId: String(USER) }, session: { email: 'rep@pharma.test', userId: USER } } as any);
+    vi.mocked(createSupportRequest).mockResolvedValue({ id: REQ_ID, createdAt: new Date() });
   });
 
   it('answers the same short reference as emails and the console, and tells the platform team list', async () => {
@@ -116,6 +118,7 @@ describe('POST /api/medical-representatives/support', () => {
     );
     expect(res.status).toBe(200);
     expect((await res.json()).reference).toBe('SR-4390AB');
+    expect(vi.mocked(createSupportRequest).mock.calls[0][0]).toMatchObject({ userId: USER, tenantId: null, source: 'medical-rep', category: 'technical' });
     await vi.waitFor(() => expect(sendEmail).toHaveBeenCalled());
     const mail = vi.mocked(sendEmail).mock.calls[0][0] as any;
     expect(mail.to).toEqual(['ops@myclinicsoft.test']);

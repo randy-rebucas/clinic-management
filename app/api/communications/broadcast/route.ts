@@ -1,16 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { broadcastAudience } from '@/lib/data/patients';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { notifyPatients, MAX_PATIENT_RECIPIENTS } from '@/lib/notify';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { escapeHtml } from '@/lib/document-protection';
 import { sendSMS, smsSent } from '@/lib/sms';
 import { checkSubscriptionLimit } from '@/lib/subscription-limits';
 import { sendEmail } from '@/lib/email';
-import { sanitizeSearch } from '@/lib/utils';
 
 const broadcastSchema = z.object({
   title: z.string().trim().min(1).max(200),
@@ -38,8 +36,6 @@ export async function POST(request: NextRequest) {
   const { title, message, channels, filters } = parsed.data;
 
   try {
-    await connectDB();
-
     if (channels.includes('sms')) {
       const plan = await checkSubscriptionLimit(ctx.tenantId, 'useFeature', 'broadcastMessaging');
       if (!plan.allowed) {
@@ -50,20 +46,7 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const patientQuery: Record<string, unknown> = patientTenantFilter(ctx.tenantId, { active: { $ne: false } });
-    if (filters) {
-      if (filters.city) {
-        patientQuery['address.city'] = { $regex: sanitizeSearch(filters.city), $options: 'i' };
-      }
-      if (filters.hasInsurance) {
-        patientQuery.$or = [
-          { 'identifiers.philHealth': { $exists: true, $ne: null } },
-          { 'identifiers.other': { $exists: true, $ne: null } },
-        ];
-      }
-    }
-
-    const patients = await Patient.find(patientQuery).select('_id firstName lastName email phone').limit(MAX_PATIENT_RECIPIENTS);
+    const patients = await broadcastAudience(ctx.tenantId, { city: filters?.city, hasInsurance: filters?.hasInsurance }, MAX_PATIENT_RECIPIENTS);
 
     const results = {
       totalPatients: patients.length,

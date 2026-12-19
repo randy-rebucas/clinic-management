@@ -26,21 +26,6 @@ export const LAB_STAFF_TRANSITIONS: Record<string, string[]> = {
 /** Fields that change what a result says; editing them after review undoes the review. */
 export const RESULT_FIELDS = ['results', 'resultDate', 'interpretation', 'referenceRanges', 'abnormalFlags'];
 
-/** Mongo `$expr` that is true when any value in `abnormalFlags` is high or low. */
-export const HAS_ABNORMAL_EXPR = {
-  $gt: [
-    {
-      $size: {
-        $filter: {
-          input: { $objectToArray: { $ifNull: ['$abnormalFlags', {}] } },
-          cond: { $in: ['$$this.v', ['high', 'low']] },
-        },
-      },
-    },
-    0,
-  ],
-};
-
 /** How long an unfinished order has been waiting, in whole days since it was ordered. */
 export const WAIT_BUCKETS = [
   { key: '0-1', label: 'Today or yesterday', short: '0–1 d', min: 0, max: 1 },

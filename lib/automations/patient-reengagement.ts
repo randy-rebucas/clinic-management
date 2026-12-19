@@ -2,15 +2,12 @@
 // Identifies inactive patients (no visit in X months) and sends a friendly
 // re-engagement message encouraging them to book an appointment.
 
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
-import Appointment from '@/models/Appointment';
+import { inactivePatients, markPatientSent } from '@/lib/data/automations';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
-import { Types } from 'mongoose';
 import { forEachTenant, errorMessage, type AutomationTenant } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 /** Patients with no visit for this many months are considered inactive */
 const INACTIVE_MONTHS = 6;
@@ -31,7 +28,7 @@ export interface PatientReengagementResult {
 
 async function processTenant(tenant: AutomationTenant): Promise<PatientReengagementResult> {
   const result: PatientReengagementResult = { processed: 0, contacted: 0, skipped: 0, failed: 0, errors: [] };
-  const tenantId = tenant.tenantObjectId;
+  const tenantId = tenant.tenantId;
 
   const now = new Date();
   const cutoffDate = new Date(now);
@@ -41,32 +38,8 @@ async function processTenant(tenant: AutomationTenant): Promise<PatientReengagem
   const settings = await getSettings(tenant.tenantId);
   const clinicName = settings.clinicName || tenant.name || 'The Clinic';
 
-  const [recentVisitPatientIds, recentApptPatientIds, pastVisitPatientIds] = await Promise.all([
-    Visit.distinct('patient', { tenantId, date: { $gte: cutoffDate } }),
-    Appointment.distinct('patient', {
-      tenantId,
-      $or: [{ appointmentDate: { $gte: cutoffDate } }, { scheduledAt: { $gte: cutoffDate } }],
-      status: { $in: ['pending', 'scheduled', 'confirmed', 'completed'] },
-    }),
-    Visit.distinct('patient', { tenantId }),
-  ]);
-
-  const recentIds = new Set([...recentVisitPatientIds.map(String), ...recentApptPatientIds.map(String)]);
   // Patients who have visited before (not brand new) but not recently.
-  const inactiveIds = pastVisitPatientIds.filter((id: unknown) => !recentIds.has(String(id)));
-  if (inactiveIds.length === 0) return result;
-
-  const patients = await Patient.find({
-    _id: { $in: inactiveIds },
-    tenantIds: tenantId,
-    active: { $ne: false },
-    $and: [
-      { $or: [{ email: { $exists: true, $nin: [null, ''] } }, { phone: { $exists: true, $nin: [null, ''] } }] },
-      { $or: [{ reengagementSentAt: { $exists: false } }, { reengagementSentAt: null }, { reengagementSentAt: { $lt: recontactCutoff } }] },
-    ],
-  })
-    .select('_id firstName lastName email phone')
-    .limit(BATCH_LIMIT);
+  const patients = await inactivePatients(tenant.tenantId, cutoffDate, recontactCutoff, BATCH_LIMIT);
 
   for (const patient of patients) {
     result.processed++;
@@ -107,7 +80,7 @@ async function processTenant(tenant: AutomationTenant): Promise<PatientReengagem
       result.errors.push(`Patient ${patient._id}: ${errorMessage(err)}`);
     }
 
-    await Patient.updateOne({ _id: patient._id }, { $set: { reengagementSentAt: new Date() } }).catch((err) =>
+    await markPatientSent(patient._id, 'reengagementSentAt').catch((err) =>
       result.errors.push(`Marker ${patient._id}: ${errorMessage(err)}`)
     );
   }
@@ -120,10 +93,8 @@ async function processTenant(tenant: AutomationTenant): Promise<PatientReengagem
  * Without a tenantId every active tenant is processed.
  */
 export async function processPatientReengagement(
-  tenantId?: Types.ObjectId | string
+  tenantId?: IdLike | string
 ): Promise<PatientReengagementResult> {
-  await connectDB();
-
   const total: PatientReengagementResult = { processed: 0, contacted: 0, skipped: 0, failed: 0, errors: [] };
   try {
     const runs = await forEachTenant(tenantId, processTenant);

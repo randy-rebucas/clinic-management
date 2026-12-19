@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { logPrinted } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import mongoose, { Types } from 'mongoose';
-import Invoice from '@/models/Invoice';
+import { isHexId } from '@/lib/db/ids';
+import { getInvoice } from '@/lib/data/invoices';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getSettings } from '@/lib/settings';
-import { issueSeal, tenantScopedQuery, IssuedSeal } from '@/lib/document-seal';
+import { issueSeal, IssuedSeal } from '@/lib/document-seal';
 import { escapeHtml as e, sealedDocumentParts } from '@/lib/document-protection';
 import { documentResponse, pdfFilename } from '@/lib/pdf';
 import { birSettingsOf } from '@/lib/bir';
@@ -31,10 +30,8 @@ export async function GET(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
-    const query = id ? tenantScopedQuery(id, tenantId) : null;
-    if (!query) {
+    if (!id || !isHexId(id.toLowerCase())) {
       return NextResponse.json(
         { success: false, error: 'Invalid invoice ID' },
         { status: 400 }
@@ -42,14 +39,12 @@ export async function GET(
     }
 
     const load = () =>
-      Invoice.findOne(query)
-        .populate({
-          path: 'patient',
-          select: 'firstName lastName patientCode email phone dateOfBirth address',
-          match: patientTenantFilter(tenantId),
-        })
-        .populate('visit', 'visitCode date')
-        .populate('createdBy', 'name email');
+      getInvoice(tenantId, id, {
+        patientFields: ['firstName', 'lastName', 'patientCode', 'email', 'phone', 'dateOfBirth', 'address'],
+        visitFields: ['visitCode', 'date'],
+        creatorFields: ['name', 'email'],
+        services: true,
+      });
     let invoice = await load();
 
     if (!invoice) {
@@ -86,7 +81,7 @@ export async function GET(
       if (!invoice) return NextResponse.json({ success: false, error: 'Invoice not found' }, { status: 404 });
     }
 
-    // Seal is computed from the stored record, before any display-only population below
+    // The seal hashes the stored record: ids, not the populated names and services.
     const seal = await issueSeal({
       request,
       documentType: 'receipt',
@@ -95,40 +90,10 @@ export async function GET(
       userId: session.userId,
     });
 
-    // Manually populate items.serviceId if needed (convert to plain object first)
-    const invoiceData = invoice.toObject ? invoice.toObject() : invoice;
+    const invoiceData: Record<string, any> = invoice;
     // The patient's data was erased; the invoice is kept for BIR with the buyer as they were.
     if (invoiceData.billedTo?.name) {
       invoiceData.patient = { _id: invoiceData.patient?._id, firstName: invoiceData.billedTo.name, address: invoiceData.billedTo.address };
-    }
-    
-    // Populate serviceId for each item if it exists
-    if (invoiceData.items && Array.isArray(invoiceData.items)) {
-      const Service = mongoose.models.Service;
-      if (Service) {
-        const populatedItems = await Promise.all(
-          invoiceData.items.map(async (item: any) => {
-            if (item.serviceId && typeof item.serviceId === 'object' && item.serviceId._id) {
-              // Already populated
-              return item;
-            }
-            if (item.serviceId && Types.ObjectId.isValid(String(item.serviceId))) {
-              try {
-                const service = await Service.findOne({ _id: item.serviceId, tenantId: new Types.ObjectId(tenantId) })
-                  .select('name code category unitPrice')
-                  .lean();
-                if (service) {
-                  item.serviceId = service;
-                }
-              } catch (err) {
-                // Silently skip if service not found
-              }
-            }
-            return item;
-          })
-        );
-        invoiceData.items = populatedItems;
-      }
     }
 
     // Generate HTML for printable receipt (EOR - Electronic Official Receipt)

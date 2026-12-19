@@ -1,12 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Doctor from '@/models/Doctor';
-import User from '@/models/User';
+import { getDoctor, myDoctorProfileId } from '@/lib/data/doctors';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import {
   requireTenantSession,
   isTenantSessionError,
-  tenantFilter,
   isValidId,
   notFound,
 } from '@/lib/api/tenant-session';
@@ -23,16 +20,13 @@ export async function GET(
   const { session, tenantId } = ctx;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Doctor');
 
     // Admins and accountants see any doctor; a doctor only sees their own report.
     if (!isAdmin(session) && session.role !== 'accountant') {
-      const user = session.role === 'doctor'
-        ? await User.findOne(tenantFilter(tenantId, { _id: session.userId })).select('doctorProfile').lean() as any
-        : null;
-      if (!user?.doctorProfile || String(user.doctorProfile) !== id) {
+      const mine = session.role === 'doctor' ? await myDoctorProfileId(tenantId, session.userId) : null;
+      if (!mine || mine !== id) {
         return refuseAccess(session, 'Unauthorized', 'reports');
       }
     }
@@ -47,9 +41,7 @@ export async function GET(
       return NextResponse.json({ success: false, error: 'Invalid date range' }, { status: 400 });
     }
 
-    const doctor = await Doctor.findOne(tenantFilter(tenantId, { _id: id }))
-      .populate('specializationId', 'name description category')
-      .lean() as any;
+    const doctor = await getDoctor(tenantId, id);
     if (!doctor) {
       return notFound('Doctor');
     }

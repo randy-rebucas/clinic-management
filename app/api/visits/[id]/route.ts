@@ -1,21 +1,15 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import mongoose from 'mongoose';
-import Visit from '@/models/Visit';
-import Queue from '@/models/Queue';
-import Patient from '@/models/Patient';
-import User from '@/models/User';
-import Prescription from '@/models/Prescription';
-import LabResult from '@/models/LabResult';
-import Imaging from '@/models/Imaging';
-import Procedure from '@/models/Procedure';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { logRecordOpened } from '@/lib/audit';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { updateVisitSchema, signatureWithMetadata, touchesAttestedFields } from '@/lib/visit-schema';
 import { findConsultBlocker } from '@/lib/queue-consult';
 import { callNextPatient } from '@/lib/automations/queue-auto-call';
+import { newestEntryOfPatient, updateQueueEntry, type QueueValues } from '@/lib/data/queue';
+import { patientAtClinic } from '@/lib/data/appointments';
+import { findTenantAccount } from '@/lib/data/users';
+import { VisitInputError, deleteVisit, getVisit, populateVisits, updateVisit, visitDocs } from '@/lib/data/visits';
 
 export async function GET(
   request: NextRequest,
@@ -23,7 +17,7 @@ export async function GET(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'visits', 'read');
   if (permissionCheck) {
@@ -31,11 +25,6 @@ export async function GET(
   }
 
   try {
-    await connectDB();
-
-    // Ensure all models are registered before populate
-    void [Prescription, LabResult, Imaging, Procedure, mongoose.models];
-
     const { id } = await params;
     if (!isValidId(id)) {
       return NextResponse.json(
@@ -44,20 +33,12 @@ export async function GET(
       );
     }
 
-    const sameTenant = { tenantId: tenantObjectId };
-    // File contents stay out of the JSON; they open through ./files/[fileId].
-    const visit = await Visit.findOne(tenantFilter(tenantId, { _id: id }))
-      .select('-attachments.url')
-      .populate({ path: 'patient', select: 'firstName lastName patientCode email phone', match: { tenantIds: tenantObjectId } })
-      .populate('provider', 'name email')
-      .populate({ path: 'prescriptions', match: sameTenant })
-      .populate({ path: 'labsOrdered', match: sameTenant })
-      .populate({ path: 'imagingOrdered', match: sameTenant })
-      .populate({ path: 'proceduresPerformed', match: sameTenant });
+    // File contents stay out of the JSON; they open through ./files/[fileId]. The linked orders are ids.
+    const visit = await getVisit(tenantId, id);
 
     if (!visit) return notFound('Visit');
     after(() =>
-      logRecordOpened({ session, tenantId, resource: 'visit', resourceId: id, patientId: (visit.patient as any)?._id, request })
+      logRecordOpened({ session, tenantId, resource: 'visit', resourceId: id, patientId: (visit.patient as { _id?: string } | null)?._id, request })
     );
     return NextResponse.json({ success: true, data: visit });
   } catch (error: any) {
@@ -75,7 +56,7 @@ export async function PUT(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'visits', 'update');
   if (permissionCheck) {
@@ -83,7 +64,6 @@ export async function PUT(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Visit');
 
@@ -91,13 +71,8 @@ export async function PUT(
     if (isValidationError(parsed)) return parsed;
     const body = parsed.data;
 
-    const query = tenantFilter(tenantId, { _id: id });
-    const oldVisit = await Visit.findOne(query).select('status').lean() as any;
-    if (!oldVisit) return notFound('Visit');
-
     if (body.patient) {
-      const patient = await Patient.exists({ _id: body.patient, tenantIds: tenantObjectId });
-      if (!patient) {
+      if (!(await patientAtClinic(tenantId, body.patient))) {
         return NextResponse.json(
           { success: false, error: 'Invalid patient selected. Please select a patient from this clinic.' },
           { status: 400 }
@@ -105,39 +80,32 @@ export async function PUT(
       }
     }
     if (body.provider && body.provider !== session.userId) {
-      const provider = await User.exists({ _id: body.provider, tenantId: tenantObjectId });
+      const provider = await findTenantAccount(tenantId, { id: body.provider.toLowerCase() });
       if (!provider) {
         return NextResponse.json({ success: false, error: 'Invalid provider' }, { status: 400 });
       }
     }
 
-    const update: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(body)) {
-      if (value !== undefined) update[key] = value;
-    }
+    const update: Parameters<typeof updateVisit>[2] = { ...body };
     if (body.digitalSignature) {
       update.digitalSignature = signatureWithMetadata(body.digitalSignature, session.userId, request);
     }
     if (touchesAttestedFields(body)) update.contentAuthor = session.userId;
 
+    const saved = await updateVisit(tenantId, id, update);
+    if (!saved) return notFound('Visit');
+    const oldVisit = { status: saved.before };
     const statusChangedToClosed = oldVisit.status !== 'closed' && body.status === 'closed';
 
-    const visit = await Visit.findOneAndUpdate(query, { $set: update }, {
-      new: true,
-      runValidators: true,
-      projection: { 'attachments.url': 0 },
+    const [visit] = await populateVisits(tenantId, await visitDocs([saved.row], { attachments: true, links: true }), {
+      patientFields: ['firstName', 'lastName', 'patientCode', 'email', 'phone'],
     });
-
-    if (!visit) return notFound('Visit');
-
-    await visit.populate({ path: 'patient', select: 'firstName lastName patientCode email phone', match: { tenantIds: tenantObjectId } });
-    await visit.populate('provider', 'name email');
 
     let nextCalled: Awaited<ReturnType<typeof callNextPatient>> = null;
 
     // Update queue status based on visit status change
     if (body.status && oldVisit.status !== body.status) {
-      const queueStatusMap: Record<string, string> = {
+      const queueStatusMap: Record<string, 'in-progress' | 'completed' | 'cancelled'> = {
         'open': 'in-progress',
         'closed': 'completed',
         'cancelled': 'cancelled'
@@ -147,37 +115,36 @@ export async function PUT(
 
       if (newQueueStatus) {
         try {
-          const updateData: any = { status: newQueueStatus };
+          const updateData: QueueValues = { status: newQueueStatus };
           if (newQueueStatus === 'completed') {
             updateData.completedAt = new Date();
           }
 
-          const liveEntry = tenantFilter(tenantId, {
-            patient: (visit.patient as any)?._id || visit.patient,
-            // Closing a visit finishes a patient at the lab too; opening a note never pulls them back in.
-            status: { $in: newQueueStatus === 'in-progress' ? ['waiting', 'in-progress'] : ['waiting', 'in-progress', 'away'] },
-          });
+          // Closing a visit finishes a patient at the lab too; opening a note never pulls them back in.
+          const entry = await newestEntryOfPatient(
+            tenantId,
+            saved.row.patientId,
+            newQueueStatus === 'in-progress' ? ['waiting', 'in-progress'] : ['waiting', 'in-progress', 'away']
+          );
           // Opening a note doesn't jump the line: a waiting patient stays waiting while their doctor is busy.
-          const entry = newQueueStatus === 'in-progress'
-            ? await Queue.findOne(liveEntry).sort({ queuedAt: -1 }).select('status doctor').lean() as any
-            : null;
-          const blocked = entry?.status === 'waiting' && await findConsultBlocker(tenantObjectId, entry);
+          const blocked =
+            newQueueStatus === 'in-progress' &&
+            entry?.status === 'waiting' &&
+            (await findConsultBlocker(tenantId, { _id: entry.id, doctor: entry.doctorId }));
 
-          if (!blocked) {
-            const before = await Queue.findOneAndUpdate(
-              liveEntry,
-              { $set: updateData },
-              { new: false, sort: { queuedAt: -1 } } // Update most recent queue entry
-            ) as { status: string; doctor?: mongoose.Types.ObjectId } | null;
+          if (entry && !blocked) {
+            const before = entry;
+            // Only if it hasn't moved since it was read; a desk that got there first wins.
+            await updateQueueEntry(entry, updateData, { guardStatus: true });
             // Only a patient leaving consult frees the doctor, not closing the note of someone at the lab.
-            if (newQueueStatus === 'completed' && before?.status === 'in-progress') {
-              nextCalled = await callNextPatient(tenantObjectId, before.doctor);
+            if (newQueueStatus === 'completed' && before.status === 'in-progress') {
+              nextCalled = await callNextPatient(tenantId, before.doctorId);
             }
             // The line moved; calling someone in above already takes care of this.
             if (before && !nextCalled) {
               after(() =>
                 import('@/lib/automations/queue-notifications')
-                  .then(({ notifyQueuePositions }) => notifyQueuePositions(tenantObjectId))
+                  .then(({ notifyQueuePositions }) => notifyQueuePositions(tenantId))
                   .catch((error) => console.error('Error updating the queue after a visit change:', error))
               );
             }
@@ -196,7 +163,7 @@ export async function PUT(
         const { updatePrescriptionFromVisit } = await import('@/lib/automations/prescription-from-visit');
         const prescription = await updatePrescriptionFromVisit({
           visitId: visit._id,
-          tenantId: tenantObjectId,
+          tenantId: ctx.tenantId,
           createdBy: session.userId,
           shouldSendNotification: oldVisit.status === 'draft',
         });
@@ -212,14 +179,14 @@ export async function PUT(
     // after() keeps the work alive past the response on serverless runtimes.
     if (statusChangedToClosed) {
       const visitId = visit._id;
-      const hasFollowUp = !!visit.followUpDate;
+      const hasFollowUp = !!saved.row.followUpDate;
       after(async () => {
         const { generateInvoiceForVisit } = await import('@/lib/automations/invoice-generation');
         const { notifyFrontDeskOfClosedVisit, notifyFrontDeskToDispense } = await import('@/lib/automations/front-desk');
         try {
           await generateInvoiceForVisit({
             visitId,
-            tenantId: tenantObjectId,
+            tenantId,
             createdBy: session.userId,
             sendNotification: true,
             sendEmail: true,
@@ -230,8 +197,8 @@ export async function PUT(
         // After the invoice exists, so the front desk is sent straight to it.
         // The prescription was made from the treatment plan above, before the response.
         await Promise.all([
-          notifyFrontDeskOfClosedVisit({ visitId, tenantId: tenantObjectId, closedBy: session.userId }),
-          notifyFrontDeskToDispense({ visitId, tenantId: tenantObjectId, closedBy: session.userId }),
+          notifyFrontDeskOfClosedVisit({ visitId, tenantId, closedBy: session.userId }),
+          notifyFrontDeskToDispense({ visitId, tenantId, closedBy: session.userId }),
         ]);
 
         if (hasFollowUp) {
@@ -239,7 +206,7 @@ export async function PUT(
             const { scheduleFollowupAppointment } = await import('@/lib/automations/followup-scheduling');
             await scheduleFollowupAppointment({
               visitId,
-              tenantId: tenantObjectId,
+              tenantId,
               sendNotification: true,
               sendEmail: true,
               sendSMS: true,
@@ -253,7 +220,7 @@ export async function PUT(
           const { sendVisitSummary } = await import('@/lib/automations/visit-summaries');
           await sendVisitSummary({
             visitId,
-            tenantId: tenantObjectId,
+            tenantId,
             sendSMS: true,
             sendEmail: true,
             sendNotification: true,
@@ -266,13 +233,10 @@ export async function PUT(
 
     return NextResponse.json({ success: true, data: visit, prescriptionId, nextCalled });
   } catch (error: any) {
-    console.error('Error updating visit:', error);
-    if (error.name === 'ValidationError' || error.name === 'CastError') {
-      return NextResponse.json(
-        { success: false, error: 'Invalid visit data' },
-        { status: 400 }
-      );
+    if (error instanceof VisitInputError) {
+      return NextResponse.json({ success: false, error: 'Invalid visit data' }, { status: 400 });
     }
+    console.error('Error updating visit:', error);
     return NextResponse.json(
       { success: false, error: 'Failed to update visit' },
       { status: 500 }
@@ -293,12 +257,21 @@ export async function DELETE(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Visit');
 
-    const visit = await Visit.findOneAndDelete(tenantFilter(ctx.tenantId, { _id: id }));
-    if (!visit) return notFound('Visit');
+    const result = await deleteVisit(ctx.tenantId, id);
+    if (result === 'missing') return notFound('Visit');
+    if (result === 'has-records') {
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'VISIT_HAS_RECORDS',
+          error: "This visit has prescriptions, lab tests, a bill or other records, so it can't be deleted. Cancel the visit instead.",
+        },
+        { status: 409 }
+      );
+    }
     return NextResponse.json({ success: true, data: {} });
   } catch (error) {
     console.error('Error deleting visit:', error);

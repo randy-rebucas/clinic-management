@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { readPayPageToken, submitPaymentClaim } from '@/lib/payments/invoice-pay';
+import { readJson } from '@/lib/api/validate';
 
 const Body = z
   .object({
@@ -27,7 +28,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   const perInvoice = await applyRateLimit(request, rateLimiters.publicWritePhone, `pay-claim:${t.invoiceId}`);
   if (perInvoice) return perInvoice;
 
-  const body = Body.safeParse(await request.json().catch(() => null));
+  const body = Body.safeParse(await readJson(request).catch(() => null));
   if (!body.success) return NextResponse.json({ success: false, error: body.error.issues[0]?.message ?? 'Check the details.' }, { status: 400 });
   const r = await submitPaymentClaim(token, body.data);
   if (!r.ok) return NextResponse.json({ success: false, error: r.error }, { status: r.status });

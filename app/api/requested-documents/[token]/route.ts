@@ -1,7 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import DocumentRequest from '@/models/DocumentRequest';
-import '@/models/User';
+import { getDocumentRequest, noteDocumentRequestDownload } from '@/lib/data/document-requests';
 import { htmlToPdf, pdfHeaders } from '@/lib/pdf';
 import { isDownloadable, KIND_LABELS } from '@/lib/document-requests';
 import { readDocumentRequestLinkToken } from '@/lib/document-request-link';
@@ -31,8 +29,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   }
 
   try {
-    await connectDB();
-    const found = await DocumentRequest.findById(id).populate({ path: 'decidedBy', select: 'name' }).lean<Record<string, any> | null>();
+    const found = await getDocumentRequest(null, id);
     // Checked again here: the clinic may have withdrawn it since the link was made.
     if (!found || !isDownloadable(found)) {
       return NextResponse.json({ success: false, error: 'This document is not available.' }, { status: 404 });
@@ -43,7 +40,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const pdf = await htmlToPdf(rendered.html);
 
     await Promise.all([
-      DocumentRequest.updateOne({ _id: found._id }, { $inc: { downloadCount: 1 }, $set: { lastDownloadedAt: new Date() } }),
+      noteDocumentRequestDownload(id),
       createAuditLog({
         tenantId: String(found.tenantId),
         userRole: 'patient',

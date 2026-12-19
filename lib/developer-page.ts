@@ -1,9 +1,7 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import ApiKey, { type ApiScope } from '@/models/ApiKey';
-import WebhookEndpoint, { type WebhookEvent } from '@/models/WebhookEndpoint';
-import WebhookDelivery from '@/models/WebhookDelivery';
+import type { ApiScope } from '@/lib/domain/ApiKey';
+import type { WebhookEvent } from '@/lib/domain/WebhookEndpoint';
+import { listApiKeys, listWebhookDeliveries, listWebhookEndpoints } from '@/lib/data/developer';
 import { tenantHasApiAccess } from '@/lib/api-keys';
 
 export interface DeveloperPageData {
@@ -17,20 +15,18 @@ export interface DeveloperPageData {
 const iso = (d: unknown) => (d ? new Date(d as string).toISOString() : null);
 
 export async function loadDeveloperPage(tenantId: string, origin: string): Promise<DeveloperPageData> {
-  await connectDB();
-  const tid = new Types.ObjectId(tenantId);
   const [apiAccess, webhooks, keys, endpoints, deliveries] = await Promise.all([
-    tenantHasApiAccess(tid, 'apiAccess'),
-    tenantHasApiAccess(tid, 'webhooks'),
-    ApiKey.find({ tenantId: tid }).sort({ revokedAt: 1, createdAt: -1 }).limit(100).lean<any[]>(),
-    WebhookEndpoint.find({ tenantId: tid }).sort({ createdAt: 1 }).lean<any[]>(),
-    WebhookDelivery.find({ tenantId: tid }).select('-body').sort({ createdAt: -1 }).limit(50).lean<any[]>(),
+    tenantHasApiAccess(tenantId, 'apiAccess'),
+    tenantHasApiAccess(tenantId, 'webhooks'),
+    listApiKeys(tenantId),
+    listWebhookEndpoints(tenantId),
+    listWebhookDeliveries(tenantId, 50),
   ]);
   return {
     plan: { apiAccess, webhooks },
     apiBase: `${origin}/api/v1`,
     keys: keys.map((k) => ({
-      id: String(k._id),
+      id: k.id,
       name: k.name,
       preview: k.preview,
       scopes: k.scopes,
@@ -40,20 +36,20 @@ export async function loadDeveloperPage(tenantId: string, origin: string): Promi
       revokedAt: iso(k.revokedAt),
     })),
     endpoints: endpoints.map((e) => ({
-      id: String(e._id),
+      id: e.id,
       url: e.url,
       description: e.description ?? null,
-      events: e.events,
-      enabled: e.enabled,
+      events: e.events as WebhookEvent[],
+      enabled: e.enabled !== false,
       disabledReason: e.disabledReason ?? null,
       consecutiveFailures: e.consecutiveFailures ?? 0,
       createdAt: iso(e.createdAt)!,
     })),
     deliveries: deliveries.map((d) => ({
-      id: String(d._id),
-      endpointId: String(d.endpointId),
+      id: d.id,
+      endpointId: d.endpointId,
       event: d.event,
-      status: d.status,
+      status: d.status ?? 'pending',
       attempts: d.attempts ?? 0,
       responseStatus: d.responseStatus ?? null,
       error: d.error ?? null,

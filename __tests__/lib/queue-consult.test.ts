@@ -1,10 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { Types } from 'mongoose';
+import { newId } from '@/lib/db/ids';
 import { consultBlocker } from '@/lib/queue-order';
 
-const DR_A = new Types.ObjectId();
-const DR_B = new Types.ObjectId();
-const inConsult = (doctor?: unknown) => ({ _id: new Types.ObjectId(), doctor, patientName: 'Ana Cruz', queueNumber: 'W20261105-003' });
+const DR_A = newId();
+const DR_B = newId();
+const inConsult = (doctor?: unknown) => ({ _id: newId(), doctor, patientName: 'Ana Cruz', queueNumber: 'W20261105-003' });
 
 describe('consultBlocker', () => {
   it('lets a patient in when their doctor is free', () => {

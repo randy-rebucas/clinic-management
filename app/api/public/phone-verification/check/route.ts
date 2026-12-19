@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
 import logger from '@/lib/logger';
 import { applyAuthRateLimits, rateLimiters } from '@/lib/middleware/rate-limit';
 import { parseBody, isValidationError } from '@/lib/api/validate';
@@ -23,7 +22,6 @@ const schema = z.object({
  */
 export async function POST(request: NextRequest) {
   try {
-    await connectDB();
     const parsed = await parseBody(request, schema);
     if (isValidationError(parsed)) return parsed;
     const { code, purpose } = parsed.data;

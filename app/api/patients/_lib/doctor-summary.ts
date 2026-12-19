@@ -1,11 +1,8 @@
 import 'server-only';
-// Both models must be registered before .populate(PATIENT_DOCTOR_POPULATE): a route that imports
-// neither (the /me appointment list and detail) failed with MissingSchemaError on a fresh server.
-import '@/models/Doctor';
-import '@/models/Specialization';
 
 /**
- * Doctor fields shown to patients. Doctor stores `specializationId` (ref Specialization), not a
+ * Doctor fields shown to patients (the Mongoose populate; Postgres reads build the same
+ * `{ _id, firstName, lastName, specializationId: { _id, name } }` shape). Doctor stores `specializationId` (ref Specialization), not a
  * `specialization` string, so selecting `specialization` always came back empty.
  */
 export const PATIENT_DOCTOR_POPULATE = {

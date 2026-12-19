@@ -1,18 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { patientContacts } from '@/lib/data/patients';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 import { escapeHtml } from '@/lib/document-protection';
 import { sendSMS, smsSent } from '@/lib/sms';
 import { checkSubscriptionLimit } from '@/lib/subscription-limits';
 import { sendEmail } from '@/lib/email';
-import { Types } from 'mongoose';
 
 interface BulkCommunicationLog {
-  recipientId: Types.ObjectId;
+  recipientId: string;
   recipientPhone?: string;
   recipientEmail?: string;
   type: 'sms' | 'email';
@@ -72,8 +70,6 @@ export async function POST(request: NextRequest) {
   const { type, recipientIds, template, variables = {}, testMode = false, category } = parsed.data;
 
   try {
-    await connectDB();
-
     if (type === 'sms' && !testMode) {
       const plan = await checkSubscriptionLimit(ctx.tenantId, 'useFeature', 'broadcastMessaging');
       if (!plan.allowed) {
@@ -84,9 +80,7 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const patients = await Patient.find(patientTenantFilter(ctx.tenantId, { _id: { $in: recipientIds } }))
-      .select('_id phone email firstName')
-      .lean<{ _id: Types.ObjectId; phone?: string; email?: string; firstName?: string }[]>();
+    const patients = await patientContacts(recipientIds, { tenantId: ctx.tenantId });
 
     if (patients.length === 0) {
       return NextResponse.json(
@@ -139,8 +133,8 @@ export async function POST(request: NextRequest) {
 
       logs.push({
         recipientId: patient._id,
-        recipientPhone: patient.phone,
-        recipientEmail: patient.email,
+        recipientPhone: patient.phone || undefined,
+        recipientEmail: patient.email ?? undefined,
         type,
         templateId: template,
         variables,

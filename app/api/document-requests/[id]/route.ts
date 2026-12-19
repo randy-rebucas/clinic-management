@@ -1,13 +1,10 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import DocumentRequest from '@/models/DocumentRequest';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
-import DocumentSeal from '@/models/DocumentSeal';
+import { clinicPatientActive, decideDocumentRequest, getDocumentRequest } from '@/lib/data/document-requests';
+import { visitExists } from '@/lib/data/visits';
+import { revokeSealsSince } from '@/lib/data/document-seals';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { createAuditLog } from '@/lib/audit';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { availableUntilFrom, DOCUMENT_AVAILABLE_DAYS, KIND_LABELS } from '@/lib/document-requests';
@@ -56,26 +53,25 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   const { action, note } = parsed.data;
 
   try {
-    await connectDB();
-    const found = await DocumentRequest.findOne({ _id: id, tenantId: ctx.tenantObjectId }).lean<any>();
+    const found = await getDocumentRequest(ctx.tenantId, id, { names: false });
     if (!found) return notFound('Request');
 
     const now = new Date();
-    const set: Record<string, unknown> = {
+    const set: Parameters<typeof decideDocumentRequest>[3] = {
       status: NEXT_STATUS[action],
-      decidedBy: new Types.ObjectId(ctx.session.userId),
+      decidedById: ctx.session.userId,
       decidedAt: now,
       ...(note ? { decisionNote: note } : {}),
     };
     if (action === 'release') {
       // A patient record that was erased or deactivated since the request came in can't be released.
-      const patient = await Patient.exists(patientTenantFilter(ctx.tenantId, { _id: found.patient, active: { $ne: false } }));
+      const patient = await clinicPatientActive(ctx.tenantId, String(found.patient));
       if (!patient) return unavailable('The patient record is no longer active.');
       if (found.kind === 'medical_certificate') {
         if (!(await canIssueMedicalCertificates(ctx.session))) {
           return NextResponse.json({ success: false, error: 'Only doctors and clinic admins can release medical certificates.' }, { status: 403 });
         }
-        const visit = await Visit.exists({ _id: found.visit, tenantId: ctx.tenantObjectId, patient: found.patient, status: { $in: ['open', 'closed'] } });
+        const visit = found.visit && (await visitExists(ctx.tenantId, String(found.visit), { patientId: String(found.patient), statuses: ['open', 'closed'] }));
         if (!visit) return unavailable('The visit was cancelled or is a draft again, so there is nothing to certify. Decline the request instead.');
       } else if (found.kind === 'clinical_abstract') {
         const missing = missingAbstractFields(found.abstractSavedAt ? found.abstract : null);
@@ -95,32 +91,21 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       set.availableUntil = availableUntilFrom(now);
     }
 
-    const updated = await DocumentRequest.findOneAndUpdate(
-      { _id: found._id, tenantId: ctx.tenantObjectId, status: ALLOWED_FROM[action] },
-      { $set: set },
-      { new: true }
-    ).lean<any>();
+    const updated = await decideDocumentRequest(ctx.tenantId, id, ALLOWED_FROM[action], set);
     if (!updated) return unavailable('This request was already handled.');
 
     // A certificate's seal is the visit's, which stays true; void the patient copies issued
     // under this release instead. (Records copies are sealed on the request itself.)
     if (action === 'revoke' && found.kind === 'medical_certificate' && found.visit) {
-      await DocumentSeal.updateMany(
+      await revokeSealsSince(
         {
-          tenantId: ctx.tenantObjectId,
+          tenantId: ctx.tenantId,
           documentType: 'medical_certificate',
-          documentId: found.visit,
+          documentId: String(found.visit),
           copyType: 'patient',
-          issuedAt: { $gte: found.decidedAt ?? found.createdAt },
-          revokedAt: { $exists: false },
+          since: new Date(found.decidedAt ?? found.createdAt),
         },
-        {
-          $set: {
-            revokedAt: now,
-            revokedBy: new Types.ObjectId(ctx.session.userId),
-            revokedReason: (note || 'The clinic withdrew this certificate.').slice(0, 300),
-          },
-        }
+        { userId: ctx.session.userId, reason: note || 'The clinic withdrew this certificate.' }
       );
     }
 
@@ -159,7 +144,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
           action === 'release'
             ? { title: `Your ${label.toLowerCase()} is ready`, body: 'It’s ready to download in the app.', tag: `document-request-${found._id}` }
             : { title: 'Request update', body: 'The clinic answered your document request.', tag: `document-request-${found._id}` },
-          { tenantId: ctx.tenantObjectId }
+          { tenantId: ctx.tenantId }
         );
       } catch (error) {
         logger.error('Document request patient push failed', error as Error);

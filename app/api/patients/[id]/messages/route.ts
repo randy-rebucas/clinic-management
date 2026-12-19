@@ -1,11 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import PatientMessage from '@/models/PatientMessage';
-import User from '@/models/User';
+import { clinicPatientActive, listPatientMessages } from '@/lib/data/notifications';
+import { userNames } from '@/lib/data/users';
 import { refuseAccess, requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { notifyPatients, STAFF_SENDER_ROLES } from '@/lib/notify';
 import { createAuditLog } from '@/lib/audit';
@@ -24,16 +22,11 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   const { id } = await params;
   if (!isValidId(id)) return notFound('Patient');
 
-  await connectDB();
-  const rows = await PatientMessage.find(tenantFilter(ctx.tenantId, { patient: id }))
-    .select('kind title message sender createdAt')
-    .sort({ createdAt: -1 })
-    .limit(50)
-    .lean<any[]>();
+  const rows = await listPatientMessages(ctx.tenantId, id, 50);
   return NextResponse.json({
     success: true,
     data: rows.map((m) => ({
-      id: String(m._id),
+      id: m.id,
       kind: m.kind,
       title: m.title,
       message: m.message,
@@ -61,15 +54,14 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   const parsed = await parseBody(request, SendSchema);
   if (isValidationError(parsed)) return parsed;
 
-  await connectDB();
-  const patient = await Patient.findOne(patientTenantFilter(ctx.tenantId, { _id: id })).select('_id active').lean<any>();
-  if (!patient) return notFound('Patient');
-  if (patient.active === false) {
+  const active = await clinicPatientActive(ctx.tenantId, id);
+  if (active === null) return notFound('Patient');
+  if (!active) {
     return NextResponse.json({ success: false, error: 'This patient record is inactive.' }, { status: 409 });
   }
 
-  const me = await User.findById(ctx.session.userId).select('name').lean<{ name?: string } | null>();
-  const senderName = ctx.session.role === 'doctor' && me?.name && !/^dr\.?\s/i.test(me.name) ? `Dr. ${me.name}` : me?.name;
+  const myName = (await userNames([ctx.session.userId])).get(ctx.session.userId);
+  const senderName = ctx.session.role === 'doctor' && myName && !/^dr\.?\s/i.test(myName) ? `Dr. ${myName}` : myName;
   const result = await notifyPatients({
     tenantId: ctx.tenantId,
     patientIds: [id],

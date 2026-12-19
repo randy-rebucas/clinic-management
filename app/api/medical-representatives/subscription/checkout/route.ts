@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { getOwnRepRow } from '@/lib/data/reps';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { createRepSubscriptionCheckout, RepCheckoutError } from '@/lib/rep-billing';
-import { requireRepSession, isRepSessionError, repProfileFilter } from '../../_lib/rep-session';
+import { requireRepSession, isRepSessionError } from '../../_lib/rep-session';
 
 const schema = z.object({
   billingCycle: z.enum(['monthly', 'yearly']).default('monthly'),
@@ -24,8 +23,8 @@ export async function POST(request: NextRequest) {
     const parsed = await parseBody(request, schema);
     if (isValidationError(parsed)) return parsed;
 
-    await connectDB();
-    const profile = await MedicalRepresentative.findOne(repProfileFilter(rep)).select('firstName lastName email').lean<any>();
+    const row = await getOwnRepRow(rep.owner);
+    const profile = row ? { _id: row.id, firstName: row.firstName, lastName: row.lastName, email: row.email } : null;
     if (!profile) return NextResponse.json({ success: false, error: 'Medical representative not found' }, { status: 404 });
 
     const checkout = await createRepSubscriptionCheckout(profile, parsed.data.billingCycle, parsed.data.plan);

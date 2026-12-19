@@ -1,9 +1,15 @@
 import 'server-only';
 import { createHash, randomBytes } from 'node:crypto';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import HealthSummaryShareLink from '@/models/HealthSummaryShareLink';
-import Patient from '@/models/Patient';
+import {
+  countLiveShareLinks,
+  insertShareLink,
+  listShareLinksSince,
+  noteShareLinkOpened,
+  revokeOwnShareLink,
+  shareLinkByTokenHash,
+  type ShareLinkDoc,
+} from '@/lib/data/share-links';
+import { getPatientRecord } from '@/lib/data/patients';
 import { createAuditLog } from '@/lib/audit';
 import { getClientIp } from '@/lib/middleware/rate-limit';
 import { linkedRecords } from '@/app/api/patients/me/_lib/linked-records';
@@ -43,19 +49,7 @@ const OBJECT_ID = /^[a-f0-9]{24}$/i;
 
 export type ShareLinkStatus = 'active' | 'expired' | 'revoked';
 
-export type ShareLinkLean = {
-  _id: Types.ObjectId;
-  patient: Types.ObjectId;
-  tid?: Types.ObjectId;
-  sharedBy?: Types.ObjectId;
-  account?: Types.ObjectId;
-  label?: string;
-  expiresAt: Date;
-  revokedAt?: Date | null;
-  accessCount?: number;
-  lastAccessedAt?: Date | null;
-  createdAt: Date;
-};
+export type ShareLinkLean = ShareLinkDoc;
 
 /** What the app sees of a link. Never the token or its hash. */
 export type ShareLinkView = {
@@ -140,38 +134,27 @@ export async function createShareLink(
   input: ShareLinkInput,
   now = new Date()
 ): Promise<{ ok: true; token: string; link: ShareLinkLean } | { ok: false; reason: 'limit' }> {
-  await connectDB();
-  const patient = new Types.ObjectId(session.patientId);
-  const live = await HealthSummaryShareLink.countDocuments({ patient, revokedAt: null, expiresAt: { $gt: now } });
+  const live = await countLiveShareLinks(session.patientId, now);
   if (live >= MAX_ACTIVE_SHARE_LINKS) return { ok: false, reason: 'limit' };
 
   const forFamily = sharesForFamilyMember(session);
   const token = generateShareToken();
-  const created = await HealthSummaryShareLink.create({
+  const link = await insertShareLink({
     tokenHash: hashShareToken(token),
-    patient,
-    ...(session.tid && OBJECT_ID.test(session.tid) ? { tid: new Types.ObjectId(session.tid) } : {}),
-    ...(forFamily && session.guardianId ? { sharedBy: new Types.ObjectId(session.guardianId) } : {}),
-    ...(forFamily && session.acc && OBJECT_ID.test(session.acc) ? { account: new Types.ObjectId(session.acc) } : {}),
-    ...(input.label ? { label: input.label } : {}),
+    patientId: session.patientId,
+    tid: session.tid && OBJECT_ID.test(session.tid) ? session.tid : null,
+    sharedById: forFamily && session.guardianId ? session.guardianId : null,
+    accountId: forFamily && session.acc && OBJECT_ID.test(session.acc) ? session.acc : null,
+    label: input.label,
     expiresAt: new Date(now.getTime() + SHARE_LINK_DURATIONS[input.duration]),
-    accessCount: 0,
   });
-  return { ok: true, token, link: created.toObject() as ShareLinkLean };
+  return { ok: true, token, link };
 }
 
 /** Live links and those that ended recently, newest first. */
 export async function listShareLinks(patientId: string, now = new Date()): Promise<ShareLinkLean[]> {
-  await connectDB();
   const since = new Date(now.getTime() - SHARE_LINK_HISTORY_DAYS * DAY_MS);
-  return HealthSummaryShareLink.find({
-    patient: new Types.ObjectId(patientId),
-    $or: [{ revokedAt: null, expiresAt: { $gt: since } }, { revokedAt: { $gt: since } }],
-  })
-    .select('-tokenHash')
-    .sort({ createdAt: -1 })
-    .limit(LIST_LIMIT)
-    .lean<ShareLinkLean[]>();
+  return listShareLinksSince(patientId, since, LIST_LIMIT);
 }
 
 /**
@@ -184,18 +167,7 @@ export async function revokeShareLink(
   now = new Date()
 ): Promise<{ link: ShareLinkLean; changed: boolean } | null> {
   if (!OBJECT_ID.test(id)) return null;
-  await connectDB();
-  const filter = { _id: new Types.ObjectId(id), patient: new Types.ObjectId(patientId) };
-  const updated = await HealthSummaryShareLink.findOneAndUpdate(
-    { ...filter, revokedAt: null },
-    { $set: { revokedAt: now } },
-    { new: true }
-  )
-    .select('-tokenHash')
-    .lean<ShareLinkLean | null>();
-  if (updated) return { link: updated, changed: true };
-  const existing = await HealthSummaryShareLink.findOne(filter).select('-tokenHash').lean<ShareLinkLean | null>();
-  return existing ? { link: existing, changed: false } : null;
+  return revokeOwnShareLink(patientId, id, now);
 }
 
 export type ResolvedShareLink =
@@ -209,8 +181,7 @@ export type ResolvedShareLink =
  */
 export async function resolveShareLink(token: unknown, now = new Date()): Promise<ResolvedShareLink> {
   if (!isWellFormedShareToken(token)) return { ok: false, reason: 'invalid' };
-  await connectDB();
-  const link = await HealthSummaryShareLink.findOne({ tokenHash: hashShareToken(token) }).lean<ShareLinkLean | null>();
+  const link = await shareLinkByTokenHash(hashShareToken(token));
   if (!link) return { ok: false, reason: 'invalid' };
   const status = shareLinkStatus(link, now);
   if (status !== 'active') return { ok: false, reason: status };
@@ -237,9 +208,8 @@ async function familyLinkAccess(link: ShareLinkLean, patientId: string): Promise
 }
 
 /** Count one successful open. */
-export async function recordShareAccess(id: Types.ObjectId | string, now = new Date()): Promise<void> {
-  await connectDB();
-  await HealthSummaryShareLink.updateOne({ _id: id }, { $inc: { accessCount: 1 }, $set: { lastAccessedAt: now } });
+export async function recordShareAccess(id: { toString(): string } | string, now = new Date()): Promise<void> {
+  await noteShareLinkOpened(String(id), now);
 }
 
 /**
@@ -257,8 +227,7 @@ export async function logShareLinkEvent(opts: {
   const patientId = String(link.patient);
   let tenants: unknown[] = [];
   try {
-    await connectDB();
-    const patient = await Patient.findById(patientId).select('tenantIds accountId').lean<{ _id: unknown; tenantIds?: unknown[]; accountId?: unknown } | null>();
+    const patient = await getPatientRecord(patientId);
     if (patient) {
       const linked = await linkedRecords(patient);
       tenants = scopedTenantIds(linked.tenantIds, link.tid ? { tid: String(link.tid) } : null) ?? [];

@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import { User, Role } from '@/models';
+import { listTenantRolesWithPermissions } from '@/lib/data/roles';
+import { tenantUserFigures } from '@/lib/data/users';
+import { IDLE_DAYS } from '@/lib/admin-overview.shared';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
-import { USER_STATES, userShowFilter, type UserInsights, type UserState } from '@/lib/users';
+import { USER_STATES, type UserInsights, type UserState } from '@/lib/users';
 
 /**
  * GET /api/users/insights — admin only. Clinic-wide account figures for /admin/users:
@@ -13,50 +14,35 @@ import { USER_STATES, userShowFilter, type UserInsights, type UserState } from '
 export async function GET() {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantObjectId: tenantId } = ctx;
+  const { session, tenantId } = ctx;
   if (!isAdmin(session)) {
     return refuseAccess(session, 'Admin access required', 'users');
   }
 
   try {
-    await connectDB();
-    const now = new Date();
-    const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-    const live = { tenantId, status: { $ne: 'inactive' } };
-    const count = (show: Parameters<typeof userShowFilter>[0]) => User.countDocuments({ tenantId, ...userShowFilter(show, now) });
-
-    const roles = await Role.find({ tenantId })
-      .select('name displayName description isActive level')
-      .sort({ level: -1, displayName: 1 })
-      .lean<{ _id: unknown; name: string; displayName?: string; description?: string; isActive?: boolean }[]>();
-    const adminRoleIds = roles.filter((r) => r.name === 'admin' || r.name === 'owner').map((r) => r._id);
-
-    const [stateCounts, roleCounts, twoStepOn, twoStepTotal, adminsWithout, idle, signedInWeek] = await Promise.all([
-      Promise.all(USER_STATES.map((s) => count(s))),
-      User.aggregate<{ _id: unknown; n: number }>([{ $match: live }, { $group: { _id: '$role', n: { $sum: 1 } } }]),
-      User.countDocuments({ ...live, mustSetPassword: { $ne: true }, totpEnabled: true }),
-      User.countDocuments({ ...live, mustSetPassword: { $ne: true } }),
-      adminRoleIds.length
-        ? User.countDocuments({ ...live, role: { $in: adminRoleIds }, mustSetPassword: { $ne: true }, totpEnabled: { $ne: true } })
-        : Promise.resolve(0),
-      count('idle'),
-      User.countDocuments({ ...live, lastLogin: { $gte: weekAgo } }),
+    const [allRoles, { counts, perRole: roleCounts }] = await Promise.all([
+      listTenantRolesWithPermissions(tenantId),
+      tenantUserFigures(tenantId, IDLE_DAYS),
     ]);
+    // Same order as before: highest level first, then by label.
+    const roles = [...allRoles].sort(
+      (a, b) => (b.level ?? -1) - (a.level ?? -1) || (a.displayName || '').localeCompare(b.displayName || '')
+    );
 
-    const perRole = new Map(roleCounts.map((r) => [String(r._id), r.n]));
+    const perRole = new Map(roleCounts.map((r) => [r.roleId, r.n]));
     const data: UserInsights = {
-      byState: Object.fromEntries(USER_STATES.map((s, i) => [s, stateCounts[i]])) as Record<UserState, number>,
+      byState: Object.fromEntries(USER_STATES.map((s) => [s, counts[s] ?? 0])) as Record<UserState, number>,
       roles: roles.map((r) => ({
-        _id: String(r._id),
+        _id: r._id,
         name: r.name,
         displayName: r.displayName || r.name,
         description: r.description?.trim() || null,
         isActive: r.isActive !== false,
-        count: perRole.get(String(r._id)) ?? 0,
+        count: perRole.get(r._id) ?? 0,
       })),
-      twoStep: { on: twoStepOn, total: twoStepTotal, adminsWithout },
-      idle,
-      signedInWeek,
+      twoStep: { on: counts.twoStepOn, total: counts.twoStepTotal, adminsWithout: counts.adminsWithout },
+      idle: counts.idle,
+      signedInWeek: counts.signedInWeek,
     };
     return NextResponse.json({ success: true, data });
   } catch (error) {

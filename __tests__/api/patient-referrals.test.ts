@@ -1,9 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import { Types } from 'mongoose';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), info: vi.fn() } }));
 vi.mock('@/lib/audit', () => ({ recordPatientRefused: vi.fn(), createAuditLog: vi.fn() }));
 vi.mock('@/app/lib/patient-auth', async () => {
@@ -16,17 +14,19 @@ vi.mock('@/app/lib/patient-auth', async () => {
 vi.mock('@/lib/emcr/activation', () => ({ requireActiveEmcr: vi.fn(async () => null) }));
 vi.mock('@/app/lib/dal', () => ({ deriveKey: (purpose: string) => Buffer.from(`test-key-${purpose}`) }));
 vi.mock('@/lib/document-protection', () => ({ escapeHtml: (v: unknown) => String(v ?? ''), sealedDocumentParts: vi.fn() }));
-vi.mock('@/models/Specialization', () => ({ default: {} }));
-vi.mock('@/models/Appointment', () => ({ default: {} }));
-vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn(), find: vi.fn() } }));
-vi.mock('@/models/Tenant', () => ({ default: { find: vi.fn() } }));
-vi.mock('@/models/Referral', () => ({ default: { find: vi.fn(), findOne: vi.fn(), countDocuments: vi.fn() } }));
+vi.mock('@/lib/data/patient-auth', () => ({ getSignInPatient: vi.fn(), loginGroupRecords: vi.fn().mockResolvedValue([]) }));
+vi.mock('@/lib/data/tenants', () => ({ clinicDisplayNames: vi.fn() }));
+vi.mock('@/lib/data/patient-app-records', () => ({
+  patientReferralPage: vi.fn(),
+  patientReferral: vi.fn(),
+  patientReferralLetterFields: vi.fn(),
+}));
 
 import { verifyPatientAuth } from '@/app/lib/patient-auth';
 import { requireActiveEmcr } from '@/lib/emcr/activation';
-import Patient from '@/models/Patient';
-import Tenant from '@/models/Tenant';
-import Referral from '@/models/Referral';
+import { getSignInPatient } from '@/lib/data/patient-auth';
+import { clinicDisplayNames } from '@/lib/data/tenants';
+import { patientReferral, patientReferralLetterFields, patientReferralPage } from '@/lib/data/patient-app-records';
 import { GET as list } from '@/app/api/patients/me/referrals/route';
 import { GET as detail } from '@/app/api/patients/me/referrals/[id]/route';
 import { POST as pdfLink } from '@/app/api/patients/me/referrals/[id]/pdf-link/route';
@@ -38,27 +38,23 @@ const TENANT_A = '507f1f77bcf86cd799439011';
 const REFERRAL_ID = '507f1f77bcf86cd799439044';
 const APPOINTMENT_ID = '507f1f77bcf86cd799439055';
 
-const chain = (result: unknown) => {
-  const q: any = { lean: vi.fn().mockResolvedValue(result) };
-  for (const m of ['select', 'populate', 'sort', 'limit', 'skip']) q[m] = vi.fn().mockReturnValue(q);
-  return q;
-};
+const SCOPE = { patientIds: [PATIENT_ID], tenantIds: [TENANT_A] };
 
 const referralRow = (over: Record<string, unknown> = {}) => ({
-  _id: new Types.ObjectId(REFERRAL_ID),
-  tenantId: new Types.ObjectId(TENANT_A),
+  _id: REFERRAL_ID,
+  tenantId: TENANT_A,
   referralCode: 'REF-0007',
   type: 'external',
   status: 'accepted',
   urgency: 'urgent',
   reason: 'Persistent chest pain',
   specialty: 'Cardiology',
-  referringDoctor: { _id: new Types.ObjectId(), firstName: 'Ana', lastName: 'Reyes', specializationId: { name: 'Family Medicine' } },
+  referringDoctor: { _id: '507f1f77bcf86cd799439066', firstName: 'Ana', lastName: 'Reyes', specializationId: { name: 'Family Medicine' } },
   receivingClinic: 'Heart Center',
   referredDate: new Date('2026-10-01T02:00:00Z'),
   acceptedDate: new Date('2026-10-02T02:00:00Z'),
-  appointment: { _id: new Types.ObjectId(APPOINTMENT_ID), appointmentCode: 'APT-1', status: 'scheduled', appointmentTime: '09:00' },
-  patient: new Types.ObjectId(PATIENT_ID),
+  appointment: { _id: APPOINTMENT_ID, appointmentCode: 'APT-1', status: 'scheduled', appointmentTime: '09:00' },
+  patient: PATIENT_ID,
   ...over,
 });
 
@@ -71,29 +67,20 @@ describe('patient referrals', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(verifyPatientAuth).mockResolvedValue({ patientId: PATIENT_ID, type: 'patient' } as any);
-    vi.mocked(Patient.findById).mockReturnValue(chain({ _id: PATIENT_ID, email: 'p@x.y', tenantIds: [TENANT_A] }));
-    vi.mocked(Tenant.find).mockReturnValue(chain([{ _id: TENANT_A, name: 'Sunrise Clinic' }]));
+    vi.mocked(getSignInPatient).mockResolvedValue({ _id: PATIENT_ID, email: 'p@x.y', active: true, accountId: null, tenantIds: [TENANT_A] } as any);
+    vi.mocked(clinicDisplayNames).mockResolvedValue(new Map([[TENANT_A, 'Sunrise Clinic']]));
   });
 
   it('lists own referrals at their clinics with a field whitelist (no staff notes), never friend referrals', async () => {
-    const q = chain([referralRow({ notes: 'internal', followUpNotes: 'x', feedback: { comments: 'y' }, declinedReason: 'z' })]);
-    vi.mocked(Referral.find).mockReturnValue(q);
-    vi.mocked(Referral.countDocuments).mockResolvedValue(1 as any);
+    vi.mocked(patientReferralPage).mockResolvedValue({
+      docs: [referralRow({ notes: 'internal', followUpNotes: 'x', feedback: { comments: 'y' }, declinedReason: 'z' })],
+      total: 1,
+    });
 
     const res = await list(new NextRequest('http://localhost/api/patients/me/referrals'));
     expect(res.status).toBe(200);
-    expect((vi.mocked(Referral.find).mock.calls as any)[0][0]).toEqual({
-      patient: { $in: [new Types.ObjectId(PATIENT_ID)] },
-      tenantId: { $in: [TENANT_A] },
-      type: { $ne: 'patient_to_patient' },
-    });
-    const projection = q.select.mock.calls[0][0] as string;
-    for (const hidden of ['notes', 'followUpNotes', 'feedback', 'attachments', 'declinedReason', 'diagnosis', 'relevantHistory']) {
-      expect(projection.split(/\s+/)).not.toContain(hidden);
-    }
-    // The linked appointment only resolves when it is this person's.
-    const apptPopulate = q.populate.mock.calls.map((c: any[]) => c[0]).find((p: any) => p.path === 'appointment');
-    expect(apptPopulate.match).toEqual({ patient: { $in: [new Types.ObjectId(PATIENT_ID)] } });
+    // Friend referrals and someone else's appointment are left out by the read itself.
+    expect(patientReferralPage).toHaveBeenCalledWith(SCOPE, { skip: 0, limit: 20 });
 
     const body = await res.json();
     expect(body.pagination).toMatchObject({ total: 1, page: 1, limit: 20 });
@@ -117,8 +104,7 @@ describe('patient referrals', () => {
   it('without an active eMCR year the list shows who to and when, never why', async () => {
     const { NextResponse } = await import('next/server');
     vi.mocked(requireActiveEmcr).mockResolvedValueOnce(NextResponse.json({ code: 'ACTIVATION_REQUIRED' }, { status: 402 }));
-    vi.mocked(Referral.find).mockReturnValue(chain([referralRow()]));
-    vi.mocked(Referral.countDocuments).mockResolvedValue(1 as any);
+    vi.mocked(patientReferralPage).mockResolvedValue({ docs: [referralRow()], total: 1 });
 
     const res = await list(new NextRequest('http://localhost/api/patients/me/referrals'));
     expect(res.status).toBe(200);
@@ -129,25 +115,23 @@ describe('patient referrals', () => {
   });
 
   it('detail is gated by eMCR records and scoped like the other /me detail routes', async () => {
-    vi.mocked(Referral.findOne).mockReturnValue(chain(referralRow()));
-    expect((await call(detail)).status).toBe(200);
+    vi.mocked(patientReferral).mockResolvedValue(referralRow({ notes: 'internal' }));
+    const res = await call(detail);
+    expect(res.status).toBe(200);
     expect(requireActiveEmcr).toHaveBeenCalledWith(expect.anything(), 'records');
-    expect(vi.mocked(Referral.findOne).mock.calls[0][0]).toEqual({
-      _id: REFERRAL_ID,
-      patient: { $in: [new Types.ObjectId(PATIENT_ID)] },
-      tenantId: { $in: [TENANT_A] },
-      type: { $ne: 'patient_to_patient' },
-    });
+    expect(patientReferral).toHaveBeenCalledWith(SCOPE, REFERRAL_ID);
+    expect((await res.json()).data).not.toHaveProperty('notes');
   });
 
   it("404 for someone else's referral", async () => {
-    vi.mocked(Referral.findOne).mockReturnValue(chain(null));
+    vi.mocked(patientReferral).mockResolvedValue(null);
+    vi.mocked(patientReferralLetterFields).mockResolvedValue(null);
     expect((await call(detail)).status).toBe(404);
     expect((await call(pdfLink)).status).toBe(404);
   });
 
   it('pdf-link mints a 10-minute signed link to the letter', async () => {
-    vi.mocked(Referral.findOne).mockReturnValue(chain(referralRow()));
+    vi.mocked(patientReferralLetterFields).mockResolvedValue(referralRow());
     const res = await call(pdfLink);
     expect(res.status).toBe(200);
     const { data } = await res.json();
@@ -162,7 +146,7 @@ describe('patient referrals', () => {
       referralRow({ status: 'cancelled' }),
       referralRow({ status: 'declined' }),
     ]) {
-      vi.mocked(Referral.findOne).mockReturnValue(chain(row));
+      vi.mocked(patientReferralLetterFields).mockResolvedValue(row);
       const res = await call(pdfLink);
       expect(res.status).toBe(409);
       expect((await res.json()).code).toBe('NO_LETTER');

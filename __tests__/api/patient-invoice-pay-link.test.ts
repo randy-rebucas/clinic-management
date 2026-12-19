@@ -1,9 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import { Types } from 'mongoose';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), info: vi.fn() } }));
 vi.mock('@/lib/audit', () => ({ recordPatientRefused: vi.fn(), createAuditLog: vi.fn() }));
 vi.mock('@/app/lib/patient-auth', async () => {
@@ -20,31 +18,25 @@ vi.mock('@/lib/payments/invoice-pay', () => ({
   MIN_ONLINE_AMOUNT: 20,
   createPayPageToken: vi.fn((t: string, i: string, a?: string | null) => ({ token: `tok.${t}.${i}.${a || 'any'}`, expiresAt: new Date('2026-12-01T00:00:00Z') })),
 }));
-vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn(), find: vi.fn() } }));
-vi.mock('@/models/Invoice', () => ({ default: { findOne: vi.fn() } }));
+vi.mock('@/lib/data/patient-auth', () => ({ getSignInPatient: vi.fn(), loginGroupRecords: vi.fn().mockResolvedValue([]) }));
+vi.mock('@/lib/data/patient-app-records', () => ({ patientInvoice: vi.fn() }));
 
 import { verifyPatientAuth } from '@/app/lib/patient-auth';
 import { createAuditLog } from '@/lib/audit';
 import { invoicePayOptions } from '@/lib/payments/accounts';
 import { createPayPageToken } from '@/lib/payments/invoice-pay';
-import Patient from '@/models/Patient';
-import Invoice from '@/models/Invoice';
+import { getSignInPatient } from '@/lib/data/patient-auth';
+import { patientInvoice } from '@/lib/data/patient-app-records';
 import { GET, POST } from '@/app/api/patients/me/invoices/[id]/pay-link/route';
 
 const PATIENT_ID = '507f1f77bcf86cd799439033';
 const TENANT_A = '507f1f77bcf86cd799439011';
 const INVOICE_ID = '507f1f77bcf86cd799439044';
 
-const patientQuery = (patient: unknown) => ({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(patient) }) });
-const invoiceQuery = (row: unknown) => {
-  const q: any = { lean: vi.fn().mockResolvedValue(row) };
-  q.select = vi.fn().mockReturnValue(q);
-  return q;
-};
 const openInvoice = {
-  _id: new Types.ObjectId(INVOICE_ID),
-  tenantId: new Types.ObjectId(TENANT_A),
-  patient: new Types.ObjectId(PATIENT_ID),
+  _id: INVOICE_ID,
+  tenantId: TENANT_A,
+  patient: PATIENT_ID,
   invoiceNumber: 'INV-0042',
   status: 'partial',
   total: 800,
@@ -59,8 +51,8 @@ describe('patient invoice pay link', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(verifyPatientAuth).mockResolvedValue({ patientId: PATIENT_ID, type: 'patient', email: 'p@x.y' } as any);
-    vi.mocked(Patient.findById).mockReturnValue(patientQuery({ _id: PATIENT_ID, email: 'p@x.y', tenantIds: [TENANT_A] }) as any);
-    vi.mocked(Invoice.findOne).mockReturnValue(invoiceQuery(openInvoice));
+    vi.mocked(getSignInPatient).mockResolvedValue({ _id: PATIENT_ID, email: 'p@x.y', active: true, accountId: null, tenantIds: [TENANT_A] } as any);
+    vi.mocked(patientInvoice).mockResolvedValue(openInvoice as any);
     vi.mocked(invoicePayOptions).mockResolvedValue({ accounts: [{ _id: 'a1', provider: 'paymongo' }] as any, defaultId: 'a1' });
   });
 
@@ -71,13 +63,9 @@ describe('patient invoice pay link', () => {
   });
 
   it("404 for someone else's invoice, looked up only among the patient's own at their clinics", async () => {
-    vi.mocked(Invoice.findOne).mockReturnValue(invoiceQuery(null));
+    vi.mocked(patientInvoice).mockResolvedValue(null);
     expect((await call(POST)).status).toBe(404);
-    expect(vi.mocked(Invoice.findOne).mock.calls[0][0]).toEqual({
-      _id: INVOICE_ID,
-      patient: { $in: [new Types.ObjectId(PATIENT_ID)] },
-      tenantId: { $in: [TENANT_A] },
-    });
+    expect(patientInvoice).toHaveBeenCalledWith({ patientIds: [PATIENT_ID], tenantIds: [TENANT_A] }, INVOICE_ID);
     expect(createPayPageToken).not.toHaveBeenCalled();
   });
 
@@ -106,20 +94,20 @@ describe('patient invoice pay link', () => {
   });
 
   it('409 with a code when there is nothing to pay or no way to pay it', async () => {
-    vi.mocked(Invoice.findOne).mockReturnValue(invoiceQuery({ ...openInvoice, status: 'paid', outstandingBalance: 0 }));
+    vi.mocked(patientInvoice).mockResolvedValue({ ...openInvoice, status: 'paid', outstandingBalance: 0 } as any);
     let res = await call(POST);
     expect(res.status).toBe(409);
     expect((await res.json()).code).toBe('NOTHING_OWED');
     // Settled invoices don't look up the clinic's accounts.
     expect(invoicePayOptions).not.toHaveBeenCalled();
 
-    vi.mocked(Invoice.findOne).mockReturnValue(invoiceQuery(openInvoice));
+    vi.mocked(patientInvoice).mockResolvedValue(openInvoice as any);
     vi.mocked(invoicePayOptions).mockResolvedValue({ accounts: [], defaultId: null });
     res = await call(POST);
     expect(res.status).toBe(409);
     expect((await res.json()).code).toBe('NO_PAYMENT_OPTION');
 
-    vi.mocked(Invoice.findOne).mockReturnValue(invoiceQuery({ ...openInvoice, outstandingBalance: 10 }));
+    vi.mocked(patientInvoice).mockResolvedValue({ ...openInvoice, outstandingBalance: 10 } as any);
     vi.mocked(invoicePayOptions).mockResolvedValue({ accounts: [{ _id: 'a1', provider: 'maya' }] as any, defaultId: 'a1' });
     res = await call(POST);
     expect((await res.json()).code).toBe('BELOW_MINIMUM');

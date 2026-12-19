@@ -1,13 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Settings from '@/models/Settings';
-import Tenant from '@/models/Tenant';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import RepAccessRequest from '@/models/RepAccessRequest';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
-import { sanitizeSearch } from '@/lib/utils';
+import { listRepBookableSettings } from '@/lib/data/settings';
+import { activeClinicsPage, clinicVisitHistory, pendingAccessClinicIds, repTenantIdsOf } from '@/lib/data/rep-field';
+import type { RepOwner } from '@/lib/data/rep-common';
 import { normalizeRepVisitSettings, describeWindows, localNow, parseVisitDay } from '@/lib/rep-visit-rules';
-import { requireRepSession, isRepSessionError, repProfileFilter } from '../_lib/rep-session';
+import { requireRepSession, isRepSessionError } from '../_lib/rep-session';
 
 /** The rep app's calendar: visit days are clinic days, and the clinics are in the Philippines. */
 const REP_TIME_ZONE = 'Asia/Manila';
@@ -18,54 +14,13 @@ type History = { lastVisit: string | null; nextVisit: NextSlot | null; nextBooki
 /** "YYYY-MM-DD HH:mm" → { date, time }. */
 const toSlot = (v: string | null): NextSlot | null => (v ? { date: v.slice(0, 10), time: v.slice(11) } : null);
 
-/**
- * The rep's last completed and next open visit with each of these clinics, in one aggregation on
- * the rep's own visits (the {tenantId, userId, date} index). Visit days are UTC midnights.
- */
-async function visitHistory(ownerFilter: Record<string, unknown>, clinicIds: unknown[]): Promise<Map<string, History>> {
+/** The rep's last completed and next open visit with each of these clinics. Visit days are UTC midnights. */
+async function visitHistory(owner: RepOwner, clinicIds: string[]): Promise<Map<string, History>> {
   if (!clinicIds.length) return new Map();
   const todayStart = parseVisitDay(localNow(REP_TIME_ZONE).day)!;
-  const day = { $dateToString: { format: '%Y-%m-%d', date: '$date', timezone: 'UTC' } };
-  const rows = await MedicalRepresentativeVisit.aggregate<{ _id: unknown; lastDone: string | null; nextOpen: string | null; nextBooked?: string | null }>([
-    {
-      $match: {
-        ...ownerFilter,
-        $or: [{ clinicId: { $in: clinicIds } }, { linkedClinicId: { $in: clinicIds } }],
-        status: { $in: ['completed', 'requested', 'scheduled'] },
-      },
-    },
-    {
-      $group: {
-        _id: { $ifNull: ['$clinicId', '$linkedClinicId'] },
-        lastDone: { $max: { $cond: [{ $eq: ['$status', 'completed'] }, day, null] } },
-        // "YYYY-MM-DD HH:mm" sorts as text, so $min is the soonest.
-        nextOpen: {
-          $min: {
-            $cond: [{ $and: [{ $ne: ['$status', 'completed'] }, { $gte: ['$date', todayStart] }] }, { $concat: [day, ' ', '$time'] }, null],
-          },
-        },
-        // The same, bookings with the clinic only (what POST /visits counts as DUPLICATE_REQUEST).
-        nextBooked: {
-          $min: {
-            $cond: [
-              { $and: [{ $eq: [{ $type: '$clinicId' }, 'objectId'] }, { $ne: ['$status', 'completed'] }, { $gte: ['$date', todayStart] }] },
-              { $concat: [day, ' ', '$time'] },
-              null,
-            ],
-          },
-        },
-      },
-    },
-  ]);
+  const rows = await clinicVisitHistory(owner, clinicIds, todayStart);
   return new Map(
-    rows.map((r) => [
-      String(r._id),
-      {
-        lastVisit: r.lastDone ?? null,
-        nextVisit: toSlot(r.nextOpen),
-        nextBooking: toSlot(r.nextBooked ?? null),
-      },
-    ])
+    [...rows].map(([id, r]) => [id, { lastVisit: r.lastDone ?? null, nextVisit: toSlot(r.nextOpen), nextBooking: toSlot(r.nextBooked) }])
   );
 }
 
@@ -95,49 +50,23 @@ export async function GET(request: NextRequest) {
     const all = sp.get('scope') === 'all';
     const onlyId = sp.get('id')?.trim();
 
-    await connectDB();
-    const profile = await MedicalRepresentative.findOne(repProfileFilter(rep)).select('tenantIds').lean<{ tenantIds?: unknown[] } | null>();
-    const linkedIds = (profile?.tenantIds ?? []).map(String);
+    const linkedIds = (await repTenantIdsOf(rep.owner)) ?? [];
 
-    const open = await Settings.find({
-      'repVisitSettings.enabled': true,
-      ...(all ? {} : { $or: [{ 'repVisitSettings.openToAllReps': true }, { tenantId: { $in: profile?.tenantIds ?? [] } }] }),
-    })
-      .select('tenantId clinicAddress repVisitSettings')
-      .lean<any[]>();
-    const settingsByTenant = new Map(open.filter((s) => s.tenantId).map((s) => [String(s.tenantId), s]));
+    const open = await listRepBookableSettings({ all, linkedTenantIds: linkedIds });
+    const settingsByTenant = new Map(open.map((s) => [s.tenantId, s]));
 
     const ids = [...settingsByTenant.keys()].filter((id) => !onlyId || id === onlyId);
-    const tenantQuery: Record<string, unknown> = { _id: { $in: ids }, status: 'active' };
-    if (search) {
-      const rx = { $regex: sanitizeSearch(search), $options: 'i' };
-      tenantQuery.$or = [{ name: rx }, { displayName: rx }, { 'address.city': rx }];
-    }
-    const [tenants, total] = await Promise.all([
-      Tenant.find(tenantQuery)
-        .select('name displayName address')
-        .sort({ name: 1 })
-        .skip((page - 1) * limit)
-        .limit(limit)
-        .lean<any[]>(),
-      Tenant.countDocuments(tenantQuery),
-    ]);
+    const { rows: tenants, total } = await activeClinicsPage(ids, search, (page - 1) * limit, limit);
 
-    const history = await visitHistory(rep.ownerFilter, tenants.map((t) => t._id));
+    const history = await visitHistory(rep.owner, tenants.map((t) => t.id));
 
-    const requested = all
-      ? new Set(
-          (await RepAccessRequest.find({ userId: rep.userObjectId, status: 'pending', tenantId: { $in: tenants.map((t) => t._id) } })
-            .select('tenantId')
-            .lean<{ tenantId: unknown }[]>()).map((r) => String(r.tenantId))
-        )
-      : new Set<string>();
+    const requested = all ? await pendingAccessClinicIds(rep.owner.userId, tenants.map((t) => t.id)) : new Set<string>();
 
     const data = tenants.map((t) => {
-      const id = String(t._id);
+      const id = t.id;
       const s = settingsByTenant.get(id);
       const settings = normalizeRepVisitSettings(s?.repVisitSettings);
-      const a = t.address ?? {};
+      const a: Record<string, any> = t.address ?? {};
       const linked = linkedIds.includes(id);
       const canBook = linked || settings.openToAllReps;
       return {

@@ -1,28 +1,17 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import Product from '@/models/Product';
+import { isHexId } from '@/lib/db/ids';
+import { countOwnActiveProducts, repProfileForVisits, type RepProfileForVisits } from '@/lib/data/rep-field';
 import { getClinicForReps, repMayBook } from '@/lib/rep-visits';
-import { repProfileFilter, type RepSession } from './rep-session';
+import type { RepSession } from './rep-session';
+
+export type { RepProfileForVisits };
 
 /** Most products one visit can carry. */
 export const MAX_VISIT_PRODUCTS = 10;
 
-export type RepProfileForVisits = {
-  _id: Types.ObjectId;
-  firstName: string;
-  lastName: string;
-  company?: string;
-  tenantIds?: Types.ObjectId[];
-  teamId?: Types.ObjectId;
-  subscription?: { expiresAt?: Date };
-};
-
 export async function loadRepProfileForVisits(rep: RepSession): Promise<RepProfileForVisits | null> {
-  return MedicalRepresentative.findOne(repProfileFilter(rep))
-    .select('firstName lastName company tenantIds teamId subscription.expiresAt')
-    .lean<RepProfileForVisits | null>();
+  return repProfileForVisits(rep.owner);
 }
 
 export const repDisplayName = (p: RepProfileForVisits) => `${p.firstName} ${p.lastName}`.trim();
@@ -41,21 +30,21 @@ export async function resolveVisitProducts(
   rep: RepSession,
   raw: unknown,
   existing: unknown[] = []
-): Promise<Types.ObjectId[] | undefined | NextResponse> {
+): Promise<string[] | undefined | NextResponse> {
   if (raw === undefined || raw === null) return undefined;
-  if (!Array.isArray(raw) || raw.length > MAX_VISIT_PRODUCTS || raw.some((id) => typeof id !== 'string' || !Types.ObjectId.isValid(id))) {
+  if (!Array.isArray(raw) || raw.length > MAX_VISIT_PRODUCTS || raw.some((id) => !isHexId(id))) {
     return visitError(400, `productIds must be a list of up to ${MAX_VISIT_PRODUCTS} product ids.`);
   }
-  const ids = [...new Set(raw as string[])].map((id) => new Types.ObjectId(id));
+  const ids = [...new Set((raw as string[]).map((id) => id.toLowerCase()))];
   if (!ids.length) return [];
-  const kept = new Set(existing.map(String));
+  const kept = new Set(existing.map((id) => String(id).toLowerCase()));
   const added = ids.filter((id) => !kept.has(String(id)));
-  const owned = added.length ? await Product.countDocuments({ ...rep.ownerFilter, _id: { $in: added }, status: 'active' }) : 0;
+  const owned = added.length ? await countOwnActiveProducts(rep.owner, added) : 0;
   if (owned !== added.length) return visitError(400, 'Only your own active products can be added to a visit.', 'INVALID_PRODUCTS');
   return ids;
 }
 
-export type LinkedClinic = { id: Types.ObjectId; name: string; location: string };
+export type LinkedClinic = { id: string; name: string; location: string };
 
 /**
  * `linkedClinicId` on an own log entry: a clinic in the rep's directory (one they could book),
@@ -69,10 +58,10 @@ export async function resolveLinkedClinic(
   existing?: unknown
 ): Promise<LinkedClinic | null | undefined | NextResponse> {
   if (raw === undefined) return undefined;
-  if (existing && typeof raw === 'string' && raw === String(existing)) return undefined;
+  if (existing && typeof raw === 'string' && raw.toLowerCase() === String(existing).toLowerCase()) return undefined;
   if (raw === null || raw === '') return null;
-  if (typeof raw !== 'string' || !Types.ObjectId.isValid(raw)) return visitError(404, 'Clinic not found');
+  if (!isHexId(raw)) return visitError(404, 'Clinic not found');
   const [profile, clinic] = await Promise.all([loadRepProfileForVisits(rep), getClinicForReps(raw)]);
   if (!profile || !clinic || !repMayBook(clinic, profile.tenantIds).allowed) return visitError(404, 'Clinic not found');
-  return { id: new Types.ObjectId(clinic.id), name: clinic.name, location: clinic.location };
+  return { id: clinic.id, name: clinic.name, location: clinic.location };
 }

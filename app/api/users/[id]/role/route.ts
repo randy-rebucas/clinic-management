@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
-import Role from '@/models/Role';
+import { findTenantRole } from '@/lib/data/roles';
+import { findTenantAccount, updateTenantAccount } from '@/lib/data/users';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { createAuditLog } from '@/lib/audit';
 import { revokeUserSessions } from '@/app/lib/dal';
-import { requireTenantSession, isTenantSessionError, tenantFilter, isValidId, notFound } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 
 const updateUserRoleSchema = z.object({ roleId: zObjectId });
@@ -25,8 +24,6 @@ export async function PUT(
   }
 
   try {
-    await connectDB();
-
     const { id } = await params;
     if (!isValidId(id)) return notFound('User');
 
@@ -41,25 +38,17 @@ export async function PUT(
       );
     }
 
-    const role = await Role.findOne(tenantFilter(tenantId, { _id: roleId }));
+    const role = await findTenantRole(tenantId, roleId);
     if (!role) return notFound('Role');
 
-    const before = await User.findOne(tenantFilter(tenantId, { _id: id }))
-      .select('role')
-      .populate({ path: 'role', select: 'name', match: tenantFilter(tenantId) })
-      .lean<{ role?: { name?: string } | null } | null>();
-    const previousRole = before?.role?.name;
+    const before = await findTenantAccount(tenantId, { id });
+    if (!before) return notFound('User');
+    const previousRole = (await findTenantRole(tenantId, before.roleId))?.name;
 
-    const user = await User.findOneAndUpdate(
-      tenantFilter(tenantId, { _id: id }),
-      { $set: { role: role._id } },
-      { new: true }
-    )
-      .select('-password -totpSecret')
-      .populate({ path: 'role', select: 'name displayName', match: tenantFilter(tenantId) })
-      .lean();
-
-    if (!user) return notFound('User');
+    const updated = await updateTenantAccount(tenantId, id, { roleId: role.id });
+    if (!updated) return notFound('User');
+    const { id: userId, roleId: _r, ...fields } = updated;
+    const user = { _id: userId, ...fields, role: { _id: role.id, name: role.name, displayName: role.displayName } };
 
     // Sessions carry the role; force the user to sign in again with the new one.
     await revokeUserSessions(id);

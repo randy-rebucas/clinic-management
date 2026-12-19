@@ -2,7 +2,7 @@ import type {
   DocumentRequestKind,
   DocumentRequestPurpose,
   DocumentRequestStatus,
-} from '@/models/DocumentRequest';
+} from '@/lib/domain/DocumentRequest';
 
 /**
  * Document requests (models/DocumentRequest.ts): the rules shared by the patient routes

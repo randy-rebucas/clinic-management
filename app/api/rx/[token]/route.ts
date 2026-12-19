@@ -1,9 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Prescription from '@/models/Prescription';
-import '@/models/Patient';
-import '@/models/User';
-import '@/models/Visit';
+import { getPrescriptionAnyClinic } from '@/lib/data/prescriptions';
 import { getSettings } from '@/lib/settings';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { issueSeal } from '@/lib/document-seal';
@@ -35,11 +31,11 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   }
 
   try {
-    await connectDB();
-    const prescription = await Prescription.findById(id)
-      .populate({ path: 'patient', select: 'firstName lastName patientCode email phone dateOfBirth address gender' })
-      .populate({ path: 'prescribedBy', select: 'name email licenseNumber' })
-      .populate({ path: 'visit', select: 'visitCode date followUpDate' });
+    const prescription: any = await getPrescriptionAnyClinic(id, {
+      patientFields: ['firstName', 'lastName', 'patientCode', 'email', 'phone', 'dateOfBirth', 'address'],
+      prescriberFields: ['name', 'email'],
+      visitFields: ['visitCode', 'date', 'followUpDate'],
+    });
     if (!prescription || prescription.status === 'cancelled') {
       return NextResponse.json({ success: false, error: 'Prescription not available.' }, { status: 404 });
     }

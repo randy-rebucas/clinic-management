@@ -1,13 +1,6 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
-import Patient from '@/models/Patient';
-import Doctor from '@/models/Doctor';
-import Tenant from '@/models/Tenant';
 import { sendSMS } from '@/lib/sms';
-import { getTenantContext } from '@/lib/tenant';
-import { Types } from 'mongoose';
 import { isValidId } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId, zEmail, zPhone, zPersonName, zIsoDate } from '@/lib/api/validate';
 import { normalizePhone } from '@/lib/phone';
@@ -17,12 +10,14 @@ import { turnstileRejection } from '@/lib/turnstile';
 import { resolvePublicTenant } from '@/lib/public-tenant';
 import { phoneProofMatches, phoneProofRequiredResponse, publicPhoneProofRequired } from '@/lib/public-phone-proof';
 import { setSmsPreference } from '@/lib/sms-preferences';
-import { nextPatientCode } from '@/lib/patient-schema';
+import { clinicPatientByEmailAndPhone, createClinicPatient } from '@/lib/data/patients';
+import { appointmentDoc, countPendingOnlineRequests, createAppointment, doctorsBookedTimes } from '@/lib/data/appointments';
+import { getDoctorHours, listDoctorSummaries } from '@/lib/data/doctors';
+import { appointmentCreatedWebhook, patientCreatedWebhook } from '@/lib/webhook-model-hooks';
 import { checkSubscriptionLimit } from '@/lib/subscription-limits';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { getSettings } from '@/lib/settings';
 import {
-  ACTIVE_APPOINTMENT_STATUSES,
   MAX_PENDING_ONLINE_REQUESTS,
   appointmentDayRange,
   findDoctorConflict,
@@ -41,6 +36,7 @@ import {
   slotRejection,
   type BookedTime,
 } from '@/lib/booking-slots';
+import { type IdLike } from '@/lib/db/ids';
 
 // Public endpoint for patient online booking (no authentication required)
 export async function GET(request: NextRequest) {
@@ -48,55 +44,53 @@ export async function GET(request: NextRequest) {
   if (limited) return limited;
 
   try {
-    await connectDB();
     const searchParams = request.nextUrl.searchParams;
     const date = searchParams.get('date');
     const doctorId = searchParams.get('doctorId');
 
-    const tenantId = await resolvePublicTenant(searchParams.get('tenantId'));
-    if (!tenantId) {
+    const publicTenantId = await resolvePublicTenant(searchParams.get('tenantId'));
+    if (!publicTenantId) {
       return NextResponse.json({ success: false, error: 'Clinic not found' }, { status: 404 });
     }
+    const tenantId = String(publicTenantId);
 
-    const records = await Doctor.find({ status: 'active', tenantId })
-      .select('firstName lastName specialization schedule availabilityOverrides')
-      .lean<Record<string, any>[]>();
+    const records = await listDoctorSummaries(tenantId, { statuses: ['active'], withHours: true });
     // Visitors get computed slots, never a doctor's raw schedule or time-off entries.
-    const doctors = records.map(({ _id, firstName, lastName, specialization }) => ({ _id, firstName, lastName, specialization }));
+    const doctors = records.map(({ id, firstName, lastName, specialization }) => ({
+      _id: id,
+      firstName,
+      lastName,
+      ...(specialization ? { specialization } : {}),
+    }));
 
     if (date) {
       if ((doctorId && !isValidId(doctorId)) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
         return NextResponse.json({ success: false, error: 'Invalid date or doctor' }, { status: 400 });
       }
       // With a doctor: that doctor's free slots. Without one: slots where any doctor is free.
-      const candidates = doctorId ? records.filter((d) => String(d._id) === doctorId) : records;
+      const candidates = (doctorId ? records.filter((d) => d.id === doctorId.toLowerCase()) : records).map((d) => ({
+        ...d,
+        _id: d.id,
+      }));
       if (doctorId || candidates.length > 0) {
         const tz = await getTenantTimezone(tenantId);
         const clock = clinicClock(tz);
-        const rules = bookingRulesFrom(await getSettings(String(tenantId)));
+        const rules = bookingRulesFrom(await getSettings(tenantId));
         const open = candidates.filter((d) => bookingWindow(d, date, rules) && date >= clock.today);
 
         const booked = new Map<string, BookedTime[]>();
         if (open.length > 0) {
           const { start, end } = appointmentDayRange(date, tz);
-          const existing = await Appointment.find({
-            tenantId,
-            doctor: { $in: open.map((d) => d._id) },
-            appointmentDate: { $gte: start, $lte: end },
-            status: { $in: ACTIVE_APPOINTMENT_STATUSES },
-          })
-            .select('doctor appointmentTime duration')
-            .lean<{ doctor: unknown; appointmentTime?: string; duration?: number }[]>();
+          const existing = await doctorsBookedTimes(tenantId, open.map((d) => d.id), start, end);
           for (const apt of existing) {
             const s = timeToMinutes(apt.appointmentTime);
             if (s === null) continue;
-            const key = String(apt.doctor);
-            booked.set(key, [...(booked.get(key) ?? []), { start: s, duration: apt.duration }]);
+            booked.set(apt.doctorId, [...(booked.get(apt.doctorId) ?? []), { start: s, duration: apt.duration ?? undefined }]);
           }
         }
 
         const availableSlots = freeSlotsAnyDoctor(
-          open.map((d) => ({ doctor: d, booked: booked.get(String(d._id)) ?? [] })),
+          open.map((d) => ({ doctor: d, booked: booked.get(d.id) ?? [] })),
           date,
           clock,
           rules
@@ -151,13 +145,12 @@ export async function POST(request: NextRequest) {
   if (ipLimited) return ipLimited;
 
   try {
-    await connectDB();
     const parsed = await parseBody(request, publicBookingSchema);
     if (isValidationError(parsed)) return parsed;
     const body = parsed.data;
 
-    const tenantId = await resolvePublicTenant(body.tenantId);
-    if (!tenantId) {
+    const publicTenantId = await resolvePublicTenant(body.tenantId);
+    if (!publicTenantId) {
       return NextResponse.json({ success: false, error: 'Clinic not found' }, { status: 404 });
     }
 
@@ -172,7 +165,8 @@ export async function POST(request: NextRequest) {
     }
 
     // A proven number already passed the captcha to get its code, and captcha tokens work once.
-    const proven = phoneProofMatches(body.phoneProof, phone, tenantId, 'booking');
+    const tenantId = String(publicTenantId);
+    const proven = phoneProofMatches(body.phoneProof, phone, publicTenantId, 'booking');
     if (!proven) {
       if (publicPhoneProofRequired()) return phoneProofRequiredResponse();
       const captchaRejected = await turnstileRejection(request, body.turnstileToken);
@@ -183,9 +177,8 @@ export async function POST(request: NextRequest) {
       if (unprovenLimited) return unprovenLimited;
     }
 
-    const doctor = await Doctor.findOne({ _id: body.doctorId, status: 'active', tenantId })
-      .select('firstName lastName schedule availabilityOverrides')
-      .lean<Record<string, any>>();
+    const doctorRow = await getDoctorHours(tenantId, body.doctorId.toLowerCase());
+    const doctor = doctorRow?.status === 'active' ? { ...doctorRow, _id: doctorRow.id } : null;
     if (!doctor) {
       return NextResponse.json(
         { success: false, error: 'Invalid doctor selected. Please select a doctor from this clinic.' },
@@ -195,7 +188,7 @@ export async function POST(request: NextRequest) {
 
     // Only a slot the GET could have offered: clinic open, doctor working, on the grid, not past.
     const tz = await getTenantTimezone(tenantId);
-    const rules = bookingRulesFrom(await getSettings(String(tenantId)));
+    const rules = bookingRulesFrom(await getSettings(tenantId));
     const rejection = slotRejection(doctor, body.appointmentDate, timeToMinutes(appointmentTime), clinicClock(tz), rules);
     if (rejection) {
       const error = {
@@ -225,12 +218,7 @@ export async function POST(request: NextRequest) {
 
     // Durable backstop to the rate limits: pending slots block real patients, so one number
     // can't hold more than a few at once. The note line is written below.
-    const pendingForPhone = await Appointment.countDocuments({
-      tenantId,
-      status: 'pending',
-      isWalkIn: false,
-      notes: new RegExp(`^Submitted phone: \\+${phone.slice(1)}$`, 'm'),
-    });
+    const pendingForPhone = await countPendingOnlineRequests(tenantId, phone);
     if (pendingForPhone >= MAX_PENDING_ONLINE_REQUESTS) {
       return NextResponse.json(
         { success: false, error: 'You already have booking requests waiting for the clinic to confirm. Please contact the clinic.' },
@@ -250,12 +238,16 @@ export async function POST(request: NextRequest) {
     // else's email can't file a booking under their record; otherwise a new (self-registered)
     // record is created for staff to merge. Existing records are never modified from this
     // unauthenticated endpoint. The booking stays "pending" until staff confirm it.
-    let patient = await Patient.findOne({
-      email: body.patientEmail,
-      phone: { $in: phoneVariants(phone) },
-      tenantIds: tenantId,
-    }).select('_id phone firstName lastName');
+    let patient = await clinicPatientByEmailAndPhone(tenantId, body.patientEmail, phoneVariants(phone));
     if (!patient) {
+      // A new record needs a birth date and sex (staff used to fill them in at confirmation;
+      // the record now requires them). The form always asks, so this doesn't reveal who is a patient.
+      if (!body.dateOfBirth || !body.sex) {
+        return NextResponse.json(
+          { success: false, error: 'Please enter your date of birth and sex.' },
+          { status: 400 }
+        );
+      }
       const patientLimit = await checkSubscriptionLimit(tenantId, 'createPatient');
       if (!patientLimit.allowed) {
         return NextResponse.json(
@@ -263,20 +255,21 @@ export async function POST(request: NextRequest) {
           { status: 403 }
         );
       }
-      // The booking form doesn't collect date of birth / sex (both required on Patient);
-      // staff complete the record when confirming the pending booking.
-      patient = new Patient({
-        firstName: body.patientFirstName,
-        lastName: body.patientLastName,
-        email: body.patientEmail,
-        phone,
-        dateOfBirth: body.dateOfBirth ? new Date(body.dateOfBirth) : undefined,
-        sex: body.sex,
-        patientCode: await nextPatientCode(),
-        tenantIds: [tenantId],
-        selfRegistered: true,
-      });
-      await patient.save({ validateBeforeSave: !!(body.dateOfBirth && body.sex) });
+      const created = await createClinicPatient(
+        tenantId,
+        {
+          firstName: body.patientFirstName,
+          lastName: body.patientLastName,
+          email: body.patientEmail,
+          phone,
+          dateOfBirth: body.dateOfBirth,
+          sex: body.sex,
+        },
+        { selfRegistered: true }
+      );
+      // Mongoose's save hook sent patient.created; Postgres has no hook, so it goes out here.
+      patientCreatedWebhook(created);
+      patient = { id: created._id, firstName: body.patientFirstName, lastName: body.patientLastName, phone };
     }
 
     const bookingNote = [
@@ -287,10 +280,9 @@ export async function POST(request: NextRequest) {
 
     let appointment;
     try {
-      appointment = await Appointment.create({
-        tenantId,
-        patient: patient._id,
-        doctor: new Types.ObjectId(body.doctorId),
+      appointment = await createAppointment(tenantId, {
+        patientId: patient.id,
+        doctorId: doctor.id,
         appointmentCode: await nextAppointmentCode(tenantId),
         appointmentDate: new Date(body.appointmentDate),
         appointmentTime,
@@ -306,18 +298,20 @@ export async function POST(request: NextRequest) {
       }
       throw err;
     }
+    // Mongoose's save hook sent appointment.created; Postgres has no hook, so it goes out here.
+    appointmentCreatedWebhook(appointmentDoc(appointment));
 
     if (proven && body.smsPromoConsent) {
       after(() =>
-        setSmsPreference({ phone, tenantId, promoOptIn: true, source: 'booking' }).catch(console.error)
+        setSmsPreference({ phone, tenantId: publicTenantId, promoOptIn: true, source: 'booking' }).catch(console.error)
       );
     }
 
     // Send only to the number submitted with this request, never to a stored number.
     after(() =>
       sendBookingConfirmation({
-        tenantId,
-        appointmentCode: appointment.appointmentCode,
+        tenantId: publicTenantId,
+        appointmentCode: appointment.appointmentCode ?? undefined,
         appointmentDate: body.appointmentDate,
         appointmentTime,
         doctor,
@@ -333,7 +327,7 @@ export async function POST(request: NextRequest) {
           appointmentDate: appointment.appointmentDate,
           appointmentTime: appointment.appointmentTime,
           status: appointment.status,
-          doctor: { firstName: (doctor as any).firstName, lastName: (doctor as any).lastName },
+          doctor: { firstName: doctor.firstName, lastName: doctor.lastName },
         },
         message: 'Appointment request submitted successfully. You will receive a confirmation shortly.',
       },
@@ -349,7 +343,7 @@ export async function POST(request: NextRequest) {
 }
 
 async function sendBookingConfirmation(info: {
-  tenantId: Types.ObjectId;
+  tenantId: IdLike;
   appointmentCode?: string;
   appointmentDate: string;
   appointmentTime: string;

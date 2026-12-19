@@ -6,18 +6,8 @@ const AMOX = '507f1f77bcf86cd799439032';
 
 vi.mock('server-only', () => ({}));
 vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
-vi.mock('@/lib/api/tenant-session', () => ({ tenantFilter: (tenantId: string, q = {}) => ({ ...q, tenantId }) }));
-vi.mock('@/models/Medicine', () => ({
-  default: {
-    find: vi.fn(() => ({
-      select: () => ({
-        lean: async () => [
-          { _id: PARA, name: 'Paracetamol' },
-          { _id: AMOX, name: 'Amoxicillin' },
-        ],
-      }),
-    })),
-  },
+vi.mock('@/lib/data/medicines', () => ({
+  medicineNamesById: vi.fn(async () => new Map([[PARA, 'Paracetamol'], [AMOX, 'Amoxicillin']])),
 }));
 
 const { inventoryChanges, changedSentence, stockWords } = await import('@/app/api/inventory/_lib/inventory-audit');

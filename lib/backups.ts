@@ -3,7 +3,10 @@
  * Shared by the API routes and the page.
  */
 
-/** A backup is one database document, so it has to stay well under MongoDB's 16 MB limit. */
+/**
+ * A backup is one row (jsonb) and is downloaded through one function response, gzipped; this
+ * cap keeps both comfortable. (It was set under MongoDB's 16 MB document limit.)
+ */
 export const MAX_BACKUP_BYTES = 12 * 1024 * 1024;
 
 /**
@@ -19,44 +22,30 @@ export const NEAR_BACKUP_LIMIT = 0.8;
 /** No backup for this long reads as overdue. */
 export const BACKUP_STALE_DAYS = 30;
 
-/** Never copied into a backup: credentials, sign-in codes and device tokens. */
-export const SECRET_FIELDS = [
-  'password',
-  'defaultPassword',
-  'tempPassword',
-  'totpSecret',
-  'totpLastUsedStep',
-  'otp',
-  'otpExpiry',
-  'otpAttempts',
-  'codeHash',
-  'loginQrTokenHash',
-  'loginQrTokenExpiry',
-  'pushToken',
-  'feedbackToken',
-  'resetPasswordToken',
-  'resetPasswordExpires',
-];
+// What a backup holds, and the credential columns it leaves out, are in lib/data/backups.ts.
 
-/** Platform-level or credential-only collections that are not part of a clinic's data. */
-export const SKIPPED_COLLECTIONS = ['backuprecords', 'mobiledevices', 'pushsubscriptions', 'paypalorders', 'counters', 'specializations', 'otpchallenges', 'smsmessages', 'smsusages', 'repsignups'];
-
-/** Collection names in words, for "120 patients · 340 visits". */
+/**
+ * Table names in words, for "120 patients · 340 visits". Postgres table names (backups from
+ * version 3.0) and the Mongo collection names of older backups.
+ */
 const COLLECTION_WORDS: Record<string, [string, string]> = {
   patients: ['patient', 'patients'],
   visits: ['visit', 'visits'],
   appointments: ['appointment', 'appointments'],
   prescriptions: ['prescription', 'prescriptions'],
+  lab_results: ['lab result', 'lab results'],
   labresults: ['lab result', 'lab results'],
   invoices: ['invoice', 'invoices'],
   documents: ['document', 'documents'],
   users: ['account', 'accounts'],
   doctors: ['doctor', 'doctors'],
+  inventory_items: ['stock item', 'stock items'],
   inventoryitems: ['stock item', 'stock items'],
   medicines: ['medicine', 'medicines'],
   services: ['service', 'services'],
   referrals: ['referral', 'referrals'],
   memberships: ['membership', 'memberships'],
+  audit_logs: ['audit entry', 'audit entries'],
   auditlogs: ['audit entry', 'audit entries'],
   notifications: ['notification', 'notifications'],
   queues: ['queue entry', 'queue entries'],
@@ -69,7 +58,7 @@ export function collectionWords(name: string, n: number): string {
 }
 
 /** The kinds of record people look for first, in this order. */
-export const HEADLINE_COLLECTIONS = ['patients', 'visits', 'appointments', 'invoices', 'prescriptions', 'labresults'];
+export const HEADLINE_COLLECTIONS = ['patients', 'visits', 'appointments', 'invoices', 'prescriptions', 'lab_results', 'labresults'];
 
 export function sizeLabel(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;

@@ -1,10 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
-import '@/models/Role';
-import { requireTenantSession, isTenantSessionError, tenantFilter } from '@/lib/api/tenant-session';
-import { escapeRegex } from '@/lib/api/validate';
+import { chatContacts } from '@/lib/data/chat';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { SUPPORT_CONTACT, type ChatUser } from '@/lib/messaging';
 
 /** Active staff in the caller's clinic they can start a conversation with, and MyClinicSoft Support. */
@@ -14,25 +10,13 @@ export async function GET(request: NextRequest) {
   const { session, tenantId } = ctx;
 
   try {
-    await connectDB();
     const q = (request.nextUrl.searchParams.get('q') || '').trim().slice(0, 100);
-    const filter = tenantFilter(tenantId, {
-      _id: { $ne: new Types.ObjectId(session.userId) },
-      status: 'active',
-      ...(q ? { name: { $regex: escapeRegex(q), $options: 'i' } } : {}),
-    });
-
-    const users = (await User.find(filter)
-      .select('name role')
-      .populate('role', 'name displayName')
-      .sort({ name: 1 })
-      .limit(25)
-      .lean()) as any[];
+    const users = await chatContacts(tenantId, session.userId, q, 25);
 
     const contacts: ChatUser[] = users.map((u) => ({
-      id: String(u._id),
+      id: u.id,
       name: u.name,
-      role: u.role?.displayName || u.role?.name || '',
+      role: u.roleLabel || u.roleName || '',
     }));
     // Support is always reachable: first when browsing, and when the search names it.
     const needle = q.toLowerCase();

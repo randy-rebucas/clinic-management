@@ -1,13 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
 import { requireApiKey, isApiError, apiError, pageParams, pageOf, parseApiBody } from '@/lib/api-keys';
-import { escapeRegex } from '@/lib/api/validate';
-import { nextPatientCode } from '@/lib/patient-schema';
 import { serializePatient } from '@/lib/public-api';
-
-const PUBLIC_FIELDS = 'patientCode firstName middleName lastName suffix dateOfBirth sex email phone address active createdAt updatedAt';
+import { apiListPatients } from '@/lib/data/patient-roster';
+import { createClinicPatient, PatientInputError, type PatientDoc } from '@/lib/data/patients';
+import { NOT_NULL_VIOLATION, pgError } from '@/lib/db/errors';
+import { patientCreatedWebhook } from '@/lib/webhook-model-hooks';
 
 /**
  * GET /api/v1/patients — the clinic's patients, newest first.
@@ -20,22 +18,20 @@ export async function GET(request: NextRequest) {
   if (page instanceof NextResponse) return page;
 
   const sp = request.nextUrl.searchParams;
-  const filter: Record<string, unknown> = { tenantIds: ctx.tenantObjectId };
-  if (page.after) filter._id = { $lt: page.after };
-  const q = sp.get('q')?.trim().slice(0, 100);
-  if (q) {
-    const re = new RegExp(escapeRegex(q), 'i');
-    filter.$or = [{ firstName: re }, { lastName: re }, { patientCode: re }, { phone: re }, { email: re }];
-  }
+  const search = sp.get('q')?.trim().slice(0, 100) || undefined;
   const since = sp.get('updated_since');
+  let updatedSince: Date | null = null;
   if (since) {
-    const d = new Date(since);
-    if (Number.isNaN(d.getTime())) return apiError(400, 'invalid_parameter', 'updated_since must be an ISO 8601 date.');
-    filter.updatedAt = { $gte: d };
+    updatedSince = new Date(since);
+    if (Number.isNaN(updatedSince.getTime())) return apiError(400, 'invalid_parameter', 'updated_since must be an ISO 8601 date.');
   }
 
-  await connectDB();
-  const rows = await Patient.find(filter).select(PUBLIC_FIELDS).sort({ _id: -1 }).limit(page.limit + 1).lean<any[]>();
+  const rows = await apiListPatients(ctx.tenantId, {
+    before: page.after ? String(page.after) : null,
+    search,
+    updatedSince,
+    take: page.limit + 1,
+  });
   return NextResponse.json(pageOf(rows.map(serializePatient), page.limit));
 }
 
@@ -70,37 +66,34 @@ export async function POST(request: NextRequest) {
   if (parsed instanceof NextResponse) return parsed;
   const b = parsed.data;
 
-  await connectDB();
   const { checkSubscriptionLimit } = await import('@/lib/subscription-limits');
   const limit = await checkSubscriptionLimit(ctx.tenantId, 'createPatient');
   if (!limit.allowed) return apiError(403, 'plan_limit', limit.reason || 'The clinic has reached its plan’s patient limit.');
 
-  const data = {
-    firstName: b.first_name,
-    middleName: b.middle_name,
-    lastName: b.last_name,
-    suffix: b.suffix,
-    dateOfBirth: new Date(`${b.date_of_birth}T00:00:00Z`),
-    sex: b.sex,
-    phone: b.phone,
-    email: b.email,
-    address: { street: b.address.street, city: b.address.city, state: b.address.state, zipCode: b.address.zip_code },
-    tenantIds: [ctx.tenantObjectId],
-  };
-  if (Number.isNaN(data.dateOfBirth.getTime())) return apiError(400, 'validation_failed', 'date_of_birth: not a real date');
+  const dateOfBirth = new Date(`${b.date_of_birth}T00:00:00Z`);
+  if (Number.isNaN(dateOfBirth.getTime())) return apiError(400, 'validation_failed', 'date_of_birth: not a real date');
 
-  let patient: any;
-  for (let attempt = 0; attempt < 3 && !patient; attempt++) {
-    try {
-      patient = await Patient.create({ ...data, patientCode: await nextPatientCode() });
-    } catch (error: any) {
-      if (error.code === 11000 && error.keyPattern?.patientCode) continue;
-      if (error.name === 'ValidationError') return apiError(400, 'validation_failed', 'The patient record is not valid.');
-      throw error;
+  let patient: PatientDoc;
+  try {
+    patient = await createClinicPatient(ctx.tenantId, {
+      firstName: b.first_name,
+      middleName: b.middle_name,
+      lastName: b.last_name,
+      suffix: b.suffix,
+      dateOfBirth,
+      sex: b.sex,
+      phone: b.phone,
+      email: b.email,
+      address: { street: b.address.street, city: b.address.city, state: b.address.state, zipCode: b.address.zip_code },
+    });
+  } catch (error) {
+    if (error instanceof PatientInputError || pgError(error)?.code === NOT_NULL_VIOLATION) {
+      return apiError(400, 'validation_failed', 'The patient record is not valid.');
     }
+    throw error;
   }
-  if (!patient) return apiError(500, 'internal_error', 'The patient could not be created. Try again.');
 
-  // patient.created goes out from the model's save hook (lib/webhook-events.ts)
-  return NextResponse.json(serializePatient(patient.toObject()), { status: 201 });
+  // Mongoose's save hook sent patient.created; Postgres has no hook, so it goes out here.
+  patientCreatedWebhook(patient);
+  return NextResponse.json(serializePatient(patient), { status: 201 });
 }

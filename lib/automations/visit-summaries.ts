@@ -1,19 +1,18 @@
 // Visit Summary Automation
 // Sends visit summaries automatically after visits are completed
 
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
-import Prescription from '@/models/Prescription';
-import LabResult from '@/models/LabResult';
+import { getVisitRow, populateVisits, visitDocs } from '@/lib/data/visits';
+import { prescriptionsOfVisit } from '@/lib/data/prescriptions';
+import { labsOfVisit } from '@/lib/data/lab-results';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
-import { Types } from 'mongoose';
 import { automationEnabled, getTenantTimezone, delivered, displayDate } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface VisitSummaryOptions {
-  visitId: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId;
+  visitId: string | IdLike;
+  tenantId?: string | IdLike;
   sendSMS?: boolean;
   sendEmail?: boolean;
   sendNotification?: boolean;
@@ -28,22 +27,27 @@ export async function sendVisitSummary(options: VisitSummaryOptions): Promise<{
   error?: string;
 }> {
   try {
-    await connectDB();
 
     if (!options.tenantId) {
       return { success: false, sent: false, error: 'Tenant is required' };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
+    const tenantId = String(options.tenantId).toLowerCase();
 
     const settings = await getSettings(tenantId.toString());
     if (!automationEnabled(settings, 'autoVisitSummaries')) {
       return { success: true, sent: false };
     }
 
-    const visitId = new Types.ObjectId(String(options.visitId));
-    const visit = await Visit.findOne({ _id: visitId, tenantId })
-      .populate('patient', 'firstName lastName email phone')
-      .populate('provider', 'name');
+    const visitId = String(options.visitId).toLowerCase();
+    const row = await getVisitRow(String(tenantId), String(visitId));
+    const visit: any = row
+      ? (
+          await populateVisits(String(tenantId), await visitDocs([row]), {
+            patientFields: ['firstName', 'lastName', 'email', 'phone'],
+            providerFields: ['name'],
+          })
+        )[0]
+      : null;
 
     if (!visit) {
       return { success: false, sent: false, error: 'Visit not found' };
@@ -58,8 +62,8 @@ export async function sendVisitSummary(options: VisitSummaryOptions): Promise<{
     }
 
     const [prescriptions, labResults, tz] = await Promise.all([
-      Prescription.find({ visit: visitId, tenantId }).select('prescriptionCode medications').lean(),
-      LabResult.find({ visit: visitId, tenantId }).select('request requestCode').lean(),
+      prescriptionsOfVisit(String(tenantId), String(visitId)).then((rows) => rows.reverse()),
+      labsOfVisit(String(tenantId), String(visitId)).then((rows) => rows.reverse()),
       getTenantTimezone(tenantId),
     ]);
 

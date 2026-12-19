@@ -1,0 +1,1 @@
+ALTER TABLE "lab_results" ALTER COLUMN "results" SET DATA TYPE json;

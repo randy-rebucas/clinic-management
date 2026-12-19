@@ -2,19 +2,18 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { NextRequest, NextResponse } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
 vi.mock('@/lib/platform-auth', () => ({
   requirePlatformApi: vi.fn(),
   isPlatformError: (v: unknown) => v instanceof NextResponse,
 }));
-vi.mock('@/models/VoucherPurchase', () => ({ default: { findById: vi.fn(), updateOne: vi.fn() } }));
+vi.mock('@/lib/data/voucher-purchases', () => ({ getVoucherPurchase: vi.fn(), setVoucherEmail: vi.fn() }));
 vi.mock('@/lib/emcr/voucher-purchase', () => ({ checkPendingPayment: vi.fn(), emailVoucherCode: vi.fn() }));
 
 import { GET, POST } from '@/app/api/platform/vouchers/online/[id]/route';
 import { requirePlatformApi } from '@/lib/platform-auth';
 import { createAuditLog } from '@/lib/audit';
-import VoucherPurchase from '@/models/VoucherPurchase';
+import { getVoucherPurchase, setVoucherEmail } from '@/lib/data/voucher-purchases';
 import { checkPendingPayment, emailVoucherCode } from '@/lib/emcr/voucher-purchase';
 import { encryptData } from '@/lib/encryption';
 
@@ -22,8 +21,8 @@ const ID = '507f1f77bcf86cd799439055';
 const ctx = { params: Promise.resolve({ id: ID }) };
 const url = `http://localhost/api/platform/vouchers/online/${ID}`;
 const post = (body: unknown) => POST(new NextRequest(url, { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } }), ctx);
-const found = (doc: unknown) => vi.mocked(VoucherPurchase.findById).mockReturnValue({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(doc) }) } as any);
-const paid = { _id: ID, status: 'paid', email: 'buyer@example.com', token: 'tok', codeEncrypted: encryptData('ABCDEFGHJKMN') };
+const found = (row: unknown) => vi.mocked(getVoucherPurchase).mockResolvedValue(row as any);
+const paid = { id: ID, status: 'paid', email: 'buyer@example.com', token: 'tok', codeEncrypted: encryptData('ABCDEFGHJKMN') };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -49,6 +48,11 @@ describe('GET /api/platform/vouchers/online/[id]', () => {
     expect((await GET(new NextRequest(url), ctx)).status).toBe(409);
     expect(createAuditLog).not.toHaveBeenCalled();
   });
+
+  it('is 404 for an unknown purchase', async () => {
+    found(null);
+    expect((await GET(new NextRequest(url), ctx)).status).toBe(404);
+  });
 });
 
 describe('POST /api/platform/vouchers/online/[id]', () => {
@@ -58,7 +62,7 @@ describe('POST /api/platform/vouchers/online/[id]', () => {
     const res = await post({ action: 'resend', email: 'Fixed@Example.com' });
     expect(res.status).toBe(200);
     expect(emailVoucherCode).toHaveBeenCalledWith(ID, 'fixed@example.com', 'ABCDEFGHJKMN', 'tok');
-    expect(VoucherPurchase.updateOne).toHaveBeenCalledWith({ _id: ID }, { $set: { email: 'fixed@example.com' } });
+    expect(setVoucherEmail).toHaveBeenCalledWith(ID, 'fixed@example.com');
     expect(createAuditLog).toHaveBeenCalled();
   });
 
@@ -66,7 +70,7 @@ describe('POST /api/platform/vouchers/online/[id]', () => {
     found(paid);
     vi.mocked(emailVoucherCode).mockResolvedValue(false);
     expect((await post({ action: 'resend', email: 'new@example.com' })).status).toBe(502);
-    expect(VoucherPurchase.updateOne).not.toHaveBeenCalled();
+    expect(setVoucherEmail).not.toHaveBeenCalled();
   });
 
   it('will not resend for an unpaid checkout', async () => {

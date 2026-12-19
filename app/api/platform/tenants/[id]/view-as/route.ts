@@ -1,10 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
-import User from '@/models/User';
-import Role from '@/models/Role';
+import { findActiveClinicAdmin, tenantSubdomainAndStatus } from '@/lib/data/subscriptions';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 import { isValidId, notFound } from '@/lib/api/tenant-session';
 import { requirePlatformApi, isPlatformError, issueViewAsHandoff } from '@/lib/platform-auth';
@@ -28,23 +24,18 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   const parsed = await parseBody(request, BodySchema);
   if (isValidationError(parsed)) return parsed;
 
-  await connectDB();
-  const tenant = await Tenant.findById(id).select('subdomain status').lean<any>();
+  const tenant = await tenantSubdomainAndStatus(id);
   if (!tenant) return notFound('Clinic');
   if (tenant.status !== 'active') {
     return NextResponse.json({ success: false, error: 'Reactivate the clinic before viewing it.' }, { status: 409 });
   }
 
-  const tenantId = new Types.ObjectId(id);
-  const adminRoles = await Role.find({ tenantId, name: { $in: ['admin', 'owner'] } }).select('_id').lean<{ _id: Types.ObjectId }[]>();
-  const userFilter: Record<string, unknown> = { tenantId, status: 'active', role: { $in: adminRoles.map((r) => r._id) } };
-  if (parsed.data.userId) userFilter._id = parsed.data.userId;
-  const user = await User.findOne(userFilter).sort({ createdAt: 1 }).select('_id').lean<{ _id: Types.ObjectId } | null>();
+  const user = await findActiveClinicAdmin(id, parsed.data.userId);
   if (!user) {
     return NextResponse.json({ success: false, error: 'This clinic has no active admin to view as.' }, { status: 409 });
   }
 
-  const token = await issueViewAsHandoff({ tenantId: id, userId: String(user._id), platformEmail: admin.email });
+  const token = await issueViewAsHandoff({ tenantId: id.toLowerCase(), userId: user.id, platformEmail: admin.email });
   const here = new URL(request.url);
   const url = new URL(`/api/platform/view-as`, `${here.protocol}//${tenant.subdomain}.${here.host}`);
   url.searchParams.set('t', token);

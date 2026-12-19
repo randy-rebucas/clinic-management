@@ -1,14 +1,12 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { logPrinted } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { getSettings } from '@/lib/settings';
-import { issueSeal, tenantScopedQuery } from '@/lib/document-seal';
+import { issueSeal } from '@/lib/document-seal';
 import { loadSigner } from '@/lib/doctor-signature';
-import { generateMedicalCertificateHTML, populateVisitForCertificate } from '@/lib/medical-certificate';
+import { generateMedicalCertificateHTML, loadVisitForCertificate } from '@/lib/medical-certificate';
 import { canIssueMedicalCertificates } from '@/lib/doctor-access';
 import { documentResponse, pdfFilename } from '@/lib/pdf';
 
@@ -33,13 +31,9 @@ export async function GET(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
 
-    const query = tenantScopedQuery(id, tenantId);
-    const visit = query
-      ? await populateVisitForCertificate(Visit.findOne(query), query.tenantId)
-      : null;
+    const visit = await loadVisitForCertificate(tenantId, id);
 
     if (!visit) {
       return NextResponse.json(

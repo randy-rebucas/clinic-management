@@ -1,7 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
+import { teamMembers, teamVisitsPage } from '@/lib/data/reps';
 import { isValidId } from '@/lib/api/tenant-session';
 import { REP_VISIT_STATUSES } from '@/lib/rep-visit-rules';
 import { requireRepSession, isRepSessionError } from '../../_lib/rep-session';
@@ -23,42 +21,34 @@ export async function GET(request: NextRequest) {
     const page = Math.max(1, parseInt(sp.get('page') ?? '1', 10) || 1);
     const limit = Math.min(100, Math.max(1, parseInt(sp.get('limit') ?? '50', 10) || 50));
 
-    const members = await MedicalRepresentative.find({ teamId: ctx.team._id }).select('userId firstName lastName').lean<any[]>();
-    const byUser = new Map(members.map((m) => [String(m.userId), { id: String(m._id), name: `${m.firstName} ${m.lastName}` }]));
+    const members = await teamMembers(ctx.team._id);
+    const byUser = new Map(members.map((m) => [String(m.userId), { id: m._id, name: `${m.firstName} ${m.lastName}` }]));
 
-    let userIds = members.map((m) => m.userId as Types.ObjectId);
+    let userIds = members.map((m) => m.userId).filter((u): u is string => !!u);
     const memberId = sp.get('memberId');
     if (memberId) {
-      const m = isValidId(memberId) ? members.find((x) => String(x._id) === memberId) : undefined;
+      const m = isValidId(memberId) ? members.find((x) => x._id === memberId.toLowerCase()) : undefined;
       if (!m) return teamError(404, 'Member not found');
-      userIds = [m.userId];
+      userIds = m.userId ? [m.userId] : [];
     }
 
-    const query: Record<string, unknown> = { userId: { $in: userIds } };
     const status = sp.get('status');
-    if (status) {
-      if (!(REP_VISIT_STATUSES as readonly string[]).includes(status)) return teamError(400, 'Invalid status value.');
-      query.status = status;
-    }
-    const range: Record<string, Date> = {};
-    for (const [param, op] of [['from', '$gte'], ['to', '$lte']] as const) {
+    if (status && !(REP_VISIT_STATUSES as readonly string[]).includes(status)) return teamError(400, 'Invalid status value.');
+    const range: { from?: Date; to?: Date } = {};
+    for (const param of ['from', 'to'] as const) {
       const v = sp.get(param);
       if (!v) continue;
       const d = new Date(v);
       if (isNaN(d.getTime())) return teamError(400, `Invalid ${param} date.`);
-      range[op] = d;
+      range[param] = d;
     }
-    if (Object.keys(range).length) query.date = range;
 
-    const [visits, total] = await Promise.all([
-      MedicalRepresentativeVisit.find(query)
-        .select('-notes -reminderSentAt -tenantId')
-        .sort({ date: -1, time: -1 })
-        .skip((page - 1) * limit)
-        .limit(limit)
-        .lean<any[]>(),
-      MedicalRepresentativeVisit.countDocuments(query),
-    ]);
+    const { visits, total } = await teamVisitsPage(userIds, {
+      status: status || undefined,
+      ...range,
+      skip: (page - 1) * limit,
+      limit,
+    });
 
     return NextResponse.json({
       success: true,

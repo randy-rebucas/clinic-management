@@ -2,49 +2,65 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/app/lib/auth-helpers', () => ({ requirePermission: vi.fn(async () => null) }));
 vi.mock('@/lib/api/tenant-session', async (orig) => ({
   ...(await orig<typeof import('@/lib/api/tenant-session')>()),
   requireTenantSession: vi.fn(),
 }));
-vi.mock('@/models/Queue', () => ({ default: { findOne: vi.fn() } }));
-vi.mock('@/models/Room', () => ({ default: { exists: vi.fn() } }));
-vi.mock('@/models/Doctor', () => ({ default: { exists: vi.fn() } }));
-vi.mock('@/models/Patient', () => ({ default: {} }));
-vi.mock('@/models/Appointment', () => ({ default: {} }));
-vi.mock('@/models/Visit', () => ({ default: { findOne: vi.fn() } }));
+vi.mock('@/lib/data/queue', async (orig) => ({
+  ...(await orig<typeof import('@/lib/data/queue')>()),
+  getQueueRow: vi.fn(),
+  getQueueEntry: vi.fn(async (_t: string, id: string) => ({ _id: id })),
+  updateQueueEntry: vi.fn(),
+  cancelQueueEntry: vi.fn(),
+}));
+vi.mock('@/lib/data/doctors', () => ({ doctorExists: vi.fn(async () => true) }));
+vi.mock('@/lib/data/rooms', () => ({ roomExists: vi.fn(async () => true) }));
+vi.mock('@/lib/data/visits', () => ({ openVisitSince: vi.fn() }));
 vi.mock('@/lib/queue-consult', () => ({ findConsultBlocker: vi.fn() }));
 vi.mock('@/lib/automations/queue-auto-call', () => ({ callNextPatient: vi.fn() }));
 vi.mock('next/server', async (orig) => ({ ...(await orig<typeof import('next/server')>()), after: vi.fn() }));
 
 import { after } from 'next/server';
-import { Types } from 'mongoose';
 import { requireTenantSession } from '@/lib/api/tenant-session';
-import Queue from '@/models/Queue';
-import Doctor from '@/models/Doctor';
-import Visit from '@/models/Visit';
+import { ConsultTakenError, QueueChangedError, getQueueRow, updateQueueEntry } from '@/lib/data/queue';
+import { openVisitSince } from '@/lib/data/visits';
 import { findConsultBlocker } from '@/lib/queue-consult';
 import { callNextPatient } from '@/lib/automations/queue-auto-call';
 import { PUT } from '@/app/api/queue/[id]/route';
 
 const TENANT = '507f1f77bcf86cd7994390cc';
 const ENTRY = '507f1f77bcf86cd7994390dd';
-const DR_A = new Types.ObjectId('507f1f77bcf86cd7994390ee');
+const PATIENT = '507f1f77bcf86cd7994390aa';
+const DR_A = '507f1f77bcf86cd7994390ee';
 const DR_B = '507f1f77bcf86cd7994390ff';
+const VISIT = '507f1f77bcf86cd7994390bb';
 
+/** The stored row; updateQueueEntry (mocked) writes its changes into it, as the database would. */
 function entry(fields: Record<string, unknown>) {
-  const doc: any = { _id: new Types.ObjectId(ENTRY), doctor: DR_A, save: vi.fn().mockResolvedValue(undefined), ...fields };
-  const reply: any = { populate: vi.fn(() => reply), lean: vi.fn().mockResolvedValue({ _id: ENTRY }) };
-  vi.mocked(Queue.findOne).mockReset();
-  vi.mocked(Queue.findOne).mockResolvedValueOnce(doc as any).mockReturnValue(reply);
+  const doc: any = {
+    id: ENTRY,
+    tenantId: TENANT,
+    patientId: PATIENT,
+    doctorId: DR_A,
+    appointmentId: null,
+    visitId: null,
+    priority: 0,
+    queuedAt: new Date(),
+    startedAt: null,
+    calledAt: null,
+    completedAt: null,
+    checkedInAt: null,
+    awayReason: null,
+    vitals: null,
+    ...fields,
+  };
+  vi.mocked(getQueueRow).mockReset().mockResolvedValue(doc);
+  vi.mocked(updateQueueEntry).mockReset().mockImplementation(async (current: any, set: any) => Object.assign(current, set));
   return doc;
 }
 
-function openVisit(visit: { _id: Types.ObjectId } | null) {
-  const chain: any = { sort: vi.fn(() => chain), select: vi.fn(() => chain), lean: vi.fn().mockResolvedValue(visit) };
-  vi.mocked(Visit.findOne).mockReturnValue(chain);
-}
+const saved = () => vi.mocked(updateQueueEntry).mock.calls.length > 0;
 
 const put = (body: unknown) =>
   PUT(new NextRequest(`http://x/api/queue/${ENTRY}`, { method: 'PUT', body: JSON.stringify(body) }), { params: Promise.resolve({ id: ENTRY }) });
@@ -54,13 +70,16 @@ describe('PUT /api/queue/[id] call-in', () => {
     vi.mocked(requireTenantSession).mockResolvedValue({
       session: { userId: 'u', role: 'admin', tenantId: TENANT } as any,
       tenantId: TENANT,
-      tenantObjectId: new Types.ObjectId(TENANT),
     });
     vi.mocked(findConsultBlocker).mockReset().mockResolvedValue(null);
-    vi.mocked(Doctor.exists).mockResolvedValue({ _id: DR_B } as any);
-    vi.mocked(Visit.findOne).mockReset();
-    openVisit(null);
+    vi.mocked(openVisitSince).mockReset().mockResolvedValue(null);
     vi.mocked(callNextPatient).mockReset().mockResolvedValue(null);
+  });
+
+  it('refuses a fractional wait: the column holds whole minutes', async () => {
+    entry({ status: 'waiting' });
+    expect((await put({ estimatedWaitTime: 12.5 })).status).toBe(400);
+    expect(saved()).toBe(false);
   });
 
   it('refuses the call-in and saves nothing while the doctor is in consult', async () => {
@@ -71,7 +90,7 @@ describe('PUT /api/queue/[id] call-in', () => {
 
     expect(res.status).toBe(409);
     expect((await res.json()).error).toContain('Ana Cruz');
-    expect(doc.save).not.toHaveBeenCalled();
+    expect(saved()).toBe(false);
     expect(doc.status).toBe('waiting');
   });
 
@@ -82,7 +101,7 @@ describe('PUT /api/queue/[id] call-in', () => {
 
     expect(res.status).toBe(200);
     expect(doc.status).toBe('in-progress');
-    expect(doc.save).toHaveBeenCalled();
+    expect(saved()).toBe(true);
   });
 
   it('checks the new doctor when moving a patient already in consult', async () => {
@@ -119,9 +138,9 @@ describe('PUT /api/queue/[id] call-in', () => {
 
     expect(res.status).toBe(200);
     expect(doc.status).toBe('waiting');
-    expect(doc.startedAt).toBeUndefined();
-    expect(doc.calledAt).toBeUndefined();
-    expect(doc.save).toHaveBeenCalled();
+    expect(doc.startedAt).toBeNull();
+    expect(doc.calledAt).toBeNull();
+    expect(saved()).toBe(true);
   });
 
   it.each(['completed', 'cancelled', 'no-show'])('does not reopen a %s entry', async (status) => {
@@ -131,13 +150,12 @@ describe('PUT /api/queue/[id] call-in', () => {
 
     expect(res.status).toBe(409);
     expect(doc.status).toBe(status);
-    expect(doc.save).not.toHaveBeenCalled();
+    expect(saved()).toBe(false);
   });
 
   describe('the lab round trip', () => {
     it('sends a patient in consult to the lab, keeping their place and their open visit', async () => {
-      const visit = { _id: new Types.ObjectId() };
-      openVisit(visit);
+      vi.mocked(openVisitSince).mockResolvedValue(VISIT);
       const queuedAt = new Date('2026-11-05T01:00:00Z');
       const doc = entry({ status: 'in-progress', startedAt: new Date(), calledAt: new Date(), queuedAt, priority: 1 });
 
@@ -145,9 +163,9 @@ describe('PUT /api/queue/[id] call-in', () => {
 
       expect(res.status).toBe(200);
       expect(doc.status).toBe('away');
-      expect(doc.startedAt).toBeUndefined();
-      expect(doc.calledAt).toBeUndefined();
-      expect(doc.visit).toBe(visit._id);
+      expect(doc.startedAt).toBeNull();
+      expect(doc.calledAt).toBeNull();
+      expect(doc.visitId).toBe(VISIT);
       expect(doc.queuedAt).toBe(queuedAt);
       expect(doc.priority).toBe(1);
     });
@@ -158,19 +176,18 @@ describe('PUT /api/queue/[id] call-in', () => {
       const res = await put({ status: 'away' });
 
       expect(res.status).toBe(409);
-      expect(doc.save).not.toHaveBeenCalled();
+      expect(saved()).toBe(false);
     });
 
     it('returns them to the line, and picks up a visit saved while they were out', async () => {
-      const visit = { _id: new Types.ObjectId() };
-      openVisit(visit);
+      vi.mocked(openVisitSince).mockResolvedValue(VISIT);
       const doc = entry({ status: 'away' });
 
       const res = await put({ status: 'waiting' });
 
       expect(res.status).toBe(200);
       expect(doc.status).toBe('waiting');
-      expect(doc.visit).toBe(visit._id);
+      expect(doc.visitId).toBe(VISIT);
     });
 
     it('cannot be called straight in from the lab', async () => {
@@ -179,7 +196,7 @@ describe('PUT /api/queue/[id] call-in', () => {
       const res = await put({ status: 'in-progress' });
 
       expect(res.status).toBe(409);
-      expect(doc.save).not.toHaveBeenCalled();
+      expect(saved()).toBe(false);
       expect(findConsultBlocker).not.toHaveBeenCalled();
     });
 
@@ -189,7 +206,7 @@ describe('PUT /api/queue/[id] call-in', () => {
 
       await put({ status: 'away' });
 
-      expect(vi.mocked(Visit.findOne).mock.calls[0][0]).toMatchObject({ status: 'open', date: { $gte: queuedAt } });
+      expect(openVisitSince).toHaveBeenCalledWith(TENANT, PATIENT, queuedAt);
     });
   });
 
@@ -203,8 +220,8 @@ describe('PUT /api/queue/[id] call-in', () => {
       expect(res.status).toBe(200);
       expect(doc.status).toBe('away');
       expect(doc.awayReason).toBe('missed');
-      expect(doc.startedAt).toBeUndefined();
-      expect(doc.calledAt).toBeUndefined();
+      expect(doc.startedAt).toBeNull();
+      expect(doc.calledAt).toBeNull();
       expect(doc.queuedAt).toBe(queuedAt);
       expect(doc.priority).toBe(1);
     });
@@ -232,7 +249,7 @@ describe('PUT /api/queue/[id] call-in', () => {
       const res = await put({ status: 'away', awayReason: 'missed' });
 
       expect(res.status).toBe(409);
-      expect(doc.save).not.toHaveBeenCalled();
+      expect(saved()).toBe(false);
     });
 
     it.each(['waiting', 'no-show'])('clears the reason when they move on to %s', async (status) => {
@@ -242,7 +259,7 @@ describe('PUT /api/queue/[id] call-in', () => {
 
       expect(res.status).toBe(200);
       expect(doc.status).toBe(status);
-      expect(doc.awayReason).toBeUndefined();
+      expect(doc.awayReason).toBeNull();
     });
 
     it('ignores a reason sent without a move to away', async () => {
@@ -250,7 +267,7 @@ describe('PUT /api/queue/[id] call-in', () => {
 
       await put({ notes: 'x', awayReason: 'missed' });
 
-      expect(doc.awayReason).toBeUndefined();
+      expect(doc.awayReason).toBeNull();
     });
 
     it('cannot be called straight in while held', async () => {
@@ -259,7 +276,7 @@ describe('PUT /api/queue/[id] call-in', () => {
       const res = await put({ status: 'in-progress' });
 
       expect(res.status).toBe(409);
-      expect(doc.save).not.toHaveBeenCalled();
+      expect(saved()).toBe(false);
     });
   });
 
@@ -313,8 +330,8 @@ describe('PUT /api/queue/[id] call-in', () => {
   });
 
   it('reports a lost race on the unique index as a conflict', async () => {
-    const doc = entry({ status: 'waiting' });
-    doc.save.mockRejectedValue(Object.assign(new Error('E11000'), { code: 11000 }));
+    entry({ status: 'waiting' });
+    vi.mocked(updateQueueEntry).mockRejectedValue(new ConsultTakenError());
 
     const res = await put({ status: 'in-progress' });
 
@@ -327,7 +344,6 @@ describe('PUT /api/queue/[id] from a screen that is behind', () => {
     vi.mocked(requireTenantSession).mockResolvedValue({
       session: { userId: 'u', role: 'admin', tenantId: TENANT } as any,
       tenantId: TENANT,
-      tenantObjectId: new Types.ObjectId(TENANT),
     });
     vi.mocked(findConsultBlocker).mockReset().mockResolvedValue(null);
     vi.mocked(callNextPatient).mockReset().mockResolvedValue(null as any);
@@ -342,25 +358,25 @@ describe('PUT /api/queue/[id] from a screen that is behind', () => {
     const res = await put({ status: next });
     expect(res.status).toBe(409);
     expect(doc.status).toBe(status);
-    expect(doc.save).not.toHaveBeenCalled();
+    expect(saved()).toBe(false);
   });
 
   it('still lets a finished entry take other edits', async () => {
-    const doc = entry({ status: 'completed' });
+    entry({ status: 'completed' });
     expect((await put({ notes: 'left a note' })).status).toBe(200);
-    expect(doc.save).toHaveBeenCalled();
-    expect(doc.$where).toBeUndefined();
+    expect(saved()).toBe(true);
+    expect(vi.mocked(updateQueueEntry).mock.calls[0][2]).toEqual({ guardStatus: false });
   });
 
   it('saves a status change only if the status is still the one it read', async () => {
-    const doc = entry({ status: 'in-progress' });
+    entry({ status: 'in-progress' });
     expect((await put({ status: 'completed' })).status).toBe(200);
-    expect(doc.$where).toEqual({ status: 'in-progress' });
+    expect(vi.mocked(updateQueueEntry).mock.calls[0][2]).toEqual({ guardStatus: true });
   });
 
   it('losing the race to another desk is a 409, and does not call the next patient', async () => {
-    const doc = entry({ status: 'in-progress' });
-    doc.save.mockRejectedValue(Object.assign(new Error('gone'), { name: 'DocumentNotFoundError' }));
+    entry({ status: 'in-progress' });
+    vi.mocked(updateQueueEntry).mockRejectedValue(new QueueChangedError());
     const res = await put({ status: 'completed' });
     expect(res.status).toBe(409);
     expect(callNextPatient).not.toHaveBeenCalled();

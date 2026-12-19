@@ -36,6 +36,8 @@ interface Pagination {
   page: number;
   limit: number;
   total: number;
+  /** More entries match than were counted (total is the cap). */
+  capped?: boolean;
   pages: number;
 }
 
@@ -117,6 +119,7 @@ export default function AuditLogClient({ meId, start, retentionOn }: { meId: str
   const tz = (list.raw?.tz as string | undefined) ?? insights.value?.tz ?? 'Asia/Manila';
   const total = pagination?.total ?? rows.length;
   const pages = pagination?.pages ?? 1;
+  const capped = !!pagination?.capped;
   const firstRow = total === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
   const lastRow = Math.min(page * PAGE_SIZE, total);
   const people = insights.value?.people ?? [];
@@ -449,7 +452,7 @@ export default function AuditLogClient({ meId, start, retentionOn }: { meId: str
         </div>
       )}
       <p className="sr-only" aria-live="polite">
-        {loaded && !list.loading ? `${plural(total, 'entry', 'entries')}${narrowed ? ' match' : ''}.` : ''}
+        {loaded && !list.loading ? `${capped ? `More than ${count(total)} entries` : plural(total, 'entry', 'entries')}${narrowed ? ' match' : ''}.` : ''}
       </p>
 
       <div className="overflow-hidden rounded-lg border border-gray-200 bg-white" aria-busy={list.loading}>
@@ -507,7 +510,7 @@ export default function AuditLogClient({ meId, start, retentionOn }: { meId: str
               <span className="font-mono text-gray-900">
                 {count(firstRow)}–{count(lastRow)}
               </span>{' '}
-              of <span className="font-mono text-gray-900">{count(total)}</span>
+              of <span className="font-mono text-gray-900">{count(total)}{capped ? '+' : ''}</span>
               {narrowed ? ' matching entries' : ' entries'}, newest first
               {total > AUDIT_EXPORT_MAX && <span className="text-gray-500">. A download holds the newest {count(AUDIT_EXPORT_MAX)}</span>}
             </p>

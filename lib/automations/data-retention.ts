@@ -5,13 +5,8 @@
  * (lib/audit-archive.ts).
  */
 
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
-import Visit from '@/models/Visit';
-import Invoice from '@/models/Invoice';
-import LabResult from '@/models/LabResult';
-import Prescription from '@/models/Prescription';
-import Document from '@/models/Document';
+import { archiveFlaggedRows, archiveOldDocuments } from '@/lib/data/retention';
+import { listActiveTenantZones } from '@/lib/data/tenants';
 import {
   AUDIT_ARCHIVE_DEFAULTS,
   archiveAuditLogs,
@@ -20,7 +15,6 @@ import {
 } from '@/lib/audit-archive';
 import { getSettings } from '@/lib/settings';
 import logger from '@/lib/logger';
-import { Types, Model } from 'mongoose';
 
 export interface RetentionPolicy {
   resource: 'patients' | 'appointments' | 'visits' | 'invoices' | 'lab-results' | 'prescriptions' | 'documents' | 'audit-logs';
@@ -100,12 +94,10 @@ export function getDefaultRetentionPolicies(): RetentionPolicy[] {
  * Apply data retention policy for one tenant
  */
 export async function applyDataRetentionPolicy(
-  tenantId: string | Types.ObjectId,
+  tenantId: string | { toString(): string },
   policies?: RetentionPolicy[]
 ): Promise<DataRetentionResult> {
   try {
-    await connectDB();
-
     const settings = await getSettings(tenantId.toString());
     if (!settings?.automationSettings?.autoDataRetention) {
       return {
@@ -116,7 +108,7 @@ export async function applyDataRetentionPolicy(
       };
     }
 
-    const tenantIdObj = new Types.ObjectId(String(tenantId));
+    const tid = String(tenantId).toLowerCase();
 
     const retentionPolicies = policies || getDefaultRetentionPolicies();
     const archived: { [resource: string]: number } = {};
@@ -130,10 +122,10 @@ export async function applyDataRetentionPolicy(
           // they simply stay.
           if (isArchiveStorageConfigured()) {
             if (policy.archiveAfterDays > 0) {
-              archived[policy.resource] = (await archiveAuditLogs(tenantIdObj, policy.archiveAfterDays)).entries;
+              archived[policy.resource] = (await archiveAuditLogs(tid, policy.archiveAfterDays)).entries;
             }
             if (policy.deleteAfterDays > 0) {
-              deleted['audit-log-archive-files'] = await deleteExpiredArchives(tenantIdObj, policy.deleteAfterDays);
+              deleted['audit-log-archive-files'] = await deleteExpiredArchives(tid, policy.deleteAfterDays);
             }
           }
           continue;
@@ -142,7 +134,7 @@ export async function applyDataRetentionPolicy(
         if (policy.archiveAfterDays > 0) {
           const days = Math.max(MIN_ARCHIVE_DAYS, policy.archiveAfterDays);
           const archiveDate = new Date(Date.now() - days * DAY_MS);
-          const archiveResult = await archiveRecords(policy.resource, tenantIdObj, archiveDate);
+          const archiveResult = await archiveRecords(policy.resource, tid, archiveDate);
           archived[policy.resource] = archiveResult.count;
         }
 
@@ -172,56 +164,24 @@ export async function applyDataRetentionPolicy(
   }
 }
 
-/** Flag matching records in bounded batches (ids first, so each batch is capped). */
-async function archiveInBatches(
-  model: Model<any>,
-  filter: Record<string, unknown>,
-  update: Record<string, unknown>
-): Promise<number> {
-  let count = 0;
-  for (let i = 0; i < MAX_BATCHES; i++) {
-    const ids = (await model.find(filter).select('_id').limit(BATCH_SIZE).lean()).map((d: any) => d._id);
-    if (ids.length === 0) break;
-    const res = await model.updateMany({ _id: { $in: ids } }, { $set: update });
-    count += res.modifiedCount ?? ids.length;
-    if (ids.length < BATCH_SIZE) break;
-  }
-  return count;
-}
-
-const notArchived = { archived: { $ne: true } };
-
 /**
  * Archive records older than specified date
  */
 async function archiveRecords(
   resource: RetentionPolicy['resource'],
-  tenantId: Types.ObjectId,
+  tenantId: string,
   archiveDate: Date
 ): Promise<{ count: number }> {
-  const flag = { archived: true, archivedAt: new Date() };
-  const older = { tenantId, createdAt: { $lt: archiveDate }, ...notArchived };
-
+  const now = new Date();
   switch (resource) {
     case 'appointments':
-      return { count: await archiveInBatches(Appointment, older, flag) };
     case 'visits':
-      return { count: await archiveInBatches(Visit, older, flag) };
-    case 'invoices':
-      // Unsettled invoices stay active regardless of age.
-      return { count: await archiveInBatches(Invoice, { ...older, status: { $in: ['paid', 'refunded'] } }, flag) };
+    case 'invoices': // unsettled invoices stay active regardless of age (see lib/data/retention.ts)
     case 'lab-results':
-      return { count: await archiveInBatches(LabResult, older, flag) };
     case 'prescriptions':
-      return { count: await archiveInBatches(Prescription, older, flag) };
+      return { count: await archiveFlaggedRows(resource, tenantId, archiveDate, now, BATCH_SIZE, MAX_BATCHES) };
     case 'documents':
-      return {
-        count: await archiveInBatches(
-          Document,
-          { tenantId, uploadDate: { $lt: archiveDate }, status: 'active' },
-          { status: 'archived', lastModifiedDate: new Date() }
-        ),
-      };
+      return { count: await archiveOldDocuments(tenantId, archiveDate, now, BATCH_SIZE, MAX_BATCHES) };
     default:
       // Patients are never archived
       return { count: 0 };
@@ -238,18 +198,15 @@ export async function processDataRetentionForAllTenants(): Promise<{
   totalDeleted: number;
 }> {
   try {
-    await connectDB();
-
-    const Tenant = (await import('@/models/Tenant')).default;
-    const tenants = await Tenant.find({ status: 'active' }).select('_id').lean();
+    const tenants = await listActiveTenantZones();
 
     let tenantsProcessed = 0;
     let totalArchived = 0;
     let totalDeleted = 0;
 
-    for (const tenant of tenants as any[]) {
+    for (const tenant of tenants) {
       try {
-        const result = await applyDataRetentionPolicy(String(tenant._id));
+        const result = await applyDataRetentionPolicy(tenant.id);
         if (result.success) {
           tenantsProcessed++;
           totalArchived += Object.values(result.archived).reduce((a, b) => a + b, 0);
@@ -257,7 +214,7 @@ export async function processDataRetentionForAllTenants(): Promise<{
         }
       } catch (error: any) {
         logger.error('Error processing retention for tenant', error as Error, {
-          tenantId: String(tenant._id),
+          tenantId: tenant.id,
         });
       }
     }

@@ -1,16 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import AuditLog from '@/models/AuditLog';
-import Patient from '@/models/Patient';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
-import {
-  requireTenantSession,
-  isTenantSessionError,
-  tenantFilter,
-  patientTenantFilter,
-  isValidId,
-  notFound,
-} from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
+import { clinicPatientExists } from '@/lib/data/patients';
+import { patientAccessLog } from '@/lib/data/audit';
 
 /**
  * Get audit logs for a specific patient (PH DPA compliance - right to access)
@@ -26,7 +18,6 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    await connectDB();
     const patientId = request.nextUrl.searchParams.get('patientId');
 
     if (!patientId) {
@@ -39,20 +30,17 @@ export async function GET(request: NextRequest) {
       return notFound('Patient');
     }
 
-    const patient = await Patient.exists(patientTenantFilter(tenantId, { _id: patientId }));
-    if (!patient) {
+    if (!(await clinicPatientExists(tenantId, patientId.toLowerCase()))) {
       return notFound('Patient');
     }
 
     // Every entry that names the patient: several writers set dataSubject without isSensitive
     // (documents, referrals, memberships), and those were left out of the patient's history.
-    const logs = await AuditLog.find(tenantFilter(tenantId, {
-      dataSubject: patientId,
-    }))
-      .populate('userId', 'name email role')
-      .sort({ timestamp: -1 })
-      .limit(100)
-      .lean();
+    // userId is the account (name, email) as Mongoose populate gave it, null when it is gone.
+    const logs = (await patientAccessLog(tenantId, patientId.toLowerCase())).map(({ entry, user }) => {
+      const { id, ...rest } = entry;
+      return { _id: id, ...rest, userId: user?.id ? { _id: user.id, name: user.name, email: user.email } : null };
+    });
 
     return NextResponse.json({
       success: true,

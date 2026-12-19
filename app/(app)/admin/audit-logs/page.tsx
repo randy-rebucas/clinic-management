@@ -1,14 +1,12 @@
 import { redirect } from 'next/navigation';
-import { Types } from 'mongoose';
 import { requireAdmin } from '@/app/lib/auth-helpers';
 import { verifySession } from '@/app/lib/dal';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { getClinicPatient } from '@/lib/data/patients';
 import { getSettings } from '@/lib/settings';
 import { isAuditKind, isAuditResource, isAuditShow } from '@/lib/audit-log';
 import AuditLogClient, { type AuditStart } from '@/components/admin/AuditLogClient';
 
-const isId = (v: unknown): v is string => typeof v === 'string' && Types.ObjectId.isValid(v);
+const isId = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{24}$/i.test(v);
 const isDay = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
 
 /**
@@ -26,14 +24,11 @@ export default async function AuditLogsPage({
   if (!session) redirect('/login');
   const q = await searchParams;
 
-  await connectDB();
-  const tenantId = session.tenantId && Types.ObjectId.isValid(session.tenantId) ? new Types.ObjectId(session.tenantId) : null;
+  const tenantId = session.tenantId && isId(session.tenantId) ? session.tenantId : null;
   const [settings, patient] = await Promise.all([
     getSettings(session.tenantId),
     isId(q.patient) && tenantId
-      ? Patient.findOne({ _id: q.patient, tenantIds: tenantId })
-          .select('firstName lastName patientCode')
-          .lean<{ _id: Types.ObjectId; firstName: string; lastName: string; patientCode?: string } | null>()
+      ? getClinicPatient(tenantId, q.patient.toLowerCase())
       : Promise.resolve(null),
   ]);
 
@@ -43,7 +38,12 @@ export default async function AuditLogsPage({
     resource: isAuditResource(q.resource) ? q.resource : '',
     user: isId(q.user) ? q.user : '',
     patient: patient
-      ? { _id: patient._id.toString(), firstName: patient.firstName, lastName: patient.lastName, patientCode: patient.patientCode }
+      ? {
+          _id: String(patient._id),
+          firstName: String(patient.firstName ?? ''),
+          lastName: String(patient.lastName ?? ''),
+          patientCode: (patient.patientCode as string | undefined) ?? undefined,
+        }
       : null,
     from: isDay(q.from) ? q.from : '',
     to: isDay(q.to) ? q.to : '',

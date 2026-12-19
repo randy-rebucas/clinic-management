@@ -1,12 +1,11 @@
 import { beforeEach, describe, it, expect, vi } from 'vitest';
-import { Types } from 'mongoose';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/models/Queue', () => ({ default: { find: vi.fn(), aggregate: vi.fn(), bulkWrite: vi.fn() } }));
+vi.mock('@/lib/data/queue', () => ({ listQueue: vi.fn(), consultAverages: vi.fn(), saveWaitEstimates: vi.fn() }));
 vi.mock('@/lib/settings', () => ({ getSettings: vi.fn(async () => ({ appointmentSettings: { defaultDuration: 20 } })) }));
 vi.mock('@/lib/clinic-timezone', () => ({ getTenantTimezone: vi.fn(async () => 'Asia/Manila') }));
 
-import Queue from '@/models/Queue';
+import { consultAverages, listQueue, saveWaitEstimates } from '@/lib/data/queue';
 import { consultMinutesByDoctor, estimateWaits, refreshQueueWaits } from '@/lib/queue-wait';
 
 const doctor = (id: string) => ({ _id: id });
@@ -14,34 +13,33 @@ const waiting = (d?: { _id: string }) => ({ status: 'waiting', doctor: d });
 const seeing = (d?: { _id: string }) => ({ status: 'in-progress', doctor: d });
 
 describe('consultMinutesByDoctor', () => {
-  it('stays on recent entries, so its cost does not grow with the clinic\'s history', async () => {
-    vi.mocked(Queue.aggregate).mockReset().mockResolvedValue([]);
+  it('keeps doctors with two or more consults today, never under five minutes', async () => {
+    vi.mocked(consultAverages).mockReset().mockResolvedValue([
+      { doctor: 'a', avg: 12, n: 2 },
+      { doctor: 'b', avg: 30, n: 1 },
+      { doctor: 'c', avg: 2, n: 3 },
+    ]);
     const todayStart = new Date('2026-11-05T00:00:00Z');
 
-    await consultMinutesByDoctor(new Types.ObjectId(), todayStart);
+    const result = await consultMinutesByDoctor('t1', todayStart);
 
-    const [{ $match }] = vi.mocked(Queue.aggregate).mock.calls[0][0] as unknown as [{ $match: Record<string, any> }];
-    expect($match.status).toBe('completed');
-    expect($match.priority).toEqual({ $gte: 0 });
-    expect($match.queuedAt.$gte).toEqual(new Date('2026-11-04T00:00:00Z'));
-    expect($match.startedAt).toEqual({ $gte: todayStart });
+    expect(consultAverages).toHaveBeenCalledWith('t1', todayStart);
+    expect([...result]).toEqual([['a', 12], ['c', 5]]);
   });
 });
 
 describe('refreshQueueWaits', () => {
-  const tenantId = new Types.ObjectId();
-  const dr = new Types.ObjectId();
-  const row = (status: string, estimatedWaitTime?: number) => ({ _id: new Types.ObjectId(), status, doctor: dr, estimatedWaitTime });
+  const tenantId = '507f1f77bcf86cd7994390cc';
+  const dr = '507f1f77bcf86cd7994390ee';
+  let n = 0;
+  const row = (status: string, estimatedWaitTime: number | null = null) => ({ id: `q${++n}`, status, doctorId: dr, estimatedWaitTime });
 
-  function line(entries: unknown[]) {
-    const chain: any = { select: () => chain, sort: () => chain, limit: () => chain, lean: async () => entries };
-    vi.mocked(Queue.find).mockReturnValue(chain);
-  }
-  const writes = () => vi.mocked(Queue.bulkWrite).mock.calls[0][0] as unknown as { updateOne: { filter: Record<string, unknown>; update: Record<string, any> } }[];
+  const line = (entries: unknown[]) => vi.mocked(listQueue).mockResolvedValue(entries as never);
+  const writes = () => vi.mocked(saveWaitEstimates).mock.calls[0][1];
 
   beforeEach(() => {
-    vi.mocked(Queue.aggregate).mockReset().mockResolvedValue([]);
-    vi.mocked(Queue.bulkWrite).mockReset();
+    vi.mocked(consultAverages).mockReset().mockResolvedValue([]);
+    vi.mocked(saveWaitEstimates).mockReset();
   });
 
   it('saves the estimates the staff page shows, for those still waiting', async () => {
@@ -51,18 +49,18 @@ describe('refreshQueueWaits', () => {
 
     await refreshQueueWaits(tenantId);
 
-    expect(writes().map((w) => [w.updateOne.filter._id, w.updateOne.update.$set.estimatedWaitTime])).toEqual([[first._id, 10], [second._id, 30]]);
-    expect(writes()[0].updateOne.filter).toMatchObject({ tenantId, status: 'waiting' });
+    expect(writes()).toEqual([{ id: first.id, minutes: 10 }, { id: second.id, minutes: 30 }]);
+    expect(vi.mocked(saveWaitEstimates).mock.calls[0][0]).toBe(tenantId);
   });
 
-  it('follows the doctor\'s pace once a visit completes', async () => {
-    vi.mocked(Queue.aggregate).mockResolvedValue([{ _id: dr, avg: 40, n: 2 }]);
+  it("follows the doctor's pace once a visit completes", async () => {
+    vi.mocked(consultAverages).mockResolvedValue([{ doctor: dr, avg: 40, n: 2 }]);
     line([row('waiting', 0), row('waiting', 20)]);
 
     await refreshQueueWaits(tenantId);
 
     expect(writes()).toHaveLength(1);
-    expect(writes()[0].updateOne.update.$set.estimatedWaitTime).toBe(40);
+    expect(writes()[0].minutes).toBe(40);
   });
 
   it('writes nothing when no estimate moved', async () => {
@@ -70,7 +68,7 @@ describe('refreshQueueWaits', () => {
 
     await refreshQueueWaits(tenantId);
 
-    expect(Queue.bulkWrite).not.toHaveBeenCalled();
+    expect(writes()).toEqual([]);
   });
 
   it('clears the estimate of a patient out of the line, and only if they have one', async () => {
@@ -79,13 +77,12 @@ describe('refreshQueueWaits', () => {
 
     await refreshQueueWaits(tenantId);
 
-    expect(writes()).toHaveLength(1);
-    expect(writes()[0].updateOne).toMatchObject({ filter: { _id: held._id, status: 'away' }, update: { $unset: { estimatedWaitTime: 1 } } });
+    expect(writes()).toEqual([{ id: held.id, minutes: null }]);
   });
 
   it('never fails the change that triggered it', async () => {
     line([]);
-    vi.mocked(Queue.aggregate).mockRejectedValue(new Error('down'));
+    vi.mocked(consultAverages).mockRejectedValue(new Error('down'));
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     await expect(refreshQueueWaits(tenantId)).resolves.toBeUndefined();

@@ -1,11 +1,16 @@
 import 'server-only';
 import { randomInt } from 'crypto';
 import bcrypt from 'bcryptjs';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
 import logger from '@/lib/logger';
 import { maskPhone, smsCountryAllowed } from '@/lib/phone';
-import OtpChallenge, { type OtpProvider, type OtpScope } from '@/models/OtpChallenge';
+import {
+  claimOtpAttempt,
+  dropOtpChallenge,
+  saveOtpChallenge,
+  spendOtpChallenge,
+  type OtpProvider,
+  type OtpScope,
+} from '@/lib/data/otp-challenges';
 import { getTwilioClient, isSMSConfigured, sendSMS, smsSent } from '@/lib/sms';
 
 /**
@@ -46,8 +51,8 @@ export interface StartOtpOptions {
   /** E.164. */
   phone: string;
   purpose?: string;
-  patientId?: Types.ObjectId | string;
-  tenantId?: Types.ObjectId | string;
+  patientId?: { toString(): string } | string;
+  tenantId?: { toString(): string } | string;
   /** The text for the `local` provider. Verify uses its own template. */
   message: (code: string, expiryMinutes: number) => string;
 }
@@ -56,32 +61,19 @@ export interface StartOtpOptions {
 export async function startOtp(options: StartOtpOptions): Promise<boolean> {
   // Covers the Twilio Verify path too, which doesn't go through sendSMS.
   if (!smsCountryAllowed(options.phone)) return false;
-  await connectDB();
   const provider = activeProvider();
   const code = provider === 'local' ? randomInt(0, 10 ** OTP_LENGTH).toString().padStart(OTP_LENGTH, '0') : null;
 
-  const set: Record<string, unknown> = {
+  await saveOtpChallenge({
+    scope: options.scope,
+    phone: options.phone,
     provider,
-    attempts: 0,
+    codeHash: code ? await bcrypt.hash(code, 10) : null,
+    purpose: options.purpose ?? null,
+    patientId: options.patientId === undefined ? null : String(options.patientId),
+    tenantId: options.tenantId === undefined ? null : String(options.tenantId),
     expiresAt: new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000),
-  };
-  const unset: Record<string, 1> = {};
-  const optional = {
-    purpose: options.purpose,
-    patientId: options.patientId,
-    tenantId: options.tenantId,
-    codeHash: code ? await bcrypt.hash(code, 10) : undefined,
-  };
-  for (const [key, value] of Object.entries(optional)) {
-    if (value === undefined) unset[key] = 1;
-    else set[key] = value;
-  }
-
-  await OtpChallenge.updateOne(
-    { scope: options.scope, phoneE164: options.phone },
-    { $set: set, ...(Object.keys(unset).length ? { $unset: unset } : {}) },
-    { upsert: true }
-  );
+  });
 
   if (code === null) return sendWithVerify(options.phone);
 
@@ -106,17 +98,18 @@ export async function startOtp(options: StartOtpOptions): Promise<boolean> {
  * expired). Without it, "no challenge" would tell anyone which numbers are on file.
  */
 export async function startDecoyOtp(options: Pick<StartOtpOptions, 'scope' | 'phone'>): Promise<void> {
-  await connectDB();
   // A bcrypt hash of a random non-numeric secret: no 6-digit code ever matches it.
   const codeHash = await bcrypt.hash(`decoy:${randomInt(0, 2 ** 47)}:${Date.now()}`, 10);
-  await OtpChallenge.updateOne(
-    { scope: options.scope, phoneE164: options.phone },
-    {
-      $set: { provider: 'local', attempts: 0, codeHash, expiresAt: new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000) },
-      $unset: { purpose: 1, patientId: 1, tenantId: 1 },
-    },
-    { upsert: true }
-  );
+  await saveOtpChallenge({
+    scope: options.scope,
+    phone: options.phone,
+    provider: 'local',
+    codeHash,
+    purpose: null,
+    patientId: null,
+    tenantId: null,
+    expiresAt: new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000),
+  });
 }
 
 async function sendWithVerify(phone: string): Promise<boolean> {
@@ -137,22 +130,24 @@ function verifyService() {
 }
 
 export type OtpSelector =
-  | { scope: OtpScope; phone: string; purpose?: string; tenantId?: Types.ObjectId | string }
-  | { scope: OtpScope; patientId: Types.ObjectId | string };
+  | { scope: OtpScope; phone: string; purpose?: string; tenantId?: { toString(): string } | string }
+  | { scope: OtpScope; patientId: { toString(): string } | string };
 
 export type OtpFailure = 'invalid' | 'expired' | 'locked';
 
 export type ConsumeOtpResult =
-  | { ok: true; phone: string; patientId?: Types.ObjectId }
+  | { ok: true; phone: string; patientId?: string }
   /** `noChallenge`: nothing was pending for this selector, so nothing was spent. */
   | { ok: false; reason: OtpFailure; noChallenge?: boolean };
 
-function challengeFilter(selector: OtpSelector): Record<string, unknown> {
-  if ('patientId' in selector) return { scope: selector.scope, patientId: new Types.ObjectId(String(selector.patientId)) };
-  const filter: Record<string, unknown> = { scope: selector.scope, phoneE164: selector.phone };
-  if (selector.purpose) filter.purpose = selector.purpose;
-  if (selector.tenantId) filter.tenantId = new Types.ObjectId(String(selector.tenantId));
-  return filter;
+function challengeSelector(selector: OtpSelector) {
+  if ('patientId' in selector) return { scope: selector.scope, patientId: String(selector.patientId) };
+  return {
+    scope: selector.scope,
+    phone: selector.phone,
+    purpose: selector.purpose,
+    tenantId: selector.tenantId === undefined ? undefined : String(selector.tenantId),
+  };
 }
 
 /** Twilio's answer for a code: right, wrong, or the verification is over. Network faults throw. */
@@ -175,19 +170,13 @@ async function checkWithVerify(phone: string, code: string): Promise<'approved' 
  */
 export async function consumeOtp(selector: OtpSelector, code: string): Promise<ConsumeOtpResult> {
   if (!CODE_FORMAT.test(code)) return { ok: false, reason: 'invalid' };
-  await connectDB();
-  const filter = challengeFilter(selector);
-  const now = new Date();
+  const target = challengeSelector(selector);
 
-  const challenge = await OtpChallenge.findOneAndUpdate(
-    { ...filter, expiresAt: { $gt: now }, attempts: { $lt: MAX_OTP_ATTEMPTS } },
-    { $inc: { attempts: 1 } },
-    { new: true, sort: { updatedAt: -1 } }
-  ).select('+codeHash');
+  const challenge = await claimOtpAttempt(target, MAX_OTP_ATTEMPTS);
 
   if (!challenge) {
     // Only picks the message; nothing is granted from this read.
-    const spent = await OtpChallenge.findOneAndDelete(filter, { sort: { updatedAt: -1 } }).select('attempts');
+    const spent = await dropOtpChallenge(target);
     if (!spent) return { ok: false, reason: 'invalid', noChallenge: true };
     return { ok: false, reason: spent.attempts >= MAX_OTP_ATTEMPTS ? 'locked' : 'expired' };
   }
@@ -201,9 +190,9 @@ export async function consumeOtp(selector: OtpSelector, code: string): Promise<C
 
   if (answer === 'invalid') return { ok: false, reason: 'invalid' };
 
-  const deleted = await OtpChallenge.findOneAndDelete({ _id: challenge._id, attempts: challenge.attempts });
+  const deleted = await spendOtpChallenge(challenge.id, challenge.attempts);
   if (answer !== 'approved') return { ok: false, reason: answer };
   // A parallel request got here first, or a newer code replaced this one.
   if (!deleted) return { ok: false, reason: 'invalid' };
-  return { ok: true, phone: challenge.phoneE164, patientId: challenge.patientId };
+  return { ok: true, phone: challenge.phoneE164, ...(challenge.patientId ? { patientId: challenge.patientId } : {}) };
 }

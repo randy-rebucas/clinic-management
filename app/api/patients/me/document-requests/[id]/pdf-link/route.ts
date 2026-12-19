@@ -21,7 +21,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
   try {
     const { id } = await params;
-    const me = await signedInPatient(request, session.patientId);
+    const me = await signedInPatient(request, session);
     if (me instanceof NextResponse) return me;
     const found = await ownedDocumentRequest(id, me.linked, session);
     if (!found) return requestNotFound();

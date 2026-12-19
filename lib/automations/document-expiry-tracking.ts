@@ -1,12 +1,10 @@
 // Document Expiration Tracking Automation
 // Tracks and alerts on expiring insurance cards, IDs, certificates, etc.
 
-import connectDB from '@/lib/mongodb';
-import Document from '@/models/Document';
+import { addDocumentExpiryAlerts, documentsExpiring } from '@/lib/data/automations';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
-import { Types } from 'mongoose';
 import {
   forEachTenant,
   automationEnabled,
@@ -20,9 +18,10 @@ import {
   BATCH_LIMIT,
   type AutomationTenant,
 } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface DocumentExpiryAlert {
-  documentId: Types.ObjectId;
+  documentId: string;
   document: any;
   patient?: any;
   expiryDate: Date;
@@ -124,7 +123,7 @@ async function sendDocumentExpiryAlert(
 
       if (patient.phone) {
         try {
-          const smsResult = await sendSMS({ tenantId: tenant.tenantObjectId, category: 'transactional', template: 'document-expiry', patientId: patient._id, to: patient.phone, message });
+          const smsResult = await sendSMS({ tenantId: tenant.tenantId, category: 'transactional', template: 'document-expiry', patientId: patient._id, to: patient.phone, message });
           if (delivered(smsResult)) sent = true;
         } catch (error) {
           console.error('Error sending document expiry SMS:', error);
@@ -154,11 +153,11 @@ async function sendDocumentExpiryAlert(
     // Also notify clinic staff for critical documents
     if (alert.warningLevel === 'urgent' && isCritical(document.documentType || '', document.category || '')) {
       try {
-        const staff = await getTenantStaff(tenant.tenantObjectId, ['admin', 'receptionist']);
+        const staff = await getTenantStaff(tenant.tenantId, ['admin', 'receptionist']);
         for (const admin of staff) {
           const ok = await safeNotify({
             userId: admin._id,
-            tenantId: tenant.tenantObjectId,
+            tenantId: tenant.tenantId,
             type: 'system',
             priority: 'urgent',
             title: `Patient Document Expiring: ${alert.patient ? `${alert.patient.firstName} ${alert.patient.lastName}` : 'Unknown'}`,
@@ -199,19 +198,12 @@ async function processTenant(tenant: AutomationTenant): Promise<TrackingResult> 
   const now = new Date();
   const horizon = new Date(now.getTime() + 61 * 24 * 60 * 60 * 1000);
 
-  const documents = await Document.find({
-    tenantId: tenant.tenantObjectId,
-    status: { $ne: 'deleted' },
-    expiryDate: { $gte: new Date(now.getTime() - 24 * 60 * 60 * 1000), $lte: horizon },
-  })
-    .sort({ expiryDate: 1 })
-    .limit(BATCH_LIMIT)
-    .populate('patient', 'firstName lastName email phone');
+  const documents = await documentsExpiring(tenant.tenantId, new Date(now.getTime() - 24 * 60 * 60 * 1000), horizon, BATCH_LIMIT);
 
   for (const document of documents) {
     out.processed++;
     try {
-      const expiryDate = new Date(document.expiryDate!);
+      const expiryDate = document.expiryDate;
       const daysUntilExpiry = daysUntilInTz(expiryDate, tenant.timezone, now);
       if (daysUntilExpiry < 0) continue;
 
@@ -233,10 +225,7 @@ async function processTenant(tenant: AutomationTenant): Promise<TrackingResult> 
       const result = await sendDocumentExpiryAlert(alert, tenant);
       if (result.sent) {
         out.alertsSent++;
-        await Document.updateOne(
-          { _id: document._id, tenantId: tenant.tenantObjectId },
-          { $addToSet: { expiryAlertsSent: { $each: due.crossed } } }
-        );
+        await addDocumentExpiryAlerts(tenant.tenantId, document._id, due.crossed);
       } else if (result.error) {
         out.errors++;
       }
@@ -256,10 +245,9 @@ async function processTenant(tenant: AutomationTenant): Promise<TrackingResult> 
  * Without a tenantId every active tenant is processed.
  */
 export async function processDocumentExpiryTracking(
-  tenantId?: string | Types.ObjectId
+  tenantId?: string | IdLike
 ): Promise<TrackingResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoDocumentExpiryTracking' });
     const total: TrackingResult = { success: runs.every((r) => r.success), processed: 0, alertsSent: 0, errors: 0, alerts: [] };
     for (const run of runs) {

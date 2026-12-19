@@ -1,14 +1,17 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/platform-config', () => ({ getPlatformFees: vi.fn(), getPlanPricing: vi.fn() }));
 vi.mock('@/lib/paymongo', () => ({ createCheckoutSession: vi.fn(), isPayMongoConfigured: vi.fn() }));
-vi.mock('@/models/MedicalRepresentative', () => ({ default: { findById: vi.fn(), updateOne: vi.fn(), countDocuments: vi.fn() } }));
-vi.mock('@/models/RepTeam', () => ({ default: { findById: vi.fn(), updateOne: vi.fn() } }));
+vi.mock('@/lib/data/reps', () => ({
+  teamSeats: vi.fn(),
+  repSubscriptionState: vi.fn(),
+  applyRepPaymentRow: vi.fn(),
+  teamSubscriptionState: vi.fn(),
+  applyTeamPaymentRow: vi.fn(),
+}));
 
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import RepTeam from '@/models/RepTeam';
+import { applyRepPaymentRow, applyTeamPaymentRow, repSubscriptionState, teamSeats, teamSubscriptionState } from '@/lib/data/reps';
 import { getPlatformFees } from '@/lib/platform-config';
 import { applyRepSubscriptionPayment, applyTeamPayment, convertRemaining, hasActivePro, repBookingAccess, repPeriodEnd } from '@/lib/rep-billing';
 
@@ -26,7 +29,6 @@ const fees = (monthly: number, pro = 0) =>
     voucherFaceValue: 80,
     voucherWholesalePrice: 60,
   });
-const lean = (value: unknown) => ({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(value) }) });
 
 describe('repPeriodEnd', () => {
   it('adds a cycle after the later of now and the current end', () => {
@@ -52,10 +54,9 @@ describe('repBookingAccess', () => {
 
   it('uses the team plan only while the team fits its seats', async () => {
     fees(399);
-    vi.mocked(RepTeam.findById).mockReturnValue(lean({ subscription: { seats: 3, expiresAt: new Date('2026-12-01') } }) as any);
-    vi.mocked(MedicalRepresentative.countDocuments).mockResolvedValueOnce(3 as any);
+    vi.mocked(teamSeats).mockResolvedValueOnce({ seats: 3, expiresAt: new Date('2026-12-01'), members: 3 });
     expect(await repBookingAccess({ teamId: TEAM }, NOW)).toEqual({ ok: true, via: 'team' });
-    vi.mocked(MedicalRepresentative.countDocuments).mockResolvedValueOnce(4 as any);
+    vi.mocked(teamSeats).mockResolvedValueOnce({ seats: 3, expiresAt: new Date('2026-12-01'), members: 4 });
     expect(await repBookingAccess({ teamId: TEAM }, NOW)).toEqual({ ok: false });
   });
 });
@@ -64,30 +65,32 @@ describe('applying payments', () => {
   beforeEach(() => vi.clearAllMocks());
 
   it('extends a rep subscription once per payment', async () => {
-    vi.mocked(MedicalRepresentative.findById).mockReturnValue(lean({ _id: REP, subscription: { expiresAt: new Date('2026-11-10T00:00:00Z') } }) as any);
-    vi.mocked(MedicalRepresentative.updateOne).mockResolvedValue({ modifiedCount: 1 } as any);
+    vi.mocked(repSubscriptionState).mockResolvedValue({ expiresAt: new Date('2026-11-10T00:00:00Z'), plan: null, paid: false });
+    vi.mocked(applyRepPaymentRow).mockResolvedValue(true);
     const r = await applyRepSubscriptionPayment({ repId: REP, billingCycle: 'monthly', amount: '399' }, 399, 'pay_1', NOW);
     expect(r).toEqual({ ok: true, applied: true });
-    const [, update] = vi.mocked(MedicalRepresentative.updateOne).mock.calls[0] as any;
-    expect(update.$set['subscription.expiresAt'].toISOString()).toBe('2026-12-10T00:00:00.000Z');
+    const [repId, row] = vi.mocked(applyRepPaymentRow).mock.calls[0];
+    expect(repId).toBe(REP);
+    expect(row.expiresAt.toISOString()).toBe('2026-12-10T00:00:00.000Z');
+    expect(row).toMatchObject({ paymentId: 'pay_1', amount: 399, billingCycle: 'monthly', plan: 'standard' });
 
-    vi.mocked(MedicalRepresentative.findById).mockReturnValue(lean({ _id: REP, subscription: { paymentHistory: [{ paymentId: 'pay_1' }] } }) as any);
+    vi.mocked(repSubscriptionState).mockResolvedValue({ expiresAt: null, plan: null, paid: true });
     expect(await applyRepSubscriptionPayment({ repId: REP, amount: '399' }, 399, 'pay_1', NOW)).toEqual({ ok: true, applied: false });
   });
 
   it('refuses an underpaid checkout', async () => {
     const r = await applyRepSubscriptionPayment({ repId: REP, amount: '399' }, 100, 'pay_2', NOW);
     expect(r.ok).toBe(false);
-    expect(MedicalRepresentative.updateOne).not.toHaveBeenCalled();
+    expect(applyRepPaymentRow).not.toHaveBeenCalled();
   });
 
   it('sets the team’s seats from the payment', async () => {
-    vi.mocked(RepTeam.findById).mockReturnValue(lean({ _id: TEAM, subscription: {} }) as any);
-    vi.mocked(RepTeam.updateOne).mockResolvedValue({ modifiedCount: 1 } as any);
+    vi.mocked(teamSubscriptionState).mockResolvedValue({ expiresAt: null, paid: false });
+    vi.mocked(applyTeamPaymentRow).mockResolvedValue(true);
     expect(await applyTeamPayment({ teamId: TEAM, seats: '5', billingCycle: 'yearly', amount: '20000' }, 20000, 'pay_3', NOW)).toEqual({ ok: true, applied: true });
-    const [, update] = vi.mocked(RepTeam.updateOne).mock.calls[0] as any;
-    expect(update.$set['subscription.seats']).toBe(5);
-    expect(update.$set['subscription.expiresAt'].toISOString()).toBe('2027-11-01T00:00:00.000Z');
+    const [, row] = vi.mocked(applyTeamPaymentRow).mock.calls[0];
+    expect(row.seats).toBe(5);
+    expect(row.expiresAt.toISOString()).toBe('2027-11-01T00:00:00.000Z');
   });
 });
 
@@ -113,29 +116,28 @@ describe('Pro plan', () => {
   it('upgrading converts the standard time left, then adds the Pro month', async () => {
     fees(500, 800);
     // 16 days of standard left → 10 days of Pro, then one month.
-    vi.mocked(MedicalRepresentative.findById).mockReturnValue(lean({ _id: REP, subscription: { plan: 'standard', expiresAt: new Date('2026-11-17T00:00:00Z') } }) as any);
-    vi.mocked(MedicalRepresentative.updateOne).mockResolvedValue({ modifiedCount: 1 } as any);
+    vi.mocked(repSubscriptionState).mockResolvedValue({ plan: 'standard', expiresAt: new Date('2026-11-17T00:00:00Z'), paid: false });
+    vi.mocked(applyRepPaymentRow).mockResolvedValue(true);
     await applyRepSubscriptionPayment({ repId: REP, billingCycle: 'monthly', plan: 'pro', amount: '800' }, 800, 'pay_pro', NOW);
-    const [, update] = vi.mocked(MedicalRepresentative.updateOne).mock.calls[0] as any;
-    expect(update.$set['subscription.plan']).toBe('pro');
-    expect(update.$set['subscription.expiresAt'].toISOString()).toBe('2026-12-11T00:00:00.000Z');
-    expect(update.$push['subscription.paymentHistory'].plan).toBe('pro');
+    const [, row] = vi.mocked(applyRepPaymentRow).mock.calls[0];
+    expect(row.plan).toBe('pro');
+    expect(row.expiresAt.toISOString()).toBe('2026-12-11T00:00:00.000Z');
   });
 
   it('renewing the same plan just extends it, without reading prices', async () => {
-    vi.mocked(MedicalRepresentative.findById).mockReturnValue(lean({ _id: REP, subscription: { plan: 'pro', expiresAt: new Date('2026-11-10T00:00:00Z') } }) as any);
-    vi.mocked(MedicalRepresentative.updateOne).mockResolvedValue({ modifiedCount: 1 } as any);
+    vi.mocked(repSubscriptionState).mockResolvedValue({ plan: 'pro', expiresAt: new Date('2026-11-10T00:00:00Z'), paid: false });
+    vi.mocked(applyRepPaymentRow).mockResolvedValue(true);
     await applyRepSubscriptionPayment({ repId: REP, billingCycle: 'monthly', plan: 'pro', amount: '800' }, 800, 'pay_pro2', NOW);
-    const [, update] = vi.mocked(MedicalRepresentative.updateOne).mock.calls[0] as any;
-    expect(update.$set['subscription.expiresAt'].toISOString()).toBe('2026-12-10T00:00:00.000Z');
+    const [, row] = vi.mocked(applyRepPaymentRow).mock.calls[0];
+    expect(row.expiresAt.toISOString()).toBe('2026-12-10T00:00:00.000Z');
     expect(getPlatformFees).not.toHaveBeenCalled();
   });
 
   it('a payment without a plan is standard (checkouts made before Pro)', async () => {
-    vi.mocked(MedicalRepresentative.findById).mockReturnValue(lean({ _id: REP, subscription: {} }) as any);
-    vi.mocked(MedicalRepresentative.updateOne).mockResolvedValue({ modifiedCount: 1 } as any);
+    vi.mocked(repSubscriptionState).mockResolvedValue({ plan: null, expiresAt: null, paid: false });
+    vi.mocked(applyRepPaymentRow).mockResolvedValue(true);
     await applyRepSubscriptionPayment({ repId: REP, billingCycle: 'monthly', amount: '500' }, 500, 'pay_old', NOW);
-    const [, update] = vi.mocked(MedicalRepresentative.updateOne).mock.calls[0] as any;
-    expect(update.$set['subscription.plan']).toBe('standard');
+    const [, row] = vi.mocked(applyRepPaymentRow).mock.calls[0];
+    expect(row.plan).toBe('standard');
   });
 });

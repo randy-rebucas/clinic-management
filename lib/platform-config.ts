@@ -1,7 +1,6 @@
 import 'server-only';
-import connectDB from '@/lib/mongodb';
-import PlatformSetting, { type PlatformSettingKey } from '@/models/PlatformSetting';
-import Counter from '@/models/Counter';
+import { readPlatformSetting, savePlatformSetting, type PlatformSettingKey } from '@/lib/data/platform-settings';
+import { platformCounterSeq } from '@/lib/data/platform-invoices';
 import { decryptData, encryptData } from '@/lib/encryption';
 import { DEFAULT_PRICING, type PlanPricing } from '@/lib/subscription-period';
 import { DEFAULT_SPONSORSHIP_PRICING, type SponsorshipPricing } from '@/lib/sponsorship-pricing';
@@ -16,7 +15,7 @@ import {
 } from '@/lib/platform-config-schema';
 
 /**
- * Platform → Configuration (models/PlatformSetting.ts): business settings platform admins manage
+ * Platform → Configuration (`platform_settings`, lib/data/platform-settings.ts): business settings platform admins manage
  * in the console instead of env vars. Every reader falls back to the env value or built-in
  * default until its section is first saved, so a deploy works before anyone opens the page.
  * Reads are cached for a short while; saving clears the cache on this instance.
@@ -30,8 +29,7 @@ async function readSection(key: PlatformSettingKey): Promise<Row> {
   const hit = cache.get(key);
   if (hit && hit.expires > Date.now()) return hit.row;
   try {
-    await connectDB();
-    const row = await PlatformSetting.findOne({ key }).select('+secrets data updatedAt updatedBy').lean<Row>();
+    const row = await readPlatformSetting(key);
     cache.set(key, { row, expires: Date.now() + CACHE_TTL_MS });
     return row;
   } catch (error) {
@@ -52,11 +50,8 @@ export async function savePlatformSection(
   by: string,
   secrets?: { set?: Record<string, string>; unset?: string[] }
 ): Promise<void> {
-  await connectDB();
-  const update: Record<string, any> = { $set: { data, updatedBy: by } };
-  for (const [name, value] of Object.entries(secrets?.set ?? {})) update.$set[`secrets.${name}`] = encryptData(value);
-  if (secrets?.unset?.length) update.$unset = Object.fromEntries(secrets.unset.map((name) => [`secrets.${name}`, 1]));
-  await PlatformSetting.updateOne({ key }, update, { upsert: true });
+  const encrypted = Object.fromEntries(Object.entries(secrets?.set ?? {}).map(([name, value]) => [name, encryptData(value)]));
+  await savePlatformSetting(key, data, by, { set: encrypted, unset: secrets?.unset });
   forgetPlatformConfig();
 }
 
@@ -108,14 +103,12 @@ export async function getBillingIssuer(): Promise<BillingIssuer | null> {
   return parsed.success ? parsed.data : null;
 }
 
-/** Counter key for platform sales invoice serials under `prefix` (Counter rows with tenantId null). */
+/** Counter key for platform sales invoice serials under `prefix` (`counters` rows with no tenant). */
 export const platformSerialKey = (prefix: string) => `platform-sales-invoice:${prefix.trim()}`;
 
 /** The last serial issued under `prefix` (0 when none). */
 export async function lastIssuedSerial(prefix: string): Promise<number> {
-  await connectDB();
-  const row = await Counter.findOne({ tenantId: null, key: platformSerialKey(prefix) }).select('seq').lean<{ seq: number } | null>();
-  return row?.seq ?? 0;
+  return platformCounterSeq(platformSerialKey(prefix));
 }
 
 // ── Platform PayMongo account ────────────────────────────────────────────────

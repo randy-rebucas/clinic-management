@@ -1,13 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import AuditLog from '@/models/AuditLog';
+import { auditLogPage } from '@/lib/data/audit';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { formatInTz } from '@/lib/tz';
 import { createAuditLog } from '@/lib/audit';
 import { deviceLabel } from '@/lib/user-agent';
-import { AUDIT_ROW_FIELDS, buildAuditFilter, shapeAuditRows } from '@/lib/audit-log-query';
+import { buildAuditFilter, shapeAuditRows } from '@/lib/audit-log-query';
 import { AUDIT_EXPORT_MAX, RESOURCE_LABEL, actionPhrase, usefulDescription } from '@/lib/audit-log';
 
 /**
@@ -18,24 +17,19 @@ import { AUDIT_EXPORT_MAX, RESOURCE_LABEL, actionPhrase, usefulDescription } fro
 export async function GET(request: NextRequest) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantObjectId: tenantId } = ctx;
+  const { session, tenantId } = ctx;
   if (!isAdmin(session)) {
     return refuseAccess(session, 'Only clinic administrators can download the audit log', 'audit-log', 'export');
   }
 
   try {
-    await connectDB();
     const params = request.nextUrl.searchParams;
     const tz = await getTenantTimezone(tenantId);
     const built = buildAuditFilter(params, tenantId, tz);
     if ('error' in built) return NextResponse.json({ success: false, error: built.error }, { status: 400 });
 
-    const logs = await AuditLog.find(built.filter)
-      .select(AUDIT_ROW_FIELDS)
-      .sort({ timestamp: -1, _id: -1 })
-      .limit(AUDIT_EXPORT_MAX)
-      .lean();
-    const rows = await shapeAuditRows(logs as never, tenantId);
+    const { rows: logs } = await auditLogPage(built.where, 0, AUDIT_EXPORT_MAX);
+    const rows = await shapeAuditRows(logs, tenantId);
 
     const head = ['When', 'Who', 'Email', 'Role', 'What', 'Record type', 'Record id', 'Patient', 'Patient code', 'Result', 'Details', 'Problem', 'IP address', 'Device', 'Request'];
     const lines = rows.map((r) => [

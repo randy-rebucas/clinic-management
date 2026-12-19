@@ -1,15 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Queue from '@/models/Queue';
-import '@/models/Room';
 import { verifySession } from '@/app/lib/dal';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { createAuditLog } from '@/lib/audit';
 import { getTenantContext } from '@/lib/tenant';
-import { Types } from 'mongoose';
 import { isValidId } from '@/lib/api/tenant-session';
+import { getQueueRow, populateQueue, updateQueueEntry } from '@/lib/data/queue';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { getSettings } from '@/lib/settings';
+import { readJson } from '@/lib/api/validate';
 
 /** A finished entry has nothing left to check in to. */
 const CLOSED_STATUSES = new Set(['completed', 'cancelled', 'no-show']);
@@ -25,8 +23,7 @@ export async function POST(request: NextRequest) {
   const session = await verifySession();
 
   try {
-    await connectDB();
-    const body = await request.json().catch(() => ({}));
+    const body = await readJson(request).catch(() => ({}));
     const { qrCode, queueId: directQueueId } = body ?? {};
 
     let queueId: unknown;
@@ -93,51 +90,42 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ success: false, error: 'Self check-in is off at this clinic.' }, { status: 403 });
       }
     }
-    const tenantObjectId = new Types.ObjectId(tenantId);
+    let row = await getQueueRow(tenantId, queueId);
 
-    const queue = await Queue.findOne({ _id: new Types.ObjectId(queueId), tenantId: tenantObjectId })
-      .populate({ path: 'patient', select: 'firstName lastName patientCode', match: { tenantIds: tenantObjectId } })
-      .populate({ path: 'doctor', select: 'firstName lastName', match: { tenantId: tenantObjectId } })
-      .populate({ path: 'room', select: 'name roomNumber', match: { tenantId: tenantObjectId } });
-
-    if (!queue) {
+    if (!row) {
       return NextResponse.json(
         { success: false, error: 'Queue entry not found' },
         { status: 404 }
       );
     }
 
-    if (patientId) {
-      const queuePatientId = queue.patient?._id?.toString() || queue.patient?.toString();
-      if (queuePatientId !== patientId) {
-        return NextResponse.json(
-          { success: false, error: 'QR code does not match queue entry' },
-          { status: 403 }
-        );
-      }
+    if (patientId && row.patientId !== patientId) {
+      return NextResponse.json(
+        { success: false, error: 'QR code does not match queue entry' },
+        { status: 403 }
+      );
     }
 
-    const respond = (message: string) =>
-      NextResponse.json({
+    const respond = async (message: string) => {
+      const current = row!;
+      return NextResponse.json({
         success: true,
         data: isStaff
-          ? queue
-          : { queueNumber: queue.queueNumber, status: queue.status, checkedIn: queue.checkedIn, checkedInAt: queue.checkedInAt },
+          ? (await populateQueue(tenantId!, [current]))[0]
+          : { queueNumber: current.queueNumber, status: current.status, checkedIn: current.checkedIn, checkedInAt: current.checkedInAt ?? undefined },
         message,
       });
+    };
 
-    if (queue.checkedIn) {
+    if (row.checkedIn) {
       return respond('Already checked in');
     }
 
-    if (CLOSED_STATUSES.has(queue.status)) {
+    if (CLOSED_STATUSES.has(row.status)) {
       return NextResponse.json({ success: false, error: 'This queue entry is already closed.' }, { status: 409 });
     }
 
-    queue.checkedIn = true;
-    queue.checkedInAt = new Date();
-    queue.checkInMethod = checkInMethod;
-    await queue.save();
+    row = await updateQueueEntry(row, { checkedIn: true, checkedInAt: new Date(), checkInMethod });
 
     await createAuditLog({
       userId: session?.userId || 'public',
@@ -146,15 +134,15 @@ export async function POST(request: NextRequest) {
       tenantId: tenantId,
       action: 'update',
       resource: 'system',
-      resourceId: queue._id,
-      description: `Patient checked in via ${checkInMethod === 'qr_code' ? 'QR code' : 'manual check-in'}: ${queue.queueNumber}`,
+      resourceId: row.id,
+      description: `Patient checked in via ${checkInMethod === 'qr_code' ? 'QR code' : 'manual check-in'}: ${row.queueNumber}`,
       metadata: {
         checkInMethod,
       },
     });
 
     return respond('Checked in successfully');
-  } catch (error: any) {
+  } catch (error) {
     console.error('Error processing QR check-in:', error);
     return NextResponse.json(
       { success: false, error: 'Failed to process check-in' },

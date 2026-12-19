@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { getRepUser, getRepUserPassword, setRepUserPassword } from '@/lib/data/reps';
 import bcrypt from 'bcryptjs';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { createSession, revokeUserSessions } from '@/app/lib/dal';
 import { issueRepAppTokens } from '../_lib/rep-login';
 import { requireRepSession, isRepSessionError } from '../_lib/rep-session';
 import { validatePasswordPolicy } from '@/lib/user-invite';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * POST /api/medical-representatives/change-password
@@ -22,7 +22,7 @@ export async function POST(request: NextRequest) {
 
     let body;
     try {
-      body = await request.json();
+      body = await readJson(request);
     } catch {
       return NextResponse.json(
         { success: false, error: 'Invalid request body' },
@@ -40,9 +40,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    await connectDB();
-
-    const user = await User.findOne({ _id: rep.userObjectId }).select('+password');
+    const userId = rep.owner.userId;
+    const user = await getRepUserPassword(userId);
     if (!user) {
       return NextResponse.json(
         { success: false, error: 'User not found' },
@@ -68,15 +67,15 @@ export async function POST(request: NextRequest) {
     }
 
     const hashedPassword = await bcrypt.hash(newPassword, 12);
-    user.password = hashedPassword;
-    await user.save();
+    await setRepUserPassword(userId, hashedPassword);
 
     // Sign out every other device, then re-issue this device's session at the new version:
     // a cookie for the browser, a new token in the body for the mobile app.
     // Old refresh tokens die with the version bump too.
-    await revokeUserSessions(String(user._id));
+    await revokeUserSessions(userId);
     if (rep.viaBearer) {
-      const fresh = await User.findById(user._id).select('email sessionVersion');
+      const fresh = await getRepUser(userId);
+      if (!fresh) return NextResponse.json({ success: false, error: 'User not found' }, { status: 404 });
       return NextResponse.json({
         success: true,
         message: 'Password changed successfully',
@@ -84,7 +83,7 @@ export async function POST(request: NextRequest) {
       });
     }
     await createSession(
-      String(user._id),
+      userId,
       rep.session.email,
       'medical-representative',
       rep.session.roleId,

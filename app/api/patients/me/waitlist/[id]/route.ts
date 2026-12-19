@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import WaitlistEntry from '@/models/WaitlistEntry';
+import { removeWaitlistEntry } from '@/lib/data/patient-app-schedule';
 import logger from '@/lib/logger';
 import { ownedRecordContext, isOwnedRecordError, recordNotFound } from '../../_lib/owned-record';
 import { clinicNames } from '../../_lib/clinic-names';
-import { WAITLIST_DOCTOR_POPULATE, logWaitlistChange, toPatientWaitlistEntry } from '../_lib/waitlist-view';
+import { logWaitlistChange, toPatientWaitlistEntry } from '../_lib/waitlist-view';
 
 /**
  * DELETE /api/patients/me/waitlist/[id]
@@ -17,14 +17,7 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
     const ctx = await ownedRecordContext(request, id, 'Waitlist entry');
     if (isOwnedRecordError(ctx)) return ctx;
 
-    const entry = await WaitlistEntry.findOneAndUpdate(
-      { ...ctx.filter, status: 'waiting' },
-      { $set: { status: 'removed' } },
-      { new: true }
-    )
-      .select('-priority')
-      .populate(WAITLIST_DOCTOR_POPULATE)
-      .lean<Record<string, any> | null>();
+    const entry = await removeWaitlistEntry(ctx.scope, ctx.id);
     if (!entry) return recordNotFound('Waitlist entry');
 
     after(() =>

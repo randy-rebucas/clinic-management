@@ -1,9 +1,7 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { getOwnPatientAttachment, removeOwnPatientAttachment } from '@/lib/data/patients';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter } from '@/lib/api/tenant-session';
-import { ownAttachmentMatch } from '@/lib/patient-attachments';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { attachmentResponse, deleteStoredAttachment } from '@/lib/attachment-file';
 import { createAuditLog } from '@/lib/audit';
 
@@ -23,15 +21,12 @@ export async function GET(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id, fileId } = await params;
     if (!isValidId(id) || !isValidId(fileId)) return notFound('File');
 
-    const patient = (await Patient.findOne(patientTenantFilter(ctx.tenantId, { _id: id }), { attachments: { $elemMatch: ownAttachmentMatch(ctx.tenantId, fileId) } }).lean()) as {
-      attachments?: { filename?: string; contentType?: string; url?: string }[];
-    } | null;
-    const file = patient?.attachments?.[0];
-    if (!file?.url) return notFound('File');
+    const row = await getOwnPatientAttachment(ctx.tenantId, id.toLowerCase(), fileId);
+    if (!row?.url) return notFound('File');
+    const file = { filename: row.filename, contentType: row.contentType ?? undefined, url: row.url };
 
     const download = request.nextUrl.searchParams.get('download') === '1';
     after(() => createAuditLog({
@@ -66,19 +61,13 @@ export async function DELETE(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id, fileId } = await params;
     if (!isValidId(id) || !isValidId(fileId)) return notFound('Patient');
 
-    // The record as it was, so the removed file's stored copy can be deleted too.
-    const patient = await Patient.findOneAndUpdate(
-      patientTenantFilter(ctx.tenantId, { _id: id, attachments: { $elemMatch: ownAttachmentMatch(ctx.tenantId, fileId) } }),
-      { $pull: { attachments: ownAttachmentMatch(ctx.tenantId, fileId) } },
-      { projection: { attachments: { $elemMatch: ownAttachmentMatch(ctx.tenantId, fileId) } } }
-    ).lean<{ attachments?: { url?: string }[] }>();
-
-    if (!patient) return notFound('File');
-    await deleteStoredAttachment(patient.attachments?.[0]?.url);
+    // The removed row carries the url, so the stored copy can be deleted too.
+    const removed = await removeOwnPatientAttachment(ctx.tenantId, id.toLowerCase(), fileId);
+    if (!removed) return notFound('File');
+    await deleteStoredAttachment(removed.url);
 
     return NextResponse.json({ success: true, data: {} });
   } catch (error: any) {

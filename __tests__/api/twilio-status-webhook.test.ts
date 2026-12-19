@@ -2,10 +2,9 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { getExpectedTwilioSignature } from 'twilio/lib/webhooks/webhooks';
 
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/SmsMessage', () => ({ default: { updateOne: vi.fn() } }));
+vi.mock('@/lib/data/sms', () => ({ markSmsFailed: vi.fn() }));
 
-import SmsMessage from '@/models/SmsMessage';
+import { markSmsFailed } from '@/lib/data/sms';
 import { POST } from '@/app/api/webhooks/twilio/status/route';
 
 const ID = '507f1f77bcf86cd799439011';
@@ -28,18 +27,18 @@ describe('POST /api/webhooks/twilio/status', () => {
 
   it('rejects a bad signature', async () => {
     expect((await call({ MessageStatus: 'failed' }, 'forged')).status).toBe(403);
-    expect(SmsMessage.updateOne).not.toHaveBeenCalled();
+    expect(markSmsFailed).not.toHaveBeenCalled();
   });
 
   it('records a failure with its error code', async () => {
     expect((await call({ MessageStatus: 'undelivered', ErrorCode: '30008' })).status).toBe(204);
-    expect(SmsMessage.updateOne).toHaveBeenCalledWith({ _id: ID }, { $set: { status: 'undelivered', errorCode: '30008' } });
+    expect(markSmsFailed).toHaveBeenCalledWith(ID, 'undelivered', '30008');
   });
 
   it('writes nothing for ordinary progress', async () => {
     for (const MessageStatus of ['queued', 'sent', 'delivered']) {
       expect((await call({ MessageStatus })).status).toBe(204);
     }
-    expect(SmsMessage.updateOne).not.toHaveBeenCalled();
+    expect(markSmsFailed).not.toHaveBeenCalled();
   });
 });

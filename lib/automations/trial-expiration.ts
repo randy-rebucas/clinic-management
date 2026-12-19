@@ -1,15 +1,13 @@
 // Trial Expiration Automation
 // Handles trial expiration and enforces limitations
 
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
+import { addTrialWarningsSent, expireTrial, getTenantPlan, trialsEndingBetween, type TenantPlanRow } from '@/lib/data/subscriptions';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
-import { Types } from 'mongoose';
 import { getTenantStaff, safeNotify, pendingThreshold } from './shared';
 
 export interface TrialExpirationOptions {
-  tenantId: string | Types.ObjectId;
+  tenantId: string | { toString(): string };
   sendNotifications?: boolean;
   enforceLimitations?: boolean;
 }
@@ -24,13 +22,8 @@ export async function handleTrialExpiration(options: TrialExpirationOptions): Pr
   error?: string;
 }> {
   try {
-    await connectDB();
-
-    const tenantId = typeof options.tenantId === 'string' 
-      ? new Types.ObjectId(options.tenantId) 
-      : options.tenantId;
-
-    const tenant = await Tenant.findById(tenantId);
+    const tenantId = String(options.tenantId);
+    const tenant = await getTenantPlan(tenantId);
 
     if (!tenant) {
       return { success: false, handled: false, actions: [], error: 'Tenant not found' };
@@ -54,8 +47,7 @@ export async function handleTrialExpiration(options: TrialExpirationOptions): Pr
     const actions: string[] = [];
 
     // 1. Update subscription status
-    tenant.subscription.status = 'expired';
-    await tenant.save();
+    await expireTrial(tenant.id);
     actions.push('Subscription status updated to expired');
 
     // 2. Send expiration notifications
@@ -85,11 +77,11 @@ export async function handleTrialExpiration(options: TrialExpirationOptions): Pr
 /**
  * Send trial expiration notifications
  */
-async function sendTrialExpirationNotifications(tenant: any): Promise<void> {
+async function sendTrialExpirationNotifications(tenant: TenantPlanRow): Promise<void> {
   try {
-    const adminUsers = await getTenantStaff(tenant._id, ['admin'], '_id email name');
+    const adminUsers = await getTenantStaff(tenant.id, ['admin'], '_id email name');
 
-    const settings = await getSettings(tenant._id.toString());
+    const settings = await getSettings(tenant.id);
     const clinicName = settings?.clinicName || tenant.name || 'Clinic';
     const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://your-clinic.com';
     const subscriptionUrl = `${baseUrl}/admin/subscription`;
@@ -112,7 +104,7 @@ async function sendTrialExpirationNotifications(tenant: any): Promise<void> {
 
       await safeNotify({
         userId: admin._id,
-        tenantId: tenant._id,
+        tenantId: tenant.id,
         type: 'system',
         priority: 'high',
         title: 'Trial Period Expired',
@@ -128,7 +120,7 @@ async function sendTrialExpirationNotifications(tenant: any): Promise<void> {
 /**
  * Enforce trial limitations (restrict access)
  */
-async function enforceTrialLimitations(tenantId: Types.ObjectId): Promise<void> {
+async function enforceTrialLimitations(tenantId: string): Promise<void> {
   try {
     // The actual enforcement happens via middleware and API checks
     // This function can be used to mark tenant as restricted
@@ -153,17 +145,9 @@ export async function processExpiredTrials(): Promise<{
   results: Array<{ tenantId: string; success: boolean; error?: string }>;
 }> {
   try {
-    await connectDB();
-
     // Find all tenants with expired trial subscriptions
     const now = new Date();
-    const query = {
-      'subscription.plan': 'trial',
-      'subscription.status': 'active',
-      'subscription.expiresAt': { $lte: now },
-    };
-
-    const expiredTenants = await Tenant.find(query);
+    const expiredTenants = await trialsEndingBetween(null, now);
 
     const results: Array<{ tenantId: string; success: boolean; error?: string }> = [];
     let expired = 0;
@@ -171,13 +155,13 @@ export async function processExpiredTrials(): Promise<{
 
     for (const tenant of expiredTenants) {
       const result = await handleTrialExpiration({
-        tenantId: tenant._id,
+        tenantId: tenant.id,
         sendNotifications: true,
         enforceLimitations: true,
       });
 
       results.push({
-        tenantId: tenant._id.toString(),
+        tenantId: tenant.id,
         success: result.success,
         error: result.error,
       });
@@ -217,22 +201,11 @@ export async function sendTrialExpirationWarnings(): Promise<{
   errors: number;
 }> {
   try {
-    await connectDB();
-
     // Find tenants with trials expiring in 3 days or less (warned at 3 and 1 day(s), each once)
     const now = new Date();
     const threeDaysFromNow = new Date(now.getTime() + 3 * 24 * 60 * 60 * 1000);
 
-    const query = {
-      'subscription.plan': 'trial',
-      'subscription.status': 'active',
-      'subscription.expiresAt': {
-        $gte: now,
-        $lte: threeDaysFromNow,
-      },
-    };
-
-    const expiringTenants = await Tenant.find(query);
+    const expiringTenants = await trialsEndingBetween(now, threeDaysFromNow);
 
     let warningsSent = 0;
     let errors = 0;
@@ -249,9 +222,9 @@ export async function sendTrialExpirationWarnings(): Promise<{
         const due = pendingThreshold(daysRemaining, [3, 1], tenant.subscription?.trialWarningsSent);
         if (!due) continue;
 
-        const adminUsers = await getTenantStaff(tenant._id, ['admin'], '_id email name');
+        const adminUsers = await getTenantStaff(tenant.id, ['admin'], '_id email name');
 
-        const settings = await getSettings(tenant._id.toString());
+        const settings = await getSettings(tenant.id);
         const clinicName = settings?.clinicName || tenant.name || 'Clinic';
         const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://your-clinic.com';
         const subscriptionUrl = `${baseUrl}/admin/subscription`;
@@ -273,7 +246,7 @@ export async function sendTrialExpirationWarnings(): Promise<{
 
           await safeNotify({
             userId: admin._id,
-            tenantId: tenant._id,
+            tenantId: tenant.id,
             type: 'system',
             priority: 'high',
             title: `Trial Expiring in ${daysRemaining} Day${daysRemaining !== 1 ? 's' : ''}`,
@@ -282,13 +255,10 @@ export async function sendTrialExpirationWarnings(): Promise<{
           });
         }
 
-        await Tenant.updateOne(
-          { _id: tenant._id },
-          { $addToSet: { 'subscription.trialWarningsSent': { $each: due.crossed } } }
-        );
+        await addTrialWarningsSent(tenant.id, due.crossed);
         warningsSent++;
       } catch (error) {
-        console.error(`Error sending warning for tenant ${tenant._id}:`, error);
+        console.error(`Error sending warning for tenant ${tenant.id}:`, error);
         errors++;
       }
     }

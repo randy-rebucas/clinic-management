@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Document from '@/models/Document';
+import { getDocumentRow } from '@/lib/data/documents';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { tenantScopedQuery } from '@/lib/document-seal';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import {
   escapeHtml as e,
@@ -26,12 +24,10 @@ export async function GET(
   }
 
   try {
-    await connectDB();
     const { id: rawId } = await params;
-    const query = tenantScopedQuery(rawId, ctx.tenantId);
-    const document = query ? await Document.findOne(query) : null;
-    // Re-serialize the validated ObjectId so nothing user-supplied reaches the HTML/JS below
-    const id = String(document?._id ?? '');
+    const document = await getDocumentRow(ctx.tenantId, rawId);
+    // The stored id, so nothing user-supplied reaches the HTML/JS below.
+    const id = document?.id ?? '';
 
     if (!document) {
       return NextResponse.json(

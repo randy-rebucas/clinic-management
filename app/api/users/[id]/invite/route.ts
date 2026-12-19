@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { findTenantAccount, setAccountInvite, type ProfileColumnKey } from '@/lib/data/users';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { createAuditLog } from '@/lib/audit';
-import { requireTenantSession, isTenantSessionError, tenantFilter, isValidId, notFound } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { consumeRateLimit, getClientIp } from '@/lib/middleware/rate-limit';
 import { generateInviteToken, inviteUpdate, sendSetPasswordEmail } from '@/lib/user-invite';
 
@@ -12,7 +11,7 @@ const ADMIN_LIMIT = { name: 'user-invite-admin', windowMs: 60 * 60 * 1000, maxRe
 const TARGET_LIMIT = { name: 'user-invite-target', windowMs: 60 * 60 * 1000, maxRequests: 5, identifierOnly: true };
 
 // `?profile=nurse` means :id is that staff profile's id rather than the user id (staff screens only know profile ids).
-const PROFILE_FIELDS: Record<string, string> = {
+const PROFILE_FIELDS: Record<string, ProfileColumnKey> = {
   doctor: 'doctorProfile',
   nurse: 'nurseProfile',
   receptionist: 'receptionistProfile',
@@ -61,10 +60,7 @@ export async function POST(
       );
     }
 
-    await connectDB();
-
-    const target = tenantFilter(tenantId, profileField ? { [profileField]: id } : { _id: id });
-    const existing = await User.findOne(target).select('status').lean<{ status?: string } | null>();
+    const existing = await findTenantAccount(tenantId, profileField ? { profile: profileField, profileId: id } : { id });
     if (!existing) return notFound('User');
     // A link for a suspended or closed account would only lead to a refused sign-in.
     if (existing.status !== 'active') {
@@ -75,11 +71,7 @@ export async function POST(
     }
 
     const invite = generateInviteToken();
-    const user = await User.findOneAndUpdate(
-      target,
-      { $set: inviteUpdate(invite) },
-      { new: true, projection: { email: 1, name: 1, tenantId: 1, mustSetPassword: 1 } }
-    ).lean<{ _id: unknown; email: string; name: string; tenantId?: unknown; mustSetPassword?: boolean } | null>();
+    const user = await setAccountInvite(tenantId, existing.id, inviteUpdate(invite));
     if (!user) return notFound('User');
 
     const kind = user.mustSetPassword ? 'invite' : 'reset';

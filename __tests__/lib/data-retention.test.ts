@@ -4,36 +4,12 @@ import {
   getDefaultRetentionPolicies,
   processDataRetentionForAllTenants,
 } from '@/lib/automations/data-retention';
-import { Types } from 'mongoose';
 
-// Mock dependencies
-vi.mock('@/lib/mongodb', () => ({
-  default: vi.fn(),
+vi.mock('@/lib/data/retention', () => ({
+  archiveFlaggedRows: vi.fn(),
+  archiveOldDocuments: vi.fn(),
 }));
-
-// vi.mock is hoisted, so the shared factory must be hoisted too.
-const modelMock = vi.hoisted(() => () => ({
-  default: {
-    find: vi.fn(),
-    updateMany: vi.fn(),
-    deleteMany: vi.fn(),
-    countDocuments: vi.fn(),
-  },
-}));
-
-vi.mock('@/models/Appointment', modelMock);
-vi.mock('@/models/Visit', modelMock);
-vi.mock('@/models/Invoice', modelMock);
-vi.mock('@/models/LabResult', modelMock);
-vi.mock('@/models/Prescription', modelMock);
-vi.mock('@/models/Document', modelMock);
-vi.mock('@/models/AuditLog', modelMock);
-
-vi.mock('@/models/Tenant', () => ({
-  default: {
-    find: vi.fn(),
-  },
-}));
+vi.mock('@/lib/data/tenants', () => ({ listActiveTenantZones: vi.fn() }));
 
 vi.mock('@/lib/settings', () => ({
   getSettings: vi.fn(),
@@ -53,19 +29,8 @@ vi.mock('@/lib/logger', () => ({
   },
 }));
 
-/** find(filter).select('_id').limit(n).lean() → ids */
-function mockIdQuery(ids: Types.ObjectId[]) {
-  return {
-    select: vi.fn().mockReturnValue({
-      limit: vi.fn().mockReturnValue({
-        lean: vi.fn().mockResolvedValue(ids.map((_id) => ({ _id }))),
-      }),
-    }),
-  } as any;
-}
-
 describe('Data Retention', () => {
-  const tenantId = new Types.ObjectId();
+  const tenantId = '507f1f77bcf86cd799439011';
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -115,7 +80,7 @@ describe('Data Retention', () => {
 
     it('should archive old records in tenant-scoped batches', async () => {
       const { getSettings } = await import('@/lib/settings');
-      const Appointment = (await import('@/models/Appointment')).default;
+      const retention = await import('@/lib/data/retention');
 
       vi.mocked(getSettings).mockResolvedValue({
         automationSettings: {
@@ -123,9 +88,7 @@ describe('Data Retention', () => {
         },
       } as any);
 
-      const ids = [new Types.ObjectId(), new Types.ObjectId()];
-      vi.mocked(Appointment.find).mockReturnValue(mockIdQuery(ids));
-      vi.mocked(Appointment.updateMany).mockResolvedValue({ modifiedCount: 2 } as any);
+      vi.mocked(retention.archiveFlaggedRows).mockResolvedValue(2);
 
       const result = await applyDataRetentionPolicy(tenantId, [
         {
@@ -137,19 +100,14 @@ describe('Data Retention', () => {
 
       expect(result.success).toBe(true);
       expect(result.archived.appointments).toBe(2);
-      const filter = (vi.mocked(Appointment.find).mock.calls[0] as any[])[0];
-      expect(filter.tenantId).toEqual(tenantId);
-      expect(Appointment.updateMany).toHaveBeenCalledWith(
-        { _id: { $in: ids } },
-        { $set: expect.objectContaining({ archived: true }) }
-      );
-      // Clinical records are never deleted
-      expect(Appointment.deleteMany).not.toHaveBeenCalled();
+      const [resource, tid, before] = vi.mocked(retention.archiveFlaggedRows).mock.calls[0];
+      expect([resource, tid]).toEqual(['appointments', tenantId]);
+      expect(Date.now() - before.getTime()).toBeGreaterThanOrEqual(365 * 86_400_000 - 1000);
     });
 
     it('moves audit logs to archive files instead of deleting them', async () => {
       const { getSettings } = await import('@/lib/settings');
-      const AuditLog = (await import('@/models/AuditLog')).default;
+      const retention = await import('@/lib/data/retention');
       const archive = await import('@/lib/audit-archive');
 
       vi.mocked(getSettings).mockResolvedValue({ automationSettings: { autoDataRetention: true } } as any);
@@ -164,8 +122,7 @@ describe('Data Retention', () => {
       expect(archive.archiveAuditLogs).toHaveBeenCalledWith(tenantId, 90);
       expect(archive.deleteExpiredArchives).toHaveBeenCalledWith(tenantId, 1826);
       expect(result.archived['audit-logs']).toBe(7);
-      expect(AuditLog.deleteMany).not.toHaveBeenCalled();
-      expect(AuditLog.updateMany).not.toHaveBeenCalled();
+      expect(retention.archiveFlaggedRows).not.toHaveBeenCalled();
     });
 
     it('leaves audit logs alone when no archive storage is set up', async () => {
@@ -184,15 +141,11 @@ describe('Data Retention', () => {
 
   describe('processDataRetentionForAllTenants', () => {
     it('should process all tenants', async () => {
-      const Tenant = (await import('@/models/Tenant')).default;
-      vi.mocked(Tenant.find).mockReturnValue({
-        select: vi.fn().mockReturnValue({
-          lean: vi.fn().mockResolvedValue([
-            { _id: new Types.ObjectId() },
-            { _id: new Types.ObjectId() },
-          ]),
-        }),
-      } as any);
+      const { listActiveTenantZones } = await import('@/lib/data/tenants');
+      vi.mocked(listActiveTenantZones).mockResolvedValue([
+        { id: '507f1f77bcf86cd799439012', name: 'A', displayName: null, timezone: null },
+        { id: '507f1f77bcf86cd799439013', name: 'B', displayName: null, timezone: null },
+      ] as any);
 
       const { getSettings } = await import('@/lib/settings');
       vi.mocked(getSettings).mockResolvedValue({

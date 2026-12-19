@@ -1,11 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import mongoose from 'mongoose';
-import Role from '@/models/Role';
-import Permission from '@/models/Permission'; // Import to register model for populate
+import { isTenantAdmin, listTenantRolesWithPermissions } from '@/lib/data/roles';
 import { forbiddenResponse, isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zShortText } from '@/lib/api/validate';
 import { createAuditLog } from '@/lib/audit';
 import { createStandardRole } from '@/lib/standard-roles';
@@ -25,34 +22,11 @@ export async function GET(request: NextRequest) {
   const { session, tenantId } = ctx;
 
   try {
-    await connectDB();
-
-    if (!isAdmin(session)) {
-      // Double-check against database (handles session role mismatch)
-      const User = (await import('@/models/User')).default;
-      const user = await User.findOne(tenantFilter(tenantId, { _id: session.userId }))
-        .populate('role', 'name')
-        .lean();
-      const roleName = (user as any)?.role && typeof (user as any).role === 'object'
-        ? (user as any).role.name
-        : null;
-      if (roleName !== 'admin') {
-        return forbiddenResponse('Admin access required');
-      }
+    if (!isAdmin(session) && !(await isTenantAdmin(tenantId, session.userId))) {
+      return forbiddenResponse('Admin access required');
     }
 
-    // Ensure Permission model is registered on mongoose before populate
-    if (!mongoose.models.Permission) {
-      void Permission;
-    }
-
-    const roles = await Role.find(tenantFilter(tenantId))
-      .populate({ path: 'permissions', select: 'resource actions', match: tenantFilter(tenantId) })
-      .sort({ level: -1, name: 1 })
-      .lean()
-      .exec();
-
-    const rolesData = Array.isArray(roles) ? roles : [];
+    const rolesData = await listTenantRolesWithPermissions(tenantId);
 
     return NextResponse.json({ success: true, data: rolesData });
   } catch (error: any) {
@@ -69,18 +43,17 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   if (!isAdmin(session)) {
     return refuseAccess(session, 'Admin access required');
   }
 
   try {
-    await connectDB();
     const parsed = await parseBody(request, createRoleSchema);
     if (isValidationError(parsed)) return parsed;
     const { name } = parsed.data;
-    const { role, created } = await createStandardRole(tenantObjectId, name, {
+    const { role, created } = await createStandardRole(tenantId, name, {
       displayName: parsed.data.displayName,
       description: parsed.data.description,
     });
@@ -95,11 +68,11 @@ export async function POST(request: NextRequest) {
       tenantId,
       action: 'create',
       resource: 'user',
-      resourceId: role._id,
+      resourceId: role.id,
       description: `Added the ${role.displayName} role`,
     });
 
-    return NextResponse.json({ success: true, data: { _id: String(role._id), name: role.name, displayName: role.displayName } }, { status: 201 });
+    return NextResponse.json({ success: true, data: { _id: role.id, name: role.name, displayName: role.displayName } }, { status: 201 });
   } catch (error: any) {
     console.error('Error creating role:', error);
     if (error.name === 'ValidationError') {
@@ -108,7 +81,7 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
-    if (error.code === 11000) {
+    if (error.code === '23505') {
       return NextResponse.json(
         { success: false, error: 'This clinic already has that role' },
         { status: 409 }

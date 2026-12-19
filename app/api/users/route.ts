@@ -1,14 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import { User, Role } from '@/models';
+import { findTenantRole } from '@/lib/data/roles';
+import { createTenantUser, findAccountByEmail, linkedProfile, listTenantUsers } from '@/lib/data/users';
+import { IDLE_DAYS } from '@/lib/admin-overview.shared';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
-import { sanitizeSearch } from '@/lib/utils';
-import { requireTenantSession, isTenantSessionError, tenantFilter, isValidId } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zEmail, zObjectId } from '@/lib/api/validate';
 import { checkSubscriptionLimit } from '@/lib/subscription-limits';
 import { validatePasswordPolicy } from '@/lib/user-invite';
-import { PROFILE_KEYS, USER_STATUSES, isUserShow, isUserSort, userShowFilter, type UserRow } from '@/lib/users';
+import { USER_STATUSES, isUserShow, isUserSort, type UserRow, type UserStatus } from '@/lib/users';
 
 const createUserSchema = z.object({
   name: z.string().trim().min(2).max(200),
@@ -29,8 +29,6 @@ export async function GET(request: NextRequest) {
       return refuseAccess(session, 'Admin access required', 'users');
     }
 
-    await connectDB();
-
     const { searchParams } = new URL(request.url);
     const status = searchParams.get('status');
     const role = searchParams.get('role');
@@ -41,61 +39,33 @@ export async function GET(request: NextRequest) {
     const limit = Math.min(500, Math.max(1, parseInt(searchParams.get('limit') || '50') || 50));
     const skip = (page - 1) * limit;
 
-    // Each condition is its own $and clause so a "show" $or and the search $or never overwrite each other.
-    const and: Record<string, unknown>[] = [];
-    if (status && (USER_STATUSES as readonly string[]).includes(status)) and.push({ status });
-    if (isUserShow(show)) and.push(userShowFilter(show));
-    if (role) {
-      if (!isValidId(role)) {
-        return NextResponse.json({ success: true, data: [], pagination: { page, limit, total: 0, pages: 0 } });
-      }
-      and.push({ role });
+    if (role && !isValidId(role)) {
+      return NextResponse.json({ success: true, data: [], pagination: { page, limit, total: 0, pages: 0 } });
     }
-    if (search?.trim()) {
-      const safeSearch = sanitizeSearch(search.trim());
-      and.push({
-        $or: [
-          { name: { $regex: safeSearch, $options: 'i' } },
-          { email: { $regex: safeSearch, $options: 'i' } },
-        ],
-      });
-    }
-    const query = tenantFilter(tenantId, and.length ? { $and: and } : {});
-    const order: Record<string, 1 | -1> =
-      isUserSort(sort) && sort === 'last-sign-in'
-        ? { lastLogin: 1, name: 1 }
-        : isUserSort(sort) && sort === 'newest'
-          ? { createdAt: -1 }
-          : { name: 1 };
 
-    const [users, total] = await Promise.all([
-      User.find(query)
-        .populate({ path: 'role', select: 'name displayName', match: tenantFilter(tenantId) })
-        .select(`name email role status mustSetPassword inviteExpiresAt totpEnabled lastLogin createdAt ${PROFILE_KEYS.join(' ')}`)
-        .sort(order)
-        .collation({ locale: 'en', strength: 2 })
-        .skip(skip)
-        .limit(limit)
-        .lean<Record<string, any>[]>(),
-      User.countDocuments(query),
-    ]);
-
-    const rows: UserRow[] = users.map((u) => {
-      const key = PROFILE_KEYS.find((k) => u[k]);
-      return {
-        _id: String(u._id),
-        name: u.name,
-        email: u.email,
-        role: u.role ? { _id: String(u.role._id), name: u.role.name, displayName: u.role.displayName } : null,
-        status: u.status,
-        mustSetPassword: !!u.mustSetPassword,
-        inviteExpiresAt: u.inviteExpiresAt ? new Date(u.inviteExpiresAt).toISOString() : null,
-        totpEnabled: !!u.totpEnabled,
-        lastLogin: u.lastLogin ? new Date(u.lastLogin).toISOString() : null,
-        createdAt: new Date(u.createdAt).toISOString(),
-        profile: key ? { key, id: String(u[key]) } : null,
-      };
+    const { rows: users, total } = await listTenantUsers(tenantId, {
+      status: status && (USER_STATUSES as readonly string[]).includes(status) ? (status as UserStatus) : undefined,
+      show: isUserShow(show) ? { filter: show, idleDays: IDLE_DAYS } : undefined,
+      roleId: role || undefined,
+      search: search?.trim() || undefined,
+      sort: isUserSort(sort) ? sort : 'name',
+      page,
+      limit,
     });
+
+    const rows: UserRow[] = users.map((u) => ({
+      _id: u.id,
+      name: u.name,
+      email: u.email,
+      role: u.role ? { _id: u.role.id, name: u.role.name, displayName: u.role.displayName } : null,
+      status: u.status,
+      mustSetPassword: u.mustSetPassword,
+      inviteExpiresAt: u.inviteExpiresAt ? u.inviteExpiresAt.toISOString() : null,
+      totpEnabled: u.totpEnabled,
+      lastLogin: u.lastLogin ? u.lastLogin.toISOString() : null,
+      createdAt: u.createdAt.toISOString(),
+      profile: linkedProfile(u),
+    }));
 
     return NextResponse.json({
       success: true,
@@ -118,13 +88,11 @@ export async function POST(request: NextRequest) {
   try {
     const ctx = await requireTenantSession();
     if (isTenantSessionError(ctx)) return ctx;
-    const { session, tenantId, tenantObjectId } = ctx;
+    const { session, tenantId } = ctx;
 
     if (!isAdmin(session)) {
       return refuseAccess(session, 'Admin access required', 'users');
     }
-
-    await connectDB();
 
     const parsed = await parseBody(request, createUserSchema);
     if (isValidationError(parsed)) return parsed;
@@ -149,12 +117,12 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const existingUser = await User.findOne({ email });
+    const existingUser = await findAccountByEmail(email);
     if (existingUser) {
       return NextResponse.json({ success: false, error: 'User with this email already exists' }, { status: 400 });
     }
 
-    const roleDoc = await Role.findOne(tenantFilter(tenantId, { _id: role }));
+    const roleDoc = await findTenantRole(tenantId, role);
     if (!roleDoc) {
       return NextResponse.json({ success: false, error: 'Invalid role' }, { status: 400 });
     }
@@ -162,18 +130,16 @@ export async function POST(request: NextRequest) {
     const bcrypt = await import('bcryptjs');
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    const user = await User.create({
+    const created = await createTenantUser({
+      tenantId,
       name,
       email,
-      password: hashedPassword,
-      role: roleDoc._id,
+      passwordHash: hashedPassword,
+      roleId: roleDoc.id,
       status: status || 'active',
-      tenantId: tenantObjectId,
     });
-
-    const userObj = user.toObject();
-    delete userObj.password;
-    delete userObj.totpSecret;
+    const { id: newUserId, roleId: newRoleId, ...fields } = created;
+    const userObj = { _id: newUserId, ...fields, role: newRoleId };
 
     return NextResponse.json({
       success: true,
@@ -182,7 +148,7 @@ export async function POST(request: NextRequest) {
     }, { status: 201 });
   } catch (error: any) {
     console.error('Error creating user:', error);
-    if (error.code === 11000) {
+    if (error?.code === '23505' || error?.cause?.code === '23505') {
       return NextResponse.json({ success: false, error: 'User with this email already exists' }, { status: 400 });
     }
     return NextResponse.json({ success: false, error: 'Failed to create user' }, { status: 500 });

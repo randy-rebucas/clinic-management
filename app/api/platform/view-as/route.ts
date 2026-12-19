@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { headers } from 'next/headers';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { findActiveTenantUserWithRole } from '@/lib/data/subscriptions';
 import { createViewAsSession, type StaffRole } from '@/app/lib/dal';
 import { consumeViewAsHandoff } from '@/lib/platform-auth';
 import { getTenantContext } from '@/lib/tenant';
@@ -26,19 +25,14 @@ export async function GET(request: NextRequest) {
   const ctx = await getTenantContext();
   if (ctx.tenantId !== handoff.tenantId) return fail('the link belongs to another clinic');
 
-  await connectDB();
-  await import('@/models/Role');
-  const user = await User.findOne({ _id: handoff.userId, tenantId: handoff.tenantId, status: 'active' })
-    .select('email sessionVersion role')
-    .populate('role', 'name')
-    .lean<any>();
+  const user = await findActiveTenantUserWithRole(handoff.tenantId, handoff.userId);
   if (!user) return fail('that admin account is no longer active');
 
   await createViewAsSession({
-    userId: String(user._id),
+    userId: user.id,
     email: user.email,
-    role: (user.role?.name ?? 'admin') as StaffRole,
-    roleId: user.role?._id ? String(user.role._id) : undefined,
+    role: (user.roleName ?? 'admin') as StaffRole,
+    roleId: user.roleName ? user.roleId : undefined,
     tenantId: handoff.tenantId,
     sessionVersion: user.sessionVersion ?? 0,
     platformEmail: handoff.platformEmail,
@@ -51,7 +45,7 @@ export async function GET(request: NextRequest) {
     tenantId: handoff.tenantId,
     action: 'view',
     resource: 'system',
-    resourceId: String(user._id),
+    resourceId: user.id,
     ipAddress: getClientIp(h),
     userAgent: h.get('user-agent') ?? undefined,
     description: `Platform admin ${handoff.platformEmail} opened a read-only view of the clinic as ${user.email}`,

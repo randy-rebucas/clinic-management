@@ -1,13 +1,11 @@
 // Prescription Refill Reminder Automation
 // Reminds patients to refill prescriptions
 
-import connectDB from '@/lib/mongodb';
-import Prescription from '@/models/Prescription';
+import { addSentMarkers, getPrescription, prescriptionsForCourseChecks } from '@/lib/data/prescriptions';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
 import { sendPushToPatientDevices } from '@/lib/push-notifications';
-import { Types } from 'mongoose';
 import {
   forEachTenant,
   automationEnabled,
@@ -19,10 +17,11 @@ import {
   BATCH_LIMIT,
   type AutomationTenant,
 } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface PrescriptionRefillOptions {
-  prescriptionId: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId;
+  prescriptionId: string | IdLike;
+  tenantId?: string | IdLike;
   sendSMS?: boolean;
   sendEmail?: boolean;
   sendNotification?: boolean;
@@ -62,20 +61,21 @@ export async function sendRefillReminder(options: PrescriptionRefillOptions): Pr
   error?: string;
 }> {
   try {
-    await connectDB();
-
     if (!options.tenantId) {
       return { success: false, sent: false, error: 'Tenant is required' };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
+    const tenantId = String(options.tenantId).toLowerCase();
 
     const settings = await getSettings(tenantId.toString());
     if (!automationEnabled(settings, 'autoPrescriptionRefills')) {
       return { success: true, sent: false };
     }
 
-    const prescription = await Prescription.findOne({ _id: options.prescriptionId, tenantId })
-      .populate('patient', 'firstName lastName email phone');
+    const prescription: any = await getPrescription(String(tenantId), String(options.prescriptionId), {
+      patientFields: ['firstName', 'lastName', 'email', 'phone'],
+      prescriberFields: false,
+      visitFields: false,
+    });
 
     if (!prescription) {
       return { success: false, sent: false, error: 'Prescription not found' };
@@ -163,15 +163,12 @@ async function processTenant(tenant: AutomationTenant): Promise<RefillResult> {
   if (!automationEnabled(settings, 'autoPrescriptionRefills')) return out;
 
   const now = new Date();
-  const prescriptions = await Prescription.find({
-    tenantId: tenant.tenantObjectId,
-    status: 'active',
-    issuedAt: { $gte: new Date(now.getTime() - 365 * 24 * 60 * 60 * 1000) },
-  })
-    .select('_id issuedAt medications refillRemindersSent')
-    .sort({ issuedAt: -1 })
-    .limit(BATCH_LIMIT * 4)
-    .lean();
+  const prescriptions = await prescriptionsForCourseChecks(
+    tenant.tenantId,
+    ['active'],
+    new Date(now.getTime() - 365 * 24 * 60 * 60 * 1000),
+    BATCH_LIMIT * 4
+  );
 
   for (const prescription of prescriptions as any[]) {
     const refillDate = calculateRefillDate(prescription);
@@ -188,7 +185,7 @@ async function processTenant(tenant: AutomationTenant): Promise<RefillResult> {
     try {
       const result = await sendRefillReminder({
         prescriptionId: prescription._id,
-        tenantId: tenant.tenantObjectId,
+        tenantId: tenant.tenantId,
         sendSMS: true,
         sendEmail: true,
       });
@@ -196,10 +193,7 @@ async function processTenant(tenant: AutomationTenant): Promise<RefillResult> {
 
       if (result.success && result.sent) {
         out.remindersSent++;
-        await Prescription.updateOne(
-          { _id: prescription._id, tenantId: tenant.tenantObjectId },
-          { $addToSet: { refillRemindersSent: { $each: due.crossed } } }
-        );
+        await addSentMarkers(tenant.tenantId, prescription._id, 'refillRemindersSent', due.crossed);
       } else if (!result.success) {
         out.errors++;
       }
@@ -216,9 +210,8 @@ async function processTenant(tenant: AutomationTenant): Promise<RefillResult> {
  * Process prescriptions and send refill reminders (3 days, 1 day and on the day; each once).
  * Without a tenantId every active tenant is processed.
  */
-export async function processRefillReminders(tenantId?: string | Types.ObjectId): Promise<RefillResult> {
+export async function processRefillReminders(tenantId?: string | IdLike): Promise<RefillResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoPrescriptionRefills' });
     const total: RefillResult = { success: runs.every((r) => r.success), processed: 0, remindersSent: 0, errors: 0, results: [] };
     for (const run of runs) {

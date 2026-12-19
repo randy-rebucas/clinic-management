@@ -1,13 +1,13 @@
 import 'server-only';
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import ApiKey, { type ApiScope } from '@/models/ApiKey';
-import Tenant from '@/models/Tenant';
+import type { ApiScope } from '@/lib/domain/ApiKey';
+import { isHexId } from '@/lib/db/ids';
+import { findApiKeyByKeyId, tenantApiPlan, touchApiKey } from '@/lib/data/developer';
 import { hasFeature } from '@/lib/subscription-packages';
 import { consumeRateLimit } from '@/lib/middleware/rate-limit';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * Public API keys. Format: `mcs_<keyId>_<secret>` — keyId is 12 hex characters (public, the
@@ -44,7 +44,6 @@ export function parseApiKey(raw: string | null | undefined): { keyId: string; se
 
 export interface ApiContext {
   tenantId: string;
-  tenantObjectId: Types.ObjectId;
   keyId: string;
   apiKeyId: string;
   scopes: ApiScope[];
@@ -55,13 +54,11 @@ export function apiError(status: number, code: string, message: string, headers?
 }
 
 /** True when the clinic's plan includes the public API and its subscription is current. */
-export async function tenantHasApiAccess(tenantId: string | Types.ObjectId, feature: 'apiAccess' | 'webhooks' = 'apiAccess'): Promise<boolean> {
-  await connectDB();
-  const t = await Tenant.findById(tenantId).select('status subscription.plan subscription.status subscription.expiresAt').lean<any>();
+export async function tenantHasApiAccess(tenantId: string, feature: 'apiAccess' | 'webhooks' = 'apiAccess'): Promise<boolean> {
+  const t = await tenantApiPlan(String(tenantId));
   if (!t || t.status !== 'active') return false;
-  const sub = t.subscription ?? {};
-  const current = sub.status !== 'expired' && sub.expiresAt && new Date(sub.expiresAt) > new Date();
-  return !!current && hasFeature(sub.plan, feature);
+  const current = t.subscriptionStatus !== 'expired' && t.expiresAt && new Date(t.expiresAt) > new Date();
+  return !!current && hasFeature(t.plan ?? undefined, feature);
 }
 
 /**
@@ -74,8 +71,7 @@ export async function requireApiKey(request: NextRequest, scope: ApiScope | null
   const parsed = parseApiKey(header.replace(/^Bearer\s+/i, ''));
   if (!parsed) return apiError(401, 'unauthenticated', 'Send your API key as `Authorization: Bearer mcs_…`.');
 
-  await connectDB();
-  const key = await ApiKey.findOne({ keyId: parsed.keyId }).select('+secretHash tenantId scopes revokedAt lastUsedAt').lean<any>();
+  const key = await findApiKeyByKeyId(parsed.keyId);
   const expected = Buffer.from(key?.secretHash ?? sha256('no-such-key'), 'hex');
   const given = Buffer.from(sha256(parsed.secret), 'hex');
   if (!key || !timingSafeEqual(expected, given) || key.revokedAt) {
@@ -94,7 +90,7 @@ export async function requireApiKey(request: NextRequest, scope: ApiScope | null
     });
   }
 
-  if (scope && !(key.scopes as string[]).includes(scope)) {
+  if (scope && !key.scopes.includes(scope)) {
     return apiError(403, 'insufficient_scope', `This key does not have the \`${scope}\` scope.`);
   }
   if (!(await tenantHasApiAccess(key.tenantId))) {
@@ -103,14 +99,13 @@ export async function requireApiKey(request: NextRequest, scope: ApiScope | null
 
   // At most one write a minute per key
   if (!key.lastUsedAt || Date.now() - new Date(key.lastUsedAt).getTime() > 60_000) {
-    void ApiKey.updateOne({ _id: key._id }, { $set: { lastUsedAt: new Date() } }).catch(() => {});
+    void touchApiKey(key.id).catch(() => {});
   }
 
   return {
-    tenantId: String(key.tenantId),
-    tenantObjectId: new Types.ObjectId(String(key.tenantId)),
+    tenantId: key.tenantId,
     keyId: parsed.keyId,
-    apiKeyId: String(key._id),
+    apiKeyId: key.id,
     scopes: key.scopes,
   };
 }
@@ -123,7 +118,7 @@ export function isApiError(value: ApiContext | NextResponse): value is NextRespo
 export async function parseApiBody<T extends z.ZodType>(request: NextRequest, schema: T): Promise<{ data: z.infer<T> } | NextResponse> {
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request);
   } catch {
     return apiError(400, 'invalid_json', 'The request body must be JSON.');
   }
@@ -145,12 +140,12 @@ export async function parseApiBody<T extends z.ZodType>(request: NextRequest, sc
 }
 
 /** Page through results: `?limit=` (1–100, default 25) and an opaque `?cursor=` from the last page. */
-export function pageParams(request: NextRequest): { limit: number; after: Types.ObjectId | null } | NextResponse {
+export function pageParams(request: NextRequest): { limit: number; after: string | null } | NextResponse {
   const sp = request.nextUrl.searchParams;
   const limit = Math.min(100, Math.max(1, Number(sp.get('limit')) || 25));
   const cursor = sp.get('cursor');
-  if (cursor && !Types.ObjectId.isValid(cursor)) return apiError(400, 'invalid_cursor', 'The cursor is not valid.');
-  return { limit, after: cursor ? new Types.ObjectId(cursor) : null };
+  if (cursor && !isHexId(cursor)) return apiError(400, 'invalid_cursor', 'The cursor is not valid.');
+  return { limit, after: cursor ? cursor.toLowerCase() : null };
 }
 
 /** `{ data, has_more, next_cursor }` from a query that fetched limit + 1 rows sorted by _id desc. */

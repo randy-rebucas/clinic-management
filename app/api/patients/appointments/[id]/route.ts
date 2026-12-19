@@ -1,10 +1,5 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
-import Doctor from '@/models/Doctor';
-import Patient from '@/models/Patient';
-import User from '@/models/User';
 import logger from '@/lib/logger';
 import { createAuditLog } from '@/lib/audit';
 import { notifyStaff } from '@/lib/notify';
@@ -13,12 +8,23 @@ import { isValidId } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { combineDateAndTimeInTz, formatInTz } from '@/lib/tz';
-import { ACTIVE_APPOINTMENT_STATUSES, isSlotDuplicateError, normalizeTime } from '@/lib/appointment-booking';
+import { normalizeTime } from '@/lib/appointment-booking';
 import { requireActiveEmcr } from '@/lib/emcr/activation';
 import { memberTenantIds } from '../../me/_lib/patient-scope';
 import { linkedRecords } from '../../me/_lib/linked-records';
 import { checkPatientSlot, sendBookingConfirmation, slotTaken, toPatientBooking } from '../_lib/booking';
-import { PATIENT_DOCTOR_POPULATE } from '../../_lib/doctor-summary';
+import type { BookableDoctor } from '@/lib/booking-slots';
+import { getSignInPatient } from '@/lib/data/patient-auth';
+import { getDoctorHours } from '@/lib/data/doctors';
+import {
+  activeDoctorUserIds,
+  bookingDoc,
+  cancelPatientAppointment,
+  isSlotIndexViolation,
+  patientAppointmentRow,
+  reschedulePatientAppointment,
+} from '@/lib/data/patient-app-schedule';
+import { appointmentStatusWebhook } from '@/lib/webhook-model-hooks';
 
 /** Closed out: the patient can neither cancel nor move these. */
 const CLOSED_STATUSES = ['completed', 'cancelled', 'no-show'];
@@ -37,16 +43,14 @@ export async function DELETE(
     const sessionData = await verifyPatientAuth(request);
     if (!sessionData) return patientAuthError(request);
 
-    await connectDB();
-
-    const patient = await Patient.findById(sessionData.patientId).select('tenantIds accountId').lean();
+    const patient = isValidId(sessionData.patientId) ? await getSignInPatient(sessionData.patientId.toLowerCase()) : null;
     if (!patient) {
       return NextResponse.json(
         { success: false, error: 'Patient not found' },
         { status: 404 }
       );
     }
-    const linked = await linkedRecords(patient as any);
+    const linked = await linkedRecords(patient);
 
     const { id } = await params;
     if (!isValidId(id)) {
@@ -55,11 +59,7 @@ export async function DELETE(
 
     // Only the patient's own appointments (on any linked record) at one of their clinics (the
     // session's clinic, when bound).
-    const appointment = await Appointment.findOne({
-      _id: id,
-      patient: { $in: linked.patientIds },
-      tenantId: { $in: memberTenantIds(linked.tenantIds, sessionData) },
-    });
+    const appointment = await patientAppointmentRow(linked.patientIds, memberTenantIds(linked.tenantIds, sessionData), id);
 
     if (!appointment) {
       return NextResponse.json(
@@ -75,7 +75,8 @@ export async function DELETE(
       );
     }
 
-    const tz = await getTenantTimezone(appointment.tenantId);
+    const tenantId = appointment.tenantId!;
+    const tz = await getTenantTimezone(tenantId);
     const appointmentDateTime = appointment.appointmentDate
       ? combineDateAndTimeInTz(appointment.appointmentDate, appointment.appointmentTime || '00:00', tz)
       : appointment.scheduledAt;
@@ -88,22 +89,16 @@ export async function DELETE(
     }
 
     // Only while still open: a status staff set meanwhile (completed, no-show) is never overwritten.
-    const cancelled = await Appointment.findOneAndUpdate(
-      { _id: appointment._id, tenantId: appointment.tenantId, status: { $nin: CLOSED_STATUSES } },
-      {
-        $set: {
-          status: 'cancelled',
-          notes: `${appointment.notes ? appointment.notes + '\n' : ''}Cancelled by patient on ${new Date().toISOString()}`,
-        },
-      },
-      { new: true }
-    );
+    const cancelled = await cancelPatientAppointment(tenantId, appointment.id, `Cancelled by patient on ${new Date().toISOString()}`);
     if (!cancelled) {
       return NextResponse.json(
         { success: false, error: 'This appointment was just changed. Please refresh and try again.' },
         { status: 409 }
       );
     }
+
+    // Mongoose's update hook sent appointment.status_changed; Postgres has none.
+    appointmentStatusWebhook([{ id: appointment.id, previous: appointment.status }]);
 
     logger.info('Patient cancelled appointment', {
       patientId: sessionData.patientId,
@@ -112,7 +107,6 @@ export async function DELETE(
     });
 
     // As a reschedule does: an audit entry, and the front desk and the doctor are told.
-    const tenantId = appointment.tenantId;
     const code: string = appointment.appointmentCode ?? 'an appointment';
     const when = appointment.appointmentDate
       ? slotLabel(appointment.appointmentDate, appointment.appointmentTime || '00:00', tz)
@@ -125,8 +119,8 @@ export async function DELETE(
         tenantId,
         action: 'update',
         resource: 'appointment',
-        resourceId: String(appointment._id),
-        dataSubject: String(appointment.patient),
+        resourceId: appointment.id,
+        dataSubject: appointment.patientId,
         description: `Patient cancelled appointment ${code} on ${when}${sessionData.guardianId ? ' (by a family member)' : ''}`,
         changes: [{ field: 'status', oldValue: appointment.status, newValue: 'cancelled' }],
       })
@@ -134,22 +128,20 @@ export async function DELETE(
     after(async () => {
       try {
         const [person, doctorUsers] = await Promise.all([
-          Patient.findById(appointment.patient).select('firstName lastName').lean<{ firstName?: string; lastName?: string } | null>(),
-          appointment.doctor
-            ? User.find({ tenantId, doctorProfile: appointment.doctor, status: 'active' }).select('_id').lean<{ _id: unknown }[]>()
-            : Promise.resolve([] as { _id: unknown }[]),
+          getSignInPatient(appointment.patientId),
+          appointment.doctorId ? activeDoctorUserIds(tenantId, appointment.doctorId) : Promise.resolve([] as string[]),
         ]);
         const name = `${person?.firstName ?? ''} ${person?.lastName ?? ''}`.trim() || 'A patient';
         await notifyStaff({
           tenantId: String(tenantId),
-          audience: { roles: FRONT_DESK_ROLES, userIds: doctorUsers.map((u) => String(u._id)) },
+          audience: { roles: FRONT_DESK_ROLES, userIds: doctorUsers },
           type: 'appointment',
           priority: 'normal',
           title: 'Appointment cancelled by patient',
           message: `${name} cancelled ${code} on ${when}. The slot is free again.`,
-          actionUrl: `/appointments/${appointment._id}`,
+          actionUrl: `/appointments/${appointment.id}`,
           sender: { kind: 'system' },
-          metadata: { appointmentId: String(appointment._id) },
+          metadata: { appointmentId: appointment.id },
         });
       } catch (error) {
         logger.error('Staff notification for a patient cancellation failed', error as Error);
@@ -197,8 +189,6 @@ export async function PATCH(
     const locked = await requireActiveEmcr(sessionData, 'booking');
     if (locked) return locked;
 
-    await connectDB();
-
     const parsed = await parseBody(request, rescheduleSchema);
     if (isValidationError(parsed)) return parsed;
     const appointmentDate = parsed.data.appointmentDate.slice(0, 10);
@@ -208,11 +198,11 @@ export async function PATCH(
       return NextResponse.json({ success: false, error: 'Invalid appointment date.' }, { status: 400 });
     }
 
-    const signedIn = await Patient.findById(sessionData.patientId).select('tenantIds accountId').lean();
+    const signedIn = isValidId(sessionData.patientId) ? await getSignInPatient(sessionData.patientId.toLowerCase()) : null;
     if (!signedIn) {
       return NextResponse.json({ success: false, error: 'Patient not found' }, { status: 404 });
     }
-    const linked = await linkedRecords(signedIn as any);
+    const linked = await linkedRecords(signedIn);
 
     const { id } = await params;
     if (!isValidId(id)) {
@@ -221,11 +211,7 @@ export async function PATCH(
 
     // Only the patient's own appointments (on any linked record) at one of their clinics (the
     // session's clinic, when bound), as for cancelling.
-    const appointment = await Appointment.findOne({
-      _id: id,
-      patient: { $in: linked.patientIds },
-      tenantId: { $in: memberTenantIds(linked.tenantIds, sessionData) },
-    }).lean<Record<string, any>>();
+    const appointment = await patientAppointmentRow(linked.patientIds, memberTenantIds(linked.tenantIds, sessionData), id);
     if (!appointment) {
       return NextResponse.json({ success: false, error: 'Appointment not found' }, { status: 404 });
     }
@@ -236,27 +222,24 @@ export async function PATCH(
         { status: 400 }
       );
     }
-    if (appointment.isWalkIn || !appointment.doctor || !appointment.appointmentDate || !appointment.appointmentTime) {
+    if (appointment.isWalkIn || !appointment.doctorId || !appointment.appointmentDate || !appointment.appointmentTime) {
       return NextResponse.json(
         { success: false, error: 'This visit can’t be moved in the app. Please contact the clinic.' },
         { status: 400 }
       );
     }
 
-    const tenantId = appointment.tenantId;
+    const tenantId = appointment.tenantId!;
+    const { appointmentDate: currentDate, appointmentTime: currentTime } = appointment;
     const tz = await getTenantTimezone(tenantId);
     const currentDay = formatInTz(appointment.appointmentDate, 'yyyy-MM-dd', tz);
 
     // Already at that slot (e.g. a retry after the reply was lost): nothing to change.
     if (currentDay === appointmentDate && appointment.appointmentTime === appointmentTime) {
       // Populated like a real move's reply, so the app gets one shape either way.
-      await Appointment.populate(appointment, [
-        { path: 'patient', select: 'firstName lastName email phone patientCode', match: { tenantIds: tenantId } },
-        { ...PATIENT_DOCTOR_POPULATE, match: { tenantId } },
-      ]);
       return NextResponse.json({
         success: true,
-        data: toPatientBooking(appointment, tz),
+        data: toPatientBooking(await bookingDoc(appointment), tz),
         message: 'Your appointment is already at this time.',
       });
     }
@@ -265,9 +248,8 @@ export async function PATCH(
       return NextResponse.json({ success: false, error: 'Cannot reschedule past appointments' }, { status: 400 });
     }
 
-    const doctor = await Doctor.findOne({ _id: appointment.doctor, tenantId, status: 'active' })
-      .select('firstName lastName schedule availabilityOverrides')
-      .lean() as any;
+    const hours = await getDoctorHours(tenantId, appointment.doctorId);
+    const doctor = hours?.status === 'active' ? { ...hours, _id: hours.id } : null;
     if (!doctor) {
       return NextResponse.json(
         { success: false, error: 'This doctor isn’t taking online bookings right now. Please contact the clinic.' },
@@ -277,60 +259,41 @@ export async function PATCH(
 
     const slot = await checkPatientSlot({
       tenantId,
-      doctor,
-      patientId: appointment.patient,
+      doctor: doctor as typeof doctor & BookableDoctor,
+      patientId: appointment.patientId,
       appointmentDate,
       appointmentTime,
-      duration: appointment.duration,
-      excludeId: appointment._id,
+      duration: appointment.duration ?? undefined,
+      excludeId: appointment.id,
     });
     if (slot instanceof NextResponse) return slot;
 
-    const from = slotLabel(appointment.appointmentDate, appointment.appointmentTime, tz);
+    const from = slotLabel(currentDate, currentTime, tz);
     const to = slotLabel(appointmentDateObj, appointmentTime, tz);
     const note = `Rescheduled by patient from ${from} to ${to} on ${new Date().toISOString()}`;
 
     // Only if nobody changed it meanwhile (staff, or the patient on another device).
-    let updated;
+    let moved;
     try {
-      updated = await Appointment.findOneAndUpdate(
-        {
-          _id: appointment._id,
-          tenantId,
-          status: { $in: ACTIVE_APPOINTMENT_STATUSES },
-          appointmentDate: appointment.appointmentDate,
-          appointmentTime: appointment.appointmentTime,
-        },
-        {
-          $set: {
-            appointmentDate: appointmentDateObj,
-            appointmentTime,
-            // The clinic confirms the new time, as it does a new request.
-            status: 'pending',
-            notes: `${appointment.notes ? appointment.notes + '\n' : ''}${note}`,
-          },
-          // Reminders go out again for the new time.
-          $unset: { reminderSentAt: 1, reminderClaimedAt: 1 },
-        },
-        { new: true, runValidators: true }
-      )
-        .populate({ path: 'patient', select: 'firstName lastName email phone patientCode', match: { tenantIds: tenantId } })
-        .populate({
-          path: 'doctor',
-          select: 'firstName lastName specializationId',
-          populate: { path: 'specializationId', select: 'name' },
-          match: { tenantId },
-        });
-    } catch (err: any) {
-      if (isSlotDuplicateError(err)) return slotTaken();
+      moved = await reschedulePatientAppointment(
+        tenantId,
+        appointment.id,
+        { appointmentDate: currentDate, appointmentTime: currentTime },
+        { appointmentDate: appointmentDateObj, appointmentTime, note }
+      );
+    } catch (err) {
+      if (isSlotIndexViolation(err)) return slotTaken();
       throw err;
     }
-    if (!updated) {
+    if (!moved) {
       return NextResponse.json(
         { success: false, error: 'This appointment was just changed. Please refresh and try again.' },
         { status: 409 }
       );
     }
+    // Mongoose's update hook sent appointment.status_changed; Postgres has none.
+    if (appointment.status !== 'pending') appointmentStatusWebhook([{ id: appointment.id, previous: appointment.status }]);
+    const updated = await bookingDoc(moved);
 
     const patient = updated.patient as any;
     const code: string = updated.appointmentCode ?? 'an appointment';
@@ -344,24 +307,22 @@ export async function PATCH(
         action: 'update',
         resource: 'appointment',
         resourceId: String(updated._id),
-        dataSubject: String(appointment.patient),
+        dataSubject: appointment.patientId,
         description: `Patient rescheduled appointment ${code} from ${from} to ${to}${sessionData.guardianId ? ' (by a family member)' : ''}`,
         changes: [
           { field: 'appointmentDate', oldValue: currentDay, newValue: appointmentDate },
-          { field: 'appointmentTime', oldValue: appointment.appointmentTime, newValue: appointmentTime },
+          { field: 'appointmentTime', oldValue: currentTime, newValue: appointmentTime },
           ...(appointment.status !== 'pending' ? [{ field: 'status', oldValue: appointment.status, newValue: 'pending' }] : []),
         ],
       })
     );
     after(async () => {
       try {
-        const doctorUsers = await User.find({ tenantId, doctorProfile: doctor._id, status: 'active' })
-          .select('_id')
-          .lean<{ _id: unknown }[]>();
+        const doctorUsers = await activeDoctorUserIds(tenantId, doctor._id);
         const name = `${patient?.firstName ?? ''} ${patient?.lastName ?? ''}`.trim() || 'A patient';
         await notifyStaff({
           tenantId: String(tenantId),
-          audience: { roles: FRONT_DESK_ROLES, userIds: doctorUsers.map((u) => String(u._id)) },
+          audience: { roles: FRONT_DESK_ROLES, userIds: doctorUsers },
           type: 'appointment',
           priority: 'high',
           title: 'Appointment rescheduled by patient',
@@ -385,7 +346,7 @@ export async function PATCH(
 
     return NextResponse.json({
       success: true,
-      data: toPatientBooking(updated as any, tz),
+      data: toPatientBooking(updated, tz),
       message: 'Appointment moved. The clinic will confirm the new time.',
     });
   } catch (error: any) {

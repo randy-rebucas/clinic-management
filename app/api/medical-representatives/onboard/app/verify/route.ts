@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import bcrypt from 'bcryptjs';
-import connectDB from '@/lib/mongodb';
 import logger from '@/lib/logger';
-import RepAppSignup from '@/models/RepAppSignup';
+import { countEmailCodeAttempt, markSignupEmailVerified, markSignupPhoneVerified } from '@/lib/data/reps';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { isValidationError, parseBody } from '@/lib/api/validate';
 import { maskPhone } from '@/lib/phone';
@@ -59,7 +58,6 @@ export async function POST(request: NextRequest) {
     if (isValidationError(parsed)) return parsed;
     const { signupId, channel, code } = parsed.data;
 
-    await connectDB();
     const signup = await findAppSignup(signupId);
     if (!signup) return signupExpiredResponse();
 
@@ -70,22 +68,15 @@ export async function POST(request: NextRequest) {
       if (!isValidEmailCodeFormat(code)) return wrongCode();
 
       // Raise the counter before comparing, in one update, so parallel guesses stay capped.
-      const counted = await RepAppSignup.findOneAndUpdate(
-        { _id: signup._id, emailCodeAttempts: { $lt: MAX_EMAIL_CODE_ATTEMPTS }, emailCodeExpiresAt: { $gt: new Date() } },
-        { $inc: { emailCodeAttempts: 1 } },
-        { new: true }
-      ).select('+emailCodeHash');
-      if (!counted) {
+      const codeHash = await countEmailCodeAttempt(signup._id, MAX_EMAIL_CODE_ATTEMPTS);
+      if (!codeHash) {
         return signup.emailCodeAttempts >= MAX_EMAIL_CODE_ATTEMPTS ? codeLocked() : codeExpired();
       }
-      if (!(await bcrypt.compare(code, counted.emailCodeHash))) return wrongCode();
+      if (!(await bcrypt.compare(code, codeHash))) return wrongCode();
 
       // Spend the code: only the request that flips this field goes on to text the phone.
-      const marked = await RepAppSignup.updateOne(
-        { _id: signup._id, emailVerifiedAt: { $exists: false } },
-        { $set: { emailVerifiedAt: new Date(), emailCodeExpiresAt: new Date(0) } }
-      );
-      const phoneCodeSent = marked.modifiedCount > 0 ? await textPhoneCode(request, signup.phoneE164) : false;
+      const marked = await markSignupEmailVerified(signup._id);
+      const phoneCodeSent = marked ? await textPhoneCode(request, signup.phoneE164) : false;
       return NextResponse.json({
         success: true,
         next: 'phone',
@@ -107,7 +98,7 @@ export async function POST(request: NextRequest) {
       if (result.reason === 'expired' || result.noChallenge) return codeExpired();
       return wrongCode();
     }
-    await RepAppSignup.updateOne({ _id: signup._id }, { $set: { phoneVerifiedAt: new Date() } });
+    await markSignupPhoneVerified(signup._id);
     return NextResponse.json({ success: true, next: 'password' });
   } catch (error) {
     logger.error('Error verifying rep app signup code', error as Error);

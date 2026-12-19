@@ -1,15 +1,11 @@
 import 'server-only';
-import { Types } from 'mongoose';
 import QRCode from 'qrcode';
-import connectDB from '@/lib/mongodb';
-import Queue from '@/models/Queue';
-import '@/models/Doctor';
-import '@/models/Patient';
-import '@/models/Room';
+import { listQueue, populateQueue } from '@/lib/data/queue';
+import { isHexId } from '@/lib/db/ids';
 import { verifySession } from '@/app/lib/dal';
 import { checkInQr } from '@/lib/clinic-checkin';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
-import { QUEUE_SORT, shortQueueNumber } from '@/lib/queue-order';
+import { shortQueueNumber } from '@/lib/queue-order';
 import type { DisplayNameStyle } from '@/lib/queue-media';
 import { consultMinutesByDoctor, estimateWaits } from '@/lib/queue-wait';
 import { getSettings } from '@/lib/settings';
@@ -219,36 +215,26 @@ export function rememberedConsultMinutes(
 ): Promise<Map<string, number>> {
   const inConsult = entries.filter((e) => e.status === 'in-progress').map((e) => String(e._id)).sort().join(',');
   return remembered(consults, `${tenantId}|${todayStart.getTime()}|${inConsult}`, CONSULT_TTL_MS, () =>
-    consultMinutesByDoctor(new Types.ObjectId(tenantId), todayStart)
+    consultMinutesByDoctor(tenantId, todayStart)
   );
 }
 
 async function readBoard(tenantId: string, doctorId: string, roomId: string): Promise<QueueDisplayData> {
-  await connectDB();
-  const tenantObjectId = new Types.ObjectId(tenantId);
-  const query: Record<string, unknown> = {
-    tenantId: tenantObjectId,
-    status: { $in: ['waiting', 'in-progress'] },
-    checkedIn: true,
-  };
-  if (doctorId) query.doctor = new Types.ObjectId(doctorId);
-  if (roomId) query.room = new Types.ObjectId(roomId);
-
-  const [entries, settings, timeZone] = await Promise.all([
-    Queue.find(query)
-      .select('queueNumber patient patientName doctor room status startedAt')
-      .populate({ path: 'patient', select: 'firstName lastName', match: { tenantIds: tenantObjectId } })
-      .populate({ path: 'doctor', select: 'lastName', match: { tenantId: tenantObjectId } })
-      .populate({ path: 'room', select: 'name roomNumber', match: { tenantId: tenantObjectId } })
-      .sort(QUEUE_SORT)
-      .limit(ACTIVE_MAX)
-      .lean<ActiveEntry[]>(),
+  const [rows, settings, timeZone] = await Promise.all([
+    listQueue(tenantId, {
+      statuses: ['waiting', 'in-progress'],
+      checkedIn: true,
+      doctorId: doctorId || undefined,
+      roomId: roomId || undefined,
+      limit: ACTIVE_MAX,
+    }),
     getSettings(tenantId),
     getTenantTimezone(tenantId),
   ]);
+  const entries = (await populateQueue(tenantId, rows)) as unknown as (ActiveEntry & { _id: string })[];
 
   const { start: todayStart } = dayRangeInTz(new Date(), timeZone);
-  const averages = await rememberedConsultMinutes(tenantId, todayStart, entries as { _id: unknown; status?: string }[]);
+  const averages = await rememberedConsultMinutes(tenantId, todayStart, entries);
   const waits = estimateWaits(entries, averages, settings?.appointmentSettings?.defaultDuration || 15);
 
   const queueSettings = settings?.queueSettings;
@@ -275,7 +261,7 @@ async function readBoard(tenantId: string, doctorId: string, roomId: string): Pr
 
 /** The board's data. Check canViewQueueDisplay first: the read is shared, the permission isn't. */
 export function loadQueueDisplay(tenantId: string, filter: { doctorId?: string | null; roomId?: string | null } = {}): Promise<QueueDisplayData> {
-  const valid = (id?: string | null) => (id && Types.ObjectId.isValid(id) ? id : '');
+  const valid = (id?: string | null) => (id && isHexId(id.toLowerCase()) ? id.toLowerCase() : '');
   const doctorId = valid(filter.doctorId);
   const roomId = valid(filter.roomId);
   return remembered(boards, `${tenantId}|${doctorId}|${roomId}`, BOARD_TTL_MS, () => readBoard(tenantId, doctorId, roomId));

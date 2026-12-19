@@ -1,18 +1,18 @@
 // Birthday Greetings Automation
 // Sends birthday greetings to patients
 
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { getClinicPatient } from '@/lib/data/patients';
+import { birthdayPatientIds, markPatientSent } from '@/lib/data/automations';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
 import { formatInTz, dayRangeOffsetInTz } from '@/lib/tz';
-import { Types } from 'mongoose';
 import { forEachTenant, automationEnabled, delivered, errorMessage, BATCH_LIMIT, type AutomationTenant } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface BirthdayGreetingOptions {
-  patientId: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId;
+  patientId: string | IdLike;
+  tenantId?: string | IdLike;
   sendSMS?: boolean;
   sendEmail?: boolean;
   sendNotification?: boolean;
@@ -30,19 +30,17 @@ export async function sendBirthdayGreeting(options: BirthdayGreetingOptions): Pr
   error?: string;
 }> {
   try {
-    await connectDB();
-
     if (!options.tenantId) {
       return { success: false, sent: false, error: 'Tenant is required' };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
+    const tenantId = String(options.tenantId).toLowerCase();
 
-    const settings = await getSettings(tenantId.toString());
+    const settings = await getSettings(tenantId);
     if (!automationEnabled(settings, 'autoBirthdayGreetings')) {
       return { success: true, sent: false };
     }
 
-    const patient = await Patient.findOne({ _id: options.patientId, tenantIds: tenantId });
+    const patient = (await getClinicPatient(tenantId, String(options.patientId))) as any;
     if (!patient) {
       return { success: false, sent: false, error: 'Patient not found' };
     }
@@ -87,7 +85,7 @@ export async function sendBirthdayGreeting(options: BirthdayGreetingOptions): Pr
     }
 
     if (sent) {
-      await Patient.updateOne({ _id: patient._id }, { $set: { lastBirthdayGreetingAt: new Date() } });
+      await markPatientSent(String(patient._id), 'lastBirthdayGreetingAt');
     }
 
     return { success: true, sent };
@@ -125,36 +123,15 @@ async function processTenant(tenant: AutomationTenant): Promise<BirthdayResult> 
   });
 
   const cooldown = new Date(Date.now() - GREETING_COOLDOWN_DAYS * 24 * 60 * 60 * 1000);
-  const tz = tenant.timezone;
-
-  const patients = await Patient.find({
-    tenantIds: tenant.tenantObjectId,
-    active: { $ne: false },
-    dateOfBirth: { $exists: true, $ne: null },
-    $and: [
-      { $or: [{ lastBirthdayGreetingAt: { $exists: false } }, { lastBirthdayGreetingAt: null }, { lastBirthdayGreetingAt: { $lt: cooldown } }] },
-      {
-        $or: days.map(({ month, day }) => ({
-          $expr: {
-            $and: [
-              { $eq: [{ $month: { date: '$dateOfBirth', timezone: tz } }, month] },
-              { $eq: [{ $dayOfMonth: { date: '$dateOfBirth', timezone: tz } }, day] },
-            ],
-          },
-        })),
-      },
-    ],
-  })
-    .select('_id')
-    .limit(BATCH_LIMIT)
-    .lean();
+  const patientIds = await birthdayPatientIds(tenant.tenantId, tenant.timezone, days, cooldown, BATCH_LIMIT);
+  const patients = patientIds.map((_id) => ({ _id }));
 
   for (const patient of patients as any[]) {
     out.processed++;
     try {
       const result = await sendBirthdayGreeting({
         patientId: patient._id,
-        tenantId: tenant.tenantObjectId,
+        tenantId: tenant.tenantId,
         sendSMS: true,
         sendEmail: true,
         sendNotification: false,
@@ -175,9 +152,8 @@ async function processTenant(tenant: AutomationTenant): Promise<BirthdayResult> 
  * Process all patients with birthdays today and send greetings.
  * Without a tenantId every active tenant is processed.
  */
-export async function processBirthdayGreetings(tenantId?: string | Types.ObjectId): Promise<BirthdayResult> {
+export async function processBirthdayGreetings(tenantId?: string | IdLike): Promise<BirthdayResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoBirthdayGreetings' });
     const total: BirthdayResult = { success: runs.every((r) => r.success), processed: 0, greetingsSent: 0, errors: 0, results: [] };
     for (const run of runs) {

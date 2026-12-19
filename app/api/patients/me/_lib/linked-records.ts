@@ -1,10 +1,8 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
 import { normalizePhone } from '@/lib/phone';
 import { phoneVariants } from '@/app/api/patients/auth/shared';
 import { sameStoredName } from '@/lib/emcr/name-match';
+import { getSignInPatient, linkCandidates, loginGroupRecords, setLoginGroup } from '@/lib/data/patient-auth';
 
 /**
  * One person usually has a separate patient record at each clinic they visit (clinics register
@@ -20,22 +18,20 @@ import { sameStoredName } from '@/lib/emcr/name-match';
 /** Upper bound on records one phone number links (a shared clinic or family line stays bounded). */
 const MAX_LINKED_RECORDS = 20;
 
-/** A linked record with the clinics it belongs to. */
-export type LinkedRecord = { _id: Types.ObjectId; tenantIds: unknown[] };
+/** A linked record with the clinics it belongs to (lowercase hex ids). */
+export type LinkedRecord = { _id: string; tenantIds: string[] };
 
 export type LinkedRecords = {
-  /** Every record of this person (the signed-in one first). Use as `patient: { $in: patientIds }`. */
-  patientIds: Types.ObjectId[];
+  /** Every record of this person (the signed-in one first). */
+  patientIds: string[];
   /** Union of those records' clinics, for the patient-scope helpers. */
-  tenantIds: unknown[];
+  tenantIds: string[];
   records: LinkedRecord[];
 };
 
 type PatientLike = { _id: unknown; accountId?: unknown; tenantIds?: unknown[] | null };
 
-function toObjectId(value: unknown): Types.ObjectId {
-  return value instanceof Types.ObjectId ? value : new Types.ObjectId(String(value));
-}
+const lower = (value: unknown) => String(value).toLowerCase();
 
 function uniqueIds(values: unknown[]): unknown[] {
   const seen = new Map<string, unknown>();
@@ -48,33 +44,25 @@ function uniqueIds(values: unknown[]): unknown[] {
  * `accountId` and `tenantIds` selected on `patient`. Inactive linked records are left out.
  */
 export async function linkedRecords(patient: PatientLike): Promise<LinkedRecords> {
-  const self: LinkedRecord = { _id: toObjectId(patient._id), tenantIds: patient.tenantIds ?? [] };
+  const self: LinkedRecord = { _id: lower(patient._id), tenantIds: (patient.tenantIds ?? []).filter(Boolean).map(lower) };
   let records: LinkedRecord[] = [self];
 
   if (patient.accountId) {
-    await connectDB();
-    const others = await Patient.find({
-      accountId: patient.accountId,
-      _id: { $ne: self._id },
-      active: { $ne: false },
-    })
-      .select('tenantIds')
-      .limit(MAX_LINKED_RECORDS)
-      .lean<{ _id: Types.ObjectId; tenantIds?: unknown[] }[]>();
-    records = [self, ...others.map((r) => ({ _id: r._id, tenantIds: r.tenantIds ?? [] }))];
+    const others = await loginGroupRecords(String(patient.accountId), self._id, MAX_LINKED_RECORDS);
+    records = [self, ...others.map((r) => ({ _id: lower(r._id), tenantIds: r.tenantIds.map(lower) }))];
   }
 
   return {
     patientIds: records.map((r) => r._id),
-    tenantIds: uniqueIds(records.flatMap((r) => r.tenantIds)),
+    tenantIds: [...new Set(records.flatMap((r) => r.tenantIds))],
     records,
   };
 }
 
 /** The linked record registered at `tenantId` (bookings are made on that clinic's record). */
-export function recordAtClinic(linked: LinkedRecords, tenantId: unknown): Types.ObjectId | null {
-  const key = String(tenantId);
-  return linked.records.find((r) => r.tenantIds.some((id) => String(id) === key))?._id ?? null;
+export function recordAtClinic(linked: LinkedRecords, tenantId: unknown): string | null {
+  const key = lower(tenantId);
+  return linked.records.find((r) => r.tenantIds.includes(key))?._id ?? null;
 }
 
 function birthDay(value: unknown): string | null {
@@ -90,18 +78,7 @@ function birthDay(value: unknown): string | null {
  * number (the code went to it as an emergency contact).
  */
 export async function linkRecordsByVerifiedPhone(patientId: string, phone: string): Promise<void> {
-  await connectDB();
-  const self = await Patient.findById(patientId)
-    .select('firstName lastName phone dateOfBirth accountId selfRegistered')
-    .lean<{
-      _id: Types.ObjectId;
-      firstName?: string;
-      lastName?: string;
-      phone?: string;
-      dateOfBirth?: Date;
-      accountId?: Types.ObjectId;
-      selfRegistered?: boolean;
-    } | null>();
+  const self = await getSignInPatient(patientId);
   // Unreviewed public-form records never join a cross-clinic login (Patient.selfRegistered).
   if (!self?.phone || self.selfRegistered) return;
 
@@ -110,26 +87,14 @@ export async function linkRecordsByVerifiedPhone(patientId: string, phone: strin
   const dob = birthDay(self.dateOfBirth);
   if (!dob) return;
 
-  const candidates = await Patient.find({
-    _id: { $ne: self._id },
-    phone: { $in: phoneVariants(phone) },
-    active: { $ne: false },
-    selfRegistered: { $ne: true },
-  })
-    .select('firstName lastName dateOfBirth accountId')
-    .limit(MAX_LINKED_RECORDS)
-    .lean<{ _id: Types.ObjectId; firstName?: string; lastName?: string; dateOfBirth?: Date; accountId?: Types.ObjectId }[]>();
+  const candidates = await linkCandidates(self._id, phoneVariants(phone), MAX_LINKED_RECORDS);
 
   // Twins registered on one number share a birth date: the name tells them apart.
   const samePerson = candidates.filter((c) => birthDay(c.dateOfBirth) === dob && sameStoredName(self, c));
   if (!samePerson.length) return;
 
-  const groups = uniqueIds([self.accountId, ...samePerson.map((c) => c.accountId)]);
-  const accountId = (groups[0] as Types.ObjectId | undefined) ?? self._id;
+  const groups = uniqueIds([self.accountId, ...samePerson.map((c) => c.accountId)]).map(String);
+  const accountId = groups[0] ?? self._id;
   const members = [self._id, ...samePerson.map((c) => c._id)];
-
-  await Patient.updateMany(
-    groups.length ? { $or: [{ _id: { $in: members } }, { accountId: { $in: groups } }] } : { _id: { $in: members } },
-    { $set: { accountId } }
-  );
+  await setLoginGroup(accountId, members, groups);
 }

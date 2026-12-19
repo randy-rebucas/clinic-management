@@ -1,17 +1,15 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
-import Prescription from '@/models/Prescription';
-import Tenant from '@/models/Tenant';
-import User from '@/models/User';
+import { activePatientsOnPhone } from '@/lib/data/patient-auth';
+import { recentVisitEvents as recentEvents, recentVisitProviders } from '@/lib/data/patient-app-account';
+import { clinicDisplayNames } from '@/lib/data/tenants';
+import { userNames } from '@/lib/data/users';
+import { isHexId } from '@/lib/db/ids';
 import { normalizePhone } from '@/lib/phone';
 import { isMinor } from '@/lib/patient-family';
 import { createSignedLinkToken, readSignedLinkToken } from '@/lib/signed-link';
 import { DEFAULT_TIMEZONE, formatInTz } from '@/lib/tz';
-import { phoneFilter } from './shared';
+import { phoneVariants } from './shared';
 
 /**
  * Self-serve sign-in QR / invite slip (public /my-qr page and the clinic kiosk). The caller proves
@@ -147,16 +145,14 @@ export type SelfServePerson = {
 };
 
 type PersonLean = {
-  _id: Types.ObjectId;
+  _id: string;
   firstName?: string;
   lastName?: string;
   phone?: string;
   dateOfBirth?: Date;
-  patientCode?: string;
-  tenantIds?: Types.ObjectId[];
+  patientCode?: string | null;
+  tenantIds?: string[];
 };
-
-const PERSON_FIELDS = 'firstName lastName phone dateOfBirth patientCode tenantIds';
 
 function shortName(first?: string, last?: string): string {
   const initial = last?.trim()?.[0];
@@ -169,16 +165,8 @@ function shortName(first?: string, last?: string): string {
  * contact number. An adult reached only through a contact number is never listed.
  */
 export async function selfServeRecords(phone: string, tenantId?: string): Promise<PersonLean[]> {
-  await connectDB();
-  const scope: Record<string, unknown> = { active: { $ne: false } };
-  if (tenantId) scope.tenantIds = new Types.ObjectId(tenantId);
   const proven = normalizePhone(phone);
-
-  const records = await Patient.find({ ...phoneFilter(phone), ...scope })
-    .select(PERSON_FIELDS)
-    .sort({ updatedAt: -1 })
-    .limit(MAX_PEOPLE * 2)
-    .lean<PersonLean[]>();
+  const records: PersonLean[] = await activePatientsOnPhone(phoneVariants(phone), MAX_PEOPLE * 2, tenantId);
 
   return records
     .filter((r) => isMinor(r.dateOfBirth) || (!!r.phone && normalizePhone(r.phone) === proven))
@@ -190,17 +178,14 @@ export function relationOf(record: { dateOfBirth?: unknown }): 'self' | 'child' 
 }
 
 /** The record's clinic: the kiosk's own, else the first the record belongs to. */
-export function recordTenantId(record: { tenantIds?: Types.ObjectId[] }, ticketTenantId?: string): string | undefined {
+export function recordTenantId(record: { tenantIds?: string[] }, ticketTenantId?: string): string | undefined {
   return ticketTenantId ?? (record.tenantIds?.[0] ? String(record.tenantIds[0]) : undefined);
 }
 
 export async function selfServePeople(phone: string, tenantId?: string): Promise<SelfServePerson[]> {
   const records = await selfServeRecords(phone, tenantId);
   const tenantIds = [...new Set(records.map((r) => recordTenantId(r, tenantId)).filter(Boolean))] as string[];
-  const tenants = await Tenant.find({ _id: { $in: tenantIds } })
-    .select('name displayName')
-    .lean<{ _id: Types.ObjectId; name?: string; displayName?: string }[]>();
-  const names = new Map(tenants.map((t) => [String(t._id), t.displayName || t.name || 'Your clinic']));
+  const names = await clinicDisplayNames(tenantIds);
 
   return records.map((r) => {
     const tid = recordTenantId(r, tenantId);
@@ -217,7 +202,7 @@ export async function selfServePeople(phone: string, tenantId?: string): Promise
 
 /** The record if it is one this ticket may get a QR for, else null. */
 export async function eligibleRecord(ticket: SelfQrTicket, patientId: unknown): Promise<PersonLean | null> {
-  if (typeof patientId !== 'string' || !Types.ObjectId.isValid(patientId)) return null;
+  if (typeof patientId !== 'string' || !isHexId(patientId)) return null;
   const records = await selfServeRecords(ticket.phone, ticket.tenantId);
   return records.find((r) => String(r._id) === patientId) ?? null;
 }
@@ -225,26 +210,8 @@ export async function eligibleRecord(ticket: SelfQrTicket, patientId: unknown): 
 // ── Last visit ────────────────────────────────────────────────────────────────
 
 /** The person's last few visits and prescriptions: date and doctor. */
-export async function recentVisitEvents(patientId: Types.ObjectId, tenantId?: string): Promise<VisitEvent[]> {
-  await connectDB();
-  const filter: Record<string, unknown> = { patient: patientId };
-  if (tenantId) filter.tenantId = new Types.ObjectId(tenantId);
-  const [visits, prescriptions] = await Promise.all([
-    Visit.find({ ...filter, status: { $ne: 'cancelled' } })
-      .select('date provider')
-      .sort({ date: -1 })
-      .limit(RECENT_EVENTS)
-      .lean<{ date: Date; provider?: Types.ObjectId }[]>(),
-    Prescription.find({ ...filter, status: { $ne: 'cancelled' } })
-      .select('issuedAt prescribedBy')
-      .sort({ issuedAt: -1 })
-      .limit(RECENT_EVENTS)
-      .lean<{ issuedAt: Date; prescribedBy?: Types.ObjectId }[]>(),
-  ]);
-  return [
-    ...visits.map((v) => ({ date: v.date, providerId: v.provider ? String(v.provider) : undefined })),
-    ...prescriptions.map((p) => ({ date: p.issuedAt, providerId: p.prescribedBy ? String(p.prescribedBy) : undefined })),
-  ].filter((e) => e.date);
+export async function recentVisitEvents(patientId: string, tenantId?: string): Promise<VisitEvent[]> {
+  return recentEvents(patientId, tenantId, RECENT_EVENTS);
 }
 
 function shuffle<T>(items: T[]): T[] {
@@ -261,24 +228,19 @@ function shuffle<T>(items: T[]): T[] {
  * who saw patients at the same clinic, shuffled, so the list alone doesn't give the answer away.
  */
 export async function doctorChoices(
-  record: { _id: Types.ObjectId; tenantIds?: Types.ObjectId[] },
+  record: { _id: string; tenantIds?: string[] },
   ticketTenantId?: string
 ): Promise<{ id: string; name: string }[]> {
-  await connectDB();
   const events = await recentVisitEvents(record._id, ticketTenantId);
   const actual = [...new Set(events.map((e) => e.providerId).filter(Boolean))] as string[];
   if (!actual.length) return [];
 
-  const tenantIds = ticketTenantId ? [new Types.ObjectId(ticketTenantId)] : record.tenantIds ?? [];
+  const tenantIds = ticketTenantId ? [ticketTenantId] : record.tenantIds ?? [];
   const since = new Date(Date.now() - 365 * 86_400_000);
-  const others = (await Visit.distinct('provider', { tenantId: { $in: tenantIds }, date: { $gte: since } }))
-    .map(String)
-    .filter((id) => !actual.includes(id));
+  const others = (await recentVisitProviders(tenantIds, since)).filter((id) => !actual.includes(id));
   const ids = [...actual, ...shuffle(others).slice(0, Math.max(0, MAX_DOCTORS - actual.length))];
 
-  const users = await User.find({ _id: { $in: ids.map((id) => new Types.ObjectId(id)) } })
-    .select('name')
-    .lean<{ _id: Types.ObjectId; name?: string }[]>();
-  return shuffle(users.filter((u) => u.name).map((u) => ({ id: String(u._id), name: u.name as string })));
+  const names = await userNames(ids);
+  return shuffle([...names].map(([id, name]) => ({ id, name })));
 }
 

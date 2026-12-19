@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest, NextResponse } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/app/lib/auth-helpers', () => ({
   isAdmin: (s: { role?: string }) => s.role === 'admin' || s.role === 'owner',
   refuseAccess: vi.fn(async () => NextResponse.json({ success: false }, { status: 403 })),
@@ -11,8 +10,12 @@ vi.mock('@/lib/api/tenant-session', async (orig) => ({
   ...(await orig<typeof import('@/lib/api/tenant-session')>()),
   requireTenantSession: vi.fn(),
 }));
-vi.mock('@/models/MedicalRepresentative', () => ({ default: { updateOne: vi.fn() } }));
-vi.mock('@/models/MedicalRepresentativeVisit', () => ({ default: { findOne: vi.fn(), findOneAndUpdate: vi.fn() } }));
+vi.mock('@/lib/data/rep-field', () => ({
+  addRepClinic: vi.fn(),
+  answerClinicRepVisit: vi.fn(),
+  clinicRepVisitState: vi.fn(),
+  getClinicRepVisit: vi.fn(),
+}));
 vi.mock('@/lib/rep-visits', () => ({
   CLINIC_HIDDEN_VISIT_FIELDS: '-notes',
   VISIT_REP_FIELDS: 'firstName',
@@ -23,10 +26,8 @@ vi.mock('@/lib/rep-visits', () => ({
   bumpRepMetrics: vi.fn(),
 }));
 
-import { Types } from 'mongoose';
 import { requireTenantSession } from '@/lib/api/tenant-session';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
+import { addRepClinic, answerClinicRepVisit, clinicRepVisitState, getClinicRepVisit } from '@/lib/data/rep-field';
 import { getClinicForReps, slotRemaining, notifyRepOfVisit, bumpRepMetrics } from '@/lib/rep-visits';
 import { PATCH } from '@/app/api/rep-visits/[id]/route';
 
@@ -38,19 +39,14 @@ const asRole = (role: string) =>
   vi.mocked(requireTenantSession).mockResolvedValue({
     session: { userId: '507f1f77bcf86cd7994390ff', role, tenantId: TENANT } as any,
     tenantId: TENANT,
-    tenantObjectId: new Types.ObjectId(TENANT),
   });
 
-/** findOne is used for the current status (select → lean) and the reply (select → populate → populate → lean). */
+/** The current status read, and the populated reply. */
 function current(visit: Record<string, unknown> | null) {
-  const chain: any = {};
-  chain.select = vi.fn(() => chain);
-  chain.populate = vi.fn(() => chain);
-  chain.lean = vi.fn().mockResolvedValue(visit);
-  vi.mocked(MedicalRepresentativeVisit.findOne).mockReturnValue(chain);
+  vi.mocked(clinicRepVisitState).mockResolvedValue(visit as any);
+  vi.mocked(getClinicRepVisit).mockResolvedValue(visit as any);
 }
-const updated = (visit: Record<string, unknown> | null) =>
-  vi.mocked(MedicalRepresentativeVisit.findOneAndUpdate).mockReturnValue({ lean: vi.fn().mockResolvedValue(visit) } as any);
+const updated = (visit: Record<string, unknown> | null) => vi.mocked(answerClinicRepVisit).mockResolvedValue(visit as any);
 
 const patch = (body: unknown) =>
   PATCH(new NextRequest(`http://x/api/rep-visits/${VISIT}`, { method: 'PATCH', body: JSON.stringify(body) }), {
@@ -72,10 +68,10 @@ describe('PATCH /api/rep-visits/[id]', () => {
     updated({ ...REQUESTED, status: 'scheduled' });
     const res = await patch({ action: 'approve', note: 'Front desk, 2nd floor' });
     expect(res.status).toBe(200);
-    const [filter, update] = vi.mocked(MedicalRepresentativeVisit.findOneAndUpdate).mock.calls[0] as any;
-    expect(filter.status).toBe('requested');
-    expect(update.$set).toMatchObject({ status: 'scheduled', clinicNote: 'Front desk, 2nd floor' });
-    expect(MedicalRepresentative.updateOne).toHaveBeenCalledWith({ _id: REP }, { $addToSet: { tenantIds: expect.any(Types.ObjectId) } });
+    const [clinicId, id, status, set, notCheckedIn] = vi.mocked(answerClinicRepVisit).mock.calls[0] as any;
+    expect([clinicId, id, status, notCheckedIn]).toEqual([TENANT, VISIT, 'requested', false]);
+    expect(set).toMatchObject({ status: 'scheduled', clinicNote: 'Front desk, 2nd floor', respondedBy: '507f1f77bcf86cd7994390ff' });
+    expect(addRepClinic).toHaveBeenCalledWith(REP, TENANT);
     expect(notifyRepOfVisit).toHaveBeenCalledWith(expect.objectContaining({ status: 'scheduled' }), 'approved', 'Front desk, 2nd floor');
   });
 
@@ -85,7 +81,7 @@ describe('PATCH /api/rep-visits/[id]', () => {
     const res = await patch({ action: 'approve' });
     expect(res.status).toBe(409);
     expect((await res.json()).code).toBe('SLOT_FULL');
-    expect(MedicalRepresentativeVisit.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(answerClinicRepVisit).not.toHaveBeenCalled();
 
     updated({ ...REQUESTED, status: 'scheduled' });
     expect((await patch({ action: 'approve', override: true })).status).toBe(200);
@@ -102,8 +98,8 @@ describe('PATCH /api/rep-visits/[id]', () => {
     current({ ...REQUESTED, status: 'scheduled' });
     updated({ ...REQUESTED, status: 'completed' });
     expect((await patch({ action: 'complete' })).status).toBe(200);
-    const [, update] = vi.mocked(MedicalRepresentativeVisit.findOneAndUpdate).mock.calls[0] as any;
-    expect(update.$set.checkedInAt).toBeInstanceOf(Date);
+    const [, , , set] = vi.mocked(answerClinicRepVisit).mock.calls[0] as any;
+    expect(set.checkedInAt).toBeInstanceOf(Date);
     expect(bumpRepMetrics).toHaveBeenCalledWith(REP, 'completed');
   });
 

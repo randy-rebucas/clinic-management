@@ -1,39 +1,34 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { Types } from 'mongoose';
+import { newId } from '@/lib/db/ids';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
 vi.mock('@/lib/settings', () => ({ getSettings: vi.fn(async () => ({ clinicName: 'Sunrise Clinic' })) }));
 vi.mock('@/lib/encryption', () => ({ encryptData: (v: string) => `enc:${v}`, decryptData: (v: string) => v.replace(/^enc:/, '') }));
 vi.mock('@/app/lib/dal', () => ({ deriveKey: (p: string) => Buffer.from(`test-key-${p}`) }));
 vi.mock('@/app/lib/auth-helpers', () => ({ isAdmin: (s: { role?: string }) => s.role === 'admin' }));
 vi.mock('@/lib/doctor-access', () => ({ myDoctorProfileId: vi.fn(async () => null) }));
-vi.mock('@/models/Doctor', () => ({ default: { exists: vi.fn(async () => true), find: vi.fn() } }));
-vi.mock('@/lib/invoice-payments', () => ({ recordInvoicePayments: vi.fn(async () => ({ ok: true, invoice: {} })) }));
+vi.mock('@/lib/data/doctors', () => ({ doctorExists: vi.fn(async () => true) }));
+vi.mock('@/lib/invoice-payments', () => ({ recordInvoicePayments: vi.fn(async () => ({ ok: true, invoice: {} })), announceInvoicePaid: vi.fn() }));
 
 const accounts: any[] = [];
-vi.mock('@/models/PaymentAccount', async () => {
-  const providers = await import('@/lib/payments/providers');
-  return {
-    ...providers,
-    default: {
-      find: vi.fn(() => ({ select: async () => accounts.filter((a) => a.enabled) })),
-      findOne: vi.fn(() => ({ select: async () => null })),
-    },
-  };
-});
+vi.mock('@/lib/data/payment-accounts', () => ({
+  payableAccounts: vi.fn(async () => accounts.filter((a) => a.enabled)),
+  listAccountRows: vi.fn(async () => []),
+  accountByWebhookToken: vi.fn(async () => null),
+}));
 
 const invoiceDoc: any = {};
-vi.mock('@/models/Invoice', () => ({
-  default: {
-    findOne: vi.fn(() => {
-      const q: any = { select: () => q, populate: () => q, lean: async () => ({ ...invoiceDoc }) };
-      return q;
-    }),
-    findOneAndUpdate: vi.fn(),
-    updateOne: vi.fn(),
-  },
+const paidRefs = new Set<string>();
+vi.mock('@/lib/data/invoices', () => ({
+  getPayInvoice: vi.fn(async () => ({ ...invoiceDoc })),
+  invoiceForCheckout: vi.fn(async () => ({ _id: invoiceDoc._id, invoiceNumber: invoiceDoc.invoiceNumber })),
+  paymentReferenceExists: vi.fn(async (_t: string, _i: string, ref: string) => paidRefs.has(ref)),
+  decidePaymentClaim: vi.fn(),
+  addPayLink: vi.fn(),
+  addPaymentClaim: vi.fn(),
+  markPaymentRefunded: vi.fn(),
+  invoiceDocs: vi.fn(async (rows: any[]) => rows),
 }));
 
 const retrieveCheckout = vi.fn();
@@ -44,11 +39,12 @@ vi.mock('@/lib/payments/registry', () => ({
 import { invoicePayOptions, toPublic, canManage } from '@/lib/payments/accounts';
 import { applyAccountEvent, createPayPageToken, decidePaymentClaim, readPayPageToken } from '@/lib/payments/invoice-pay';
 import { recordInvoicePayments } from '@/lib/invoice-payments';
-import Invoice from '@/models/Invoice';
+import { decidePaymentClaim as decideClaim } from '@/lib/data/invoices';
 
-const TENANT = new Types.ObjectId();
-const DOCTOR = new Types.ObjectId();
-const acct = (o: Partial<any>) => ({ _id: new Types.ObjectId(), tenantId: TENANT, enabled: true, isDefault: false, ownerType: 'clinic', provider: 'manual_qr', label: 'x', ...o });
+const oid = () => String(newId());
+const TENANT = oid();
+const DOCTOR = oid();
+const acct = (o: Partial<any>) => ({ _id: oid(), tenantId: TENANT, enabled: true, isDefault: false, ownerType: 'clinic', provider: 'manual_qr', label: 'x', ...o });
 
 describe('which account an invoice is paid into', () => {
   beforeEach(() => (accounts.length = 0));
@@ -85,17 +81,17 @@ describe('account views and permissions', () => {
     const { myDoctorProfileId } = await import('@/lib/doctor-access');
     vi.mocked(myDoctorProfileId).mockResolvedValue(String(DOCTOR));
     expect(await canManage({ role: 'doctor', userId: 'u' }, String(TENANT), 'doctor')).toEqual({ ok: true, doctorId: String(DOCTOR) });
-    expect(await canManage({ role: 'doctor', userId: 'u' }, String(TENANT), 'doctor', String(new Types.ObjectId()))).toMatchObject({ ok: false, status: 403 });
+    expect(await canManage({ role: 'doctor', userId: 'u' }, String(TENANT), 'doctor', String(newId()))).toMatchObject({ ok: false, status: 403 });
   });
 });
 
 describe('pay page links', () => {
   it('round-trip, and refuse a tampered or expired token', () => {
-    const inv = String(new Types.ObjectId());
+    const inv = String(newId());
     const { token } = createPayPageToken(String(TENANT), inv, null);
     expect(readPayPageToken(token)).toEqual({ tenantId: String(TENANT), invoiceId: inv, accountId: null });
     expect(readPayPageToken(token.slice(0, -2) + 'xx')).toBeNull();
-    const other = createPayPageToken(String(new Types.ObjectId()), inv, null).token;
+    const other = createPayPageToken(String(newId()), inv, null).token;
     expect(readPayPageToken(`${other.split('.')[0]}.${token.split('.')[1]}`)).toBeNull();
   });
 });
@@ -104,7 +100,8 @@ describe('a provider’s notice', () => {
   const account: any = { ...acct({ provider: 'paymongo', label: 'Clinic PayMongo' }), secretKeyEnc: 'enc:sk_test_1' };
   beforeEach(() => {
     vi.mocked(recordInvoicePayments).mockClear();
-    Object.assign(invoiceDoc, { _id: new Types.ObjectId(), invoiceNumber: 'INV-1', payments: [] });
+    paidRefs.clear();
+    Object.assign(invoiceDoc, { _id: oid(), invoiceNumber: 'INV-1' });
   });
 
   it('records the provider’s amount when everything matches', async () => {
@@ -114,24 +111,44 @@ describe('a provider’s notice', () => {
   });
 
   it('ignores a checkout made for another clinic, account or invoice', async () => {
-    retrieveCheckout.mockResolvedValue({ id: 'cs_1', paid: 500, paymentId: 'pay_1', metadata: { tenantId: String(new Types.ObjectId()), accountId: String(account._id), invoiceId: String(invoiceDoc._id) } });
+    retrieveCheckout.mockResolvedValue({ id: 'cs_1', paid: 500, paymentId: 'pay_1', metadata: { tenantId: String(newId()), accountId: String(account._id), invoiceId: String(invoiceDoc._id) } });
     expect(await applyAccountEvent(account, { kind: 'paid', checkoutId: 'cs_1' })).toEqual({ ok: true, detail: 'checkout details do not match' });
     expect(recordInvoicePayments).not.toHaveBeenCalled();
   });
 
   it('a repeated notice records nothing twice', async () => {
-    invoiceDoc.payments = [{ referenceNo: 'pay_1' }];
+    paidRefs.add('pay_1');
     retrieveCheckout.mockResolvedValue({ id: 'cs_1', paid: 500, paymentId: 'pay_1', metadata: { tenantId: String(TENANT), accountId: String(account._id), invoiceId: String(invoiceDoc._id) } });
     expect(await applyAccountEvent(account, { kind: 'paid', checkoutId: 'cs_1' })).toEqual({ ok: true, detail: 'already recorded' });
     expect(recordInvoicePayments).not.toHaveBeenCalled();
   });
 });
 
+describe('a notice that loses the race', () => {
+  it('answers "already recorded", not an error the provider would retry', async () => {
+    const account: any = { ...acct({ provider: 'paymongo' }), secretKeyEnc: 'enc:sk_test_1' };
+    Object.assign(invoiceDoc, { _id: oid(), invoiceNumber: 'INV-1' });
+    paidRefs.clear();
+    retrieveCheckout.mockResolvedValue({ id: 'cs_1', paid: 500, paymentId: 'pay_9', metadata: null });
+    vi.mocked(recordInvoicePayments).mockResolvedValueOnce({ ok: false, status: 409, error: 'x', alreadyRecorded: true });
+    expect(await applyAccountEvent(account, { kind: 'paid', checkoutId: 'cs_1' })).toEqual({ ok: true, detail: 'already recorded' });
+    vi.mocked(recordInvoicePayments).mockClear();
+  });
+});
+
 describe('patient claims', () => {
   it('a claim already decided is not recorded again', async () => {
-    vi.mocked(Invoice.findOneAndUpdate).mockReturnValue({ select: () => ({ lean: async () => null }) } as any);
-    const r = await decidePaymentClaim({ tenantId: String(TENANT), invoiceId: String(new Types.ObjectId()), claimId: String(new Types.ObjectId()), action: 'confirm', userId: String(new Types.ObjectId()) });
+    vi.mocked(decideClaim).mockResolvedValue({ ok: false, status: 409, error: 'This claim was already handled.' });
+    const r = await decidePaymentClaim({ tenantId: String(TENANT), invoiceId: String(newId()), claimId: String(newId()), action: 'confirm', userId: String(newId()) });
     expect(r).toMatchObject({ ok: false, status: 409 });
     expect(recordInvoicePayments).not.toHaveBeenCalled();
+  });
+
+  it('a confirmed claim that settles the invoice announces it paid', async () => {
+    const { announceInvoicePaid } = await import('@/lib/invoice-payments');
+    vi.mocked(decideClaim).mockResolvedValue({ ok: true, paid: { before: 'unpaid', row: { id: 'x', status: 'paid' } as any } });
+    const r = await decidePaymentClaim({ tenantId: TENANT, invoiceId: oid(), claimId: oid(), action: 'confirm', userId: oid() });
+    expect(r).toEqual({ ok: true });
+    expect(announceInvoicePaid).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import EmcrAccount from '@/models/EmcrAccount';
+import { isHexId } from '@/lib/db/ids';
+import { getFamilyRecord } from '@/lib/data/patient-family';
+import { removeEmcrDependents } from '@/lib/data/emcr-accounts';
 import logger from '@/lib/logger';
 import { createAuditLog } from '@/lib/audit';
 import { PATIENT_PROFILE_HEADER, patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
@@ -30,7 +29,7 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
 
   try {
     const { id } = await params;
-    if (!Types.ObjectId.isValid(id)) {
+    if (!isHexId(id)) {
       return NextResponse.json({ success: false, error: 'Family member not found.' }, { status: 404 });
     }
     // A guardian session is signed in on a managed record, not as a guardian on Patient.guardians.
@@ -40,12 +39,12 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
       return NextResponse.json({ success: false, error: 'Family member not found.' }, { status: 404 });
     }
 
-    const dependent = await Patient.findById(id).select('tenantIds').lean<{ tenantIds?: unknown[] } | null>();
+    const dependent = await getFamilyRecord(id);
     await createAuditLog({
       userId: session.patientId,
       userEmail: session.email,
       userRole: 'patient',
-      tenantId: dependent?.tenantIds?.[0] as string | undefined,
+      tenantId: dependent?.tenantIds[0],
       action: 'update',
       resource: 'patient',
       resourceId: id,
@@ -68,9 +67,8 @@ async function removeAccountDependent(
 ): Promise<boolean> {
   const account = await findAccountForSession(session);
   if (!account?.dependents?.length) return false;
-  const ids = [...new Set([dependentId, ...(await personRecordIds(dependentId)).map(String)])].map((v) => new Types.ObjectId(v));
-  await connectDB();
-  const result = await EmcrAccount.updateOne({ _id: account._id }, { $pull: { dependents: { patientId: { $in: ids } } } });
-  if (result.modifiedCount > 0) forgetAccountCache();
-  return result.modifiedCount > 0;
+  const ids = [dependentId, ...(await personRecordIds(dependentId)).map(String)];
+  const removed = await removeEmcrDependents(account._id, ids);
+  if (removed > 0) forgetAccountCache();
+  return removed > 0;
 }

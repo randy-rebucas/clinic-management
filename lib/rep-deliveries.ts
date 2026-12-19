@@ -1,6 +1,4 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import type { IRepDelivery } from '@/models/RepDelivery';
 import { notifyStaff } from '@/lib/notify';
 import { notifyRep } from '@/lib/rep-notify';
 
@@ -9,6 +7,19 @@ export const MAX_DELIVERY_LINES = 20;
 
 const CLINIC_AUDIENCE_ROLES = ['admin', 'owner'];
 
+/** What the notifications read of a delivery (a lean doc). */
+type DeliveryLike = {
+  _id: unknown;
+  userId?: unknown;
+  clinicId?: unknown;
+  clinicName?: string;
+  visitId?: unknown;
+  repName?: string;
+  repCompany?: string | null;
+  kind: string;
+  lines: { productName: string; strength?: string | null; quantity: number; unit: string }[];
+};
+
 type VisitForDelivery = { clinicId?: unknown; linkedClinicId?: unknown; status: string };
 
 /**
@@ -16,23 +27,23 @@ type VisitForDelivery = { clinicId?: unknown; linkedClinicId?: unknown; status: 
  * completed booking (not a request, decline, cancel or no-show), or an own log entry the rep
  * linked to a clinic, unless cancelled.
  */
-export function deliveryClinicOf(visit: VisitForDelivery): Types.ObjectId | null {
+export function deliveryClinicOf(visit: VisitForDelivery): string | null {
   if (visit.clinicId) {
-    return ['scheduled', 'completed'].includes(visit.status) ? new Types.ObjectId(String(visit.clinicId)) : null;
+    return ['scheduled', 'completed'].includes(visit.status) ? String(visit.clinicId).toLowerCase() : null;
   }
-  if (visit.linkedClinicId && visit.status !== 'cancelled') return new Types.ObjectId(String(visit.linkedClinicId));
+  if (visit.linkedClinicId && visit.status !== 'cancelled') return String(visit.linkedClinicId).toLowerCase();
   return null;
 }
 
 /** "3 lines" / "Amlodipine 5 mg × 20 boxes", for notifications. */
-function summary(d: Pick<IRepDelivery, 'lines'>): string {
+function summary(d: Pick<DeliveryLike, 'lines'>): string {
   if (d.lines.length !== 1) return `${d.lines.length} products`;
   const l = d.lines[0];
   return `${[l.productName, l.strength].filter(Boolean).join(' ')} × ${l.quantity} ${l.unit}`;
 }
 
 /** Tell the clinic's admins a rep recorded a delivery for them to confirm. */
-export async function notifyClinicOfDelivery(d: Pick<IRepDelivery, '_id' | 'clinicId' | 'repName' | 'repCompany' | 'kind' | 'lines'>) {
+export async function notifyClinicOfDelivery(d: Pick<DeliveryLike, '_id' | 'clinicId' | 'repName' | 'repCompany' | 'kind' | 'lines'>) {
   const who = d.repCompany ? `${d.repName} (${d.repCompany})` : d.repName;
   try {
     await notifyStaff({
@@ -53,7 +64,7 @@ export async function notifyClinicOfDelivery(d: Pick<IRepDelivery, '_id' | 'clin
 
 /** Tell the rep the clinic's answer (opens the visit): stored in their inbox, pushed unless they switched push off. */
 export async function notifyRepOfDelivery(
-  d: Pick<IRepDelivery, '_id' | 'userId' | 'clinicName' | 'visitId' | 'kind' | 'lines'>,
+  d: Pick<DeliveryLike, '_id' | 'userId' | 'clinicName' | 'visitId' | 'kind' | 'lines'>,
   event: 'received' | 'rejected',
   note?: string
 ) {

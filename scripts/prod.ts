@@ -14,7 +14,7 @@ import fs from 'fs';
 import path from 'path';
 import readline from 'readline';
 import { spawnSync } from 'child_process';
-import { describeMongoUri } from './dev-db/guard';
+import { describeMongoUri, describePgUrl } from './dev-db/guard';
 
 const ENV_FILE = path.resolve(process.cwd(), '.env.prod.local');
 
@@ -40,13 +40,16 @@ async function main() {
     process.exit(1);
   }
   const prod = dotenv.parse(fs.readFileSync(ENV_FILE));
-  if (!prod.MONGODB_URI) {
-    console.error('❌  .env.prod.local has no MONGODB_URI.');
+  // DATABASE_URL is the Postgres database; MONGODB_URI is only for the scripts that still read the
+  // old MongoDB database (the one-off pg-migrate copy and older fix scripts).
+  if (!prod.DATABASE_URL && !prod.MONGODB_URI) {
+    console.error('❌  .env.prod.local has no DATABASE_URL (or MONGODB_URI).');
     process.exit(1);
   }
 
   console.log('\n⚠️   PRODUCTION');
-  console.log(`    database: ${describeMongoUri(prod.MONGODB_URI)}`);
+  if (prod.DATABASE_URL) console.log(`    database: ${describePgUrl(prod.DATABASE_URL)}`);
+  if (prod.MONGODB_URI) console.log(`    mongodb:  ${describeMongoUri(prod.MONGODB_URI)}`);
   console.log(`    command:  pnpm run ${[script, ...rest].join(' ')}\n`);
   if (!yes && !(await confirm('Run it against production? [y/N] '))) {
     console.log(process.stdin.isTTY ? 'Cancelled.' : 'Cancelled (no terminal to confirm in; pass --yes to skip the question).');

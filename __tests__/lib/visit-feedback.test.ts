@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
-vi.mock('@/models/Survey', () => ({ default: { exists: vi.fn(), create: vi.fn() } }));
+vi.mock('@/lib/data/surveys', () => ({ surveyExists: vi.fn(), insertSurvey: vi.fn() }));
 
-import Survey from '@/models/Survey';
+import { insertSurvey, surveyExists } from '@/lib/data/surveys';
 import {
   FEEDBACK_WINDOW_MS,
   feedbackExpired,
@@ -14,7 +14,8 @@ import {
 describe('visit feedback', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(Survey.exists).mockResolvedValue(null as any);
+    vi.mocked(surveyExists).mockResolvedValue(false);
+    vi.mocked(insertSurvey).mockResolvedValue(true);
   });
 
   it('requires an overall rating of 1–5 and drops other out-of-range ratings', () => {
@@ -54,19 +55,19 @@ describe('visit feedback', () => {
   it('saves one response per visit', async () => {
     const visit = { _id: 'v1', tenantId: 't1', patient: 'p1' };
     expect(await submitVisitFeedback(visit, { overallRating: 5 }, { ipAddress: '1.2.3.4' })).toBe('created');
-    expect(Survey.create).toHaveBeenCalledWith(
+    expect(insertSurvey).toHaveBeenCalledWith(
       expect.objectContaining({ tenantId: 't1', visitId: 'v1', patientId: 'p1', overallRating: 5, ipAddress: '1.2.3.4' })
     );
 
-    vi.mocked(Survey.exists).mockResolvedValue({ _id: 's1' } as any);
+    vi.mocked(surveyExists).mockResolvedValue(true);
     expect(await submitVisitFeedback(visit, { overallRating: 5 })).toBe('duplicate');
-    expect(Survey.create).toHaveBeenCalledTimes(1);
+    expect(insertSurvey).toHaveBeenCalledTimes(1);
   });
 
   it('a racing duplicate caught by the unique index is a duplicate, other errors throw', async () => {
-    vi.mocked(Survey.create).mockRejectedValueOnce(Object.assign(new Error('dup'), { code: 11000 }));
+    vi.mocked(insertSurvey).mockResolvedValueOnce(false);
     expect(await submitVisitFeedback({ _id: 'v1' }, { overallRating: 2 })).toBe('duplicate');
-    vi.mocked(Survey.create).mockRejectedValueOnce(new Error('down'));
+    vi.mocked(insertSurvey).mockRejectedValueOnce(new Error('down'));
     await expect(submitVisitFeedback({ _id: 'v1' }, { overallRating: 2 })).rejects.toThrow('down');
   });
 });

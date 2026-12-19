@@ -1,19 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Doctor from '@/models/Doctor';
+import type { AvailabilityOverride, WeeklyScheduleEntry } from '@/lib/db/schema';
+import { getDoctorHours, updateDoctor } from '@/lib/data/doctors';
 import { getPermissionChecker, hasPermission, refuseAccess } from '@/app/lib/auth-helpers';
 import { myDoctorProfileId } from '@/lib/doctor-access';
 import { WEEKDAY_LONG, hoursProblems, toMin } from '@/lib/doctors';
-import {
-  requireTenantSession,
-  isTenantSessionError,
-  tenantFilter,
-  isValidId,
-  notFound,
-} from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
-import { scheduleEntrySchema, availabilityOverrideSchema, validationMessage } from '../../_lib/doctor-input';
+import { scheduleEntrySchema, availabilityOverrideSchema } from '../../_lib/doctor-input';
 import { doctorChanges, doctorLabel, logDoctorChange } from '../../_lib/doctor-audit';
 
 const scheduleUpdateSchema = z.object({
@@ -36,16 +30,13 @@ export async function GET(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Doctor');
     const searchParams = request.nextUrl.searchParams;
     const startDate = searchParams.get('startDate');
     const endDate = searchParams.get('endDate');
 
-    const doctor = await Doctor.findOne(tenantFilter(tenantId, { _id: id }))
-      .select('schedule availabilityOverrides status')
-      .lean() as any;
+    const doctor = await getDoctorHours(tenantId, id);
 
     if (!doctor) {
       return notFound('Doctor');
@@ -61,7 +52,7 @@ export async function GET(
       const end = new Date(endDate);
 
       scheduleData.availabilityOverrides = (doctor.availabilityOverrides || []).filter(
-        (override: any) => {
+        (override) => {
           const overrideDate = new Date(override.date);
           return overrideDate >= start && overrideDate <= end;
         }
@@ -87,7 +78,6 @@ export async function PUT(
   const { session, tenantId } = ctx;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Doctor');
 
@@ -120,28 +110,27 @@ export async function PUT(
       return NextResponse.json({ success: false, error: 'Changed hours must end after they start.' }, { status: 400 });
     }
 
-    const update: Record<string, unknown> = {};
+    const update: { schedule?: WeeklyScheduleEntry[]; availabilityOverrides?: AvailabilityOverride[] } = {};
     if (parsed.data.schedule !== undefined) update.schedule = parsed.data.schedule;
     if (parsed.data.availabilityOverrides !== undefined) update.availabilityOverrides = parsed.data.availabilityOverrides;
 
-    const before = await Doctor.findOne(tenantFilter(tenantId, { _id: id }))
-      .select('title firstName lastName schedule availabilityOverrides')
-      .lean<Record<string, any> | null>();
+    const before = await getDoctorHours(tenantId, id);
     if (!before) {
       return notFound('Doctor');
     }
 
-    const doctor = await Doctor.findOneAndUpdate(
-      tenantFilter(tenantId, { _id: id }),
-      { $set: update },
-      { new: true, runValidators: true }
-    ).select('schedule availabilityOverrides status');
-
-    if (!doctor) {
+    const updated = await updateDoctor(tenantId, id, update);
+    if (!updated) {
       return notFound('Doctor');
     }
+    const doctor = {
+      _id: updated._id,
+      schedule: updated.schedule,
+      availabilityOverrides: updated.availabilityOverrides,
+      status: updated.status,
+    };
 
-    const after = doctor.toObject() as Record<string, any>;
+    const after: Record<string, any> = doctor;
     const changes = await doctorChanges(before, Object.fromEntries(Object.keys(update).map((k) => [k, after[k]])));
     if (changes.length) {
       const what = changes.map((c) => (c.field === 'weeklyHours' ? 'weekly hours' : 'time off')).join(' and ');
@@ -156,12 +145,6 @@ export async function PUT(
     return NextResponse.json({ success: true, data: doctor });
   } catch (error: any) {
     console.error('Error updating doctor schedule:', error);
-    if (error.name === 'ValidationError') {
-      return NextResponse.json(
-        { success: false, error: validationMessage(error) },
-        { status: 400 }
-      );
-    }
     return NextResponse.json(
       { success: false, error: 'Failed to update doctor schedule' },
       { status: 500 }

@@ -1,13 +1,21 @@
 import 'server-only';
 import { after } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import ClinicSponsorship from '@/models/ClinicSponsorship';
-import Counter from '@/models/Counter';
-import PlatformInvoice, { type IPlatformInvoice, type PlatformInvoiceBuyer } from '@/models/PlatformInvoice';
-import { nextSequence } from '@/lib/counters';
+import type { PlatformInvoiceBuyer } from '@/lib/domain/PlatformInvoice';
+import {
+  cancelInvoiceByOrder,
+  claimInvoiceForIssue,
+  ensureInvoicePlaceholder,
+  holdInvoice,
+  invoiceByOrder,
+  issueWithNextSerial,
+  markInvoiceEmailed,
+  paymentForInvoice,
+  paymentsWithoutInvoice,
+  releaseInvoiceLock,
+  waitingInvoiceOrders,
+  type PlatformInvoiceDoc,
+} from '@/lib/data/platform-invoices';
+import { sponsorshipBuyer } from '@/lib/data/sponsorships';
 import { formatSerial } from '@/lib/bir';
 import { getBillingIssuer, platformSerialKey } from '@/lib/platform-config';
 import type { BillingIssuer } from '@/lib/platform-config-schema';
@@ -27,31 +35,15 @@ import { termLabel } from '@/lib/sponsorship-pricing';
 
 const LOCK_MS = 30_000;
 
-type TenantRow = {
-  _id: Types.ObjectId;
-  name?: string;
-  displayName?: string;
-  email?: string;
-  address?: { street?: string; city?: string; state?: string; zipCode?: string; country?: string };
-  billingProfile?: Partial<PlatformInvoiceBuyer>;
-  subscription?: {
-    expiresAt?: Date;
-    paymentHistory?: {
-      orderId: string;
-      transactionId?: string;
-      amount: number;
-      currency?: string;
-      plan: string;
-      billingCycle?: 'monthly' | 'yearly';
-      months?: number;
-      sponsorshipId?: Types.ObjectId;
-      status?: string;
-      paidAt?: Date;
-    }[];
-  };
+type BuyerSource = {
+  name?: string | null;
+  displayName?: string | null;
+  email?: string | null;
+  address?: { street?: string; city?: string; state?: string; zipCode?: string; country?: string } | null;
+  billingProfile?: Partial<PlatformInvoiceBuyer> | null;
 };
 
-function buyerOf(t: TenantRow): PlatformInvoiceBuyer {
+function buyerOf(t: BuyerSource): PlatformInvoiceBuyer {
   const p = t.billingProfile ?? {};
   const a = t.address ?? {};
   return {
@@ -62,16 +54,6 @@ function buyerOf(t: TenantRow): PlatformInvoiceBuyer {
   };
 }
 
-/** A rep who sponsored a clinic is the buyer of that payment, not the clinic. */
-async function sponsorBuyer(sponsorshipId: Types.ObjectId): Promise<PlatformInvoiceBuyer | null> {
-  const sponsorship = await ClinicSponsorship.findById(sponsorshipId).select('repId').lean<{ repId: Types.ObjectId } | null>();
-  if (!sponsorship) return null;
-  const rep = await MedicalRepresentative.findById(sponsorship.repId).select('firstName lastName company email').lean<any>();
-  if (!rep) return null;
-  const name = `${rep.firstName} ${rep.lastName}`.trim();
-  return { registeredName: rep.company ? `${rep.company} (${name})` : name, tin: '', address: '', email: rep.email || '' };
-}
-
 /** VAT inside a VAT-inclusive amount, for a VAT-registered issuer; none otherwise. */
 export function vatSplit(amount: number, issuer: Pick<BillingIssuer, 'vatRegime' | 'vatRate'>): { vatableSales: number; vatAmount: number } {
   if (issuer.vatRegime !== 'vat' || issuer.vatRate <= 0) return { vatableSales: 0, vatAmount: 0 };
@@ -80,7 +62,7 @@ export function vatSplit(amount: number, issuer: Pick<BillingIssuer, 'vatRegime'
 }
 
 export type IssueOutcome =
-  | { status: 'issued'; invoice: IPlatformInvoice; fresh: boolean }
+  | { status: 'issued'; invoice: PlatformInvoiceDoc; fresh: boolean }
   | { status: 'held'; reason: string }
   | { status: 'cancelled' | 'busy' | 'not-found' };
 
@@ -89,34 +71,25 @@ export type IssueOutcome =
  * from several places at once: it returns the existing invoice, or waits it out as `busy`.
  */
 export async function issueSubscriptionInvoice(orderId: string): Promise<IssueOutcome> {
-  await connectDB();
-  const tenant = await Tenant.findOne({ 'subscription.paymentHistory.orderId': orderId })
-    .select('name displayName email address billingProfile subscription.expiresAt subscription.paymentHistory')
-    .lean<TenantRow | null>();
-  const payment = tenant?.subscription?.paymentHistory?.find((p) => p.orderId === orderId);
-  if (!tenant || !payment) return { status: 'not-found' };
+  const found = await paymentForInvoice(orderId);
+  if (!found) return { status: 'not-found' };
+  const { payment } = found;
 
   // The placeholder: one per order, whatever happens next.
-  const placeholder = await PlatformInvoice.findOneAndUpdate(
-    { orderId },
-    {
-      $setOnInsert: {
-        orderId,
-        tenantId: tenant._id,
-        transactionId: payment.transactionId,
-        plan: payment.plan,
-        billingCycle: payment.billingCycle === 'yearly' ? 'yearly' : 'monthly',
-        ...(payment.months ? { months: payment.months } : {}),
-        ...(payment.sponsorshipId ? { sponsoredClinic: tenant.displayName || tenant.name || 'Clinic' } : {}),
-        paidThrough: tenant.subscription?.expiresAt,
-        paidAt: payment.paidAt ?? new Date(),
-        amount: payment.amount,
-        currency: payment.currency || 'PHP',
-        status: (payment.status ?? 'completed') === 'completed' ? 'pending' : 'cancelled',
-      },
-    },
-    { upsert: true, new: true }
-  );
+  const placeholder = await ensureInvoicePlaceholder({
+    orderId,
+    tenantId: found.tenantId,
+    transactionId: payment.transactionId,
+    plan: payment.plan,
+    billingCycle: payment.billingCycle === 'yearly' ? 'yearly' : 'monthly',
+    months: payment.months ?? null,
+    sponsoredClinic: payment.sponsorshipId ? found.displayName || found.name || 'Clinic' : null,
+    paidThrough: found.expiresAt,
+    paidAt: payment.paidAt ?? new Date(),
+    amount: payment.amount,
+    currency: payment.currency || 'PHP',
+    status: payment.status === 'completed' ? 'pending' : 'cancelled',
+  });
   if (placeholder.status === 'issued') return { status: 'issued', invoice: placeholder, fresh: false };
   if (placeholder.status === 'cancelled') return { status: 'cancelled' };
 
@@ -124,59 +97,36 @@ export async function issueSubscriptionInvoice(orderId: string): Promise<IssueOu
   if (!issuer) return hold(orderId, 'The BIR issuer details aren’t entered in Platform → Configuration yet.');
 
   const now = new Date();
-  const claimed = await PlatformInvoice.findOneAndUpdate(
-    {
-      orderId,
-      status: { $in: ['pending', 'held'] },
-      serialNo: { $exists: false },
-      $or: [{ lockAt: { $exists: false } }, { lockAt: { $lt: new Date(now.getTime() - LOCK_MS) } }],
-    },
-    { $set: { lockAt: now } },
-    { new: true }
-  );
+  const claimed = await claimInvoiceForIssue(orderId, now, LOCK_MS);
   if (!claimed) {
-    const again = await PlatformInvoice.findOne({ orderId });
+    const again = await invoiceByOrder(orderId);
     if (again?.status === 'issued') return { status: 'issued', invoice: again, fresh: false };
     return { status: 'busy' };
   }
 
   try {
-    const key = platformSerialKey(issuer.serialPrefix);
-    // A newly registered range starts where BIR says, even if the counter is behind it.
-    await Counter.updateOne({ tenantId: null, key }, { $max: { seq: issuer.serialStart - 1 } }, { upsert: true });
-    const seq = await nextSequence(null, key);
-    if (seq > issuer.serialEnd) {
-      // Hand the number back so the next registered range starts exactly where BIR says.
-      await Counter.updateOne({ tenantId: null, key, seq }, { $inc: { seq: -1 } });
-      await PlatformInvoice.updateOne({ orderId }, { $unset: { lockAt: 1 } });
+    const buyer = (payment.sponsorshipId && (await sponsorshipBuyer(payment.sponsorshipId))) || buyerOf(found);
+    const issued = await issueWithNextSerial(
+      orderId,
+      platformSerialKey(issuer.serialPrefix),
+      { start: issuer.serialStart, end: issuer.serialEnd },
+      (seq) => ({ serialNo: formatSerial(issuer.serialPrefix, seq), seller: issuer, buyer, ...vatSplit(claimed.amount, issuer) }),
+      now
+    );
+    if (issued === 'range-used-up') {
       return hold(orderId, `The serial range ends at ${formatSerial(issuer.serialPrefix, issuer.serialEnd)} and is used up. Enter the new range in Platform → Configuration.`);
     }
-    const issued = await PlatformInvoice.findOneAndUpdate(
-      { orderId },
-      {
-        $set: {
-          serialNo: formatSerial(issuer.serialPrefix, seq),
-          status: 'issued',
-          issuedAt: now,
-          seller: issuer,
-          buyer: (payment.sponsorshipId && (await sponsorBuyer(payment.sponsorshipId))) || buyerOf(tenant),
-          ...vatSplit(claimed.amount, issuer),
-        },
-        $unset: { lockAt: 1, heldReason: 1 },
-      },
-      { new: true }
-    );
     if (!issued) return { status: 'not-found' };
     await emailInvoice(issued).catch((error) => console.error(`Platform invoice ${issued.serialNo}: email failed`, error));
     return { status: 'issued', invoice: issued, fresh: true };
   } catch (error) {
-    await PlatformInvoice.updateOne({ orderId }, { $unset: { lockAt: 1 } }).catch(() => {});
+    await releaseInvoiceLock(orderId).catch(() => {});
     throw error;
   }
 }
 
 async function hold(orderId: string, reason: string): Promise<IssueOutcome> {
-  await PlatformInvoice.updateOne({ orderId, status: { $in: ['pending', 'held'] } }, { $set: { status: 'held', heldReason: reason } });
+  await holdInvoice(orderId, reason);
   return { status: 'held', reason };
 }
 
@@ -209,20 +159,11 @@ export function scheduleHeldInvoices(): void {
  * one (a crash between activation and issue). Bounded per run; the cron calls it daily.
  */
 export async function issueHeldInvoices(limit = 50): Promise<{ issued: number; held: number }> {
-  await connectDB();
-  const waiting = await PlatformInvoice.find({ status: { $in: ['pending', 'held'] } }).select('orderId').limit(limit).lean<{ orderId: string }[]>();
-  const missing = await Tenant.aggregate<{ orderId: string }>([
-    { $match: { 'subscription.paymentHistory.status': 'completed' } },
-    { $unwind: '$subscription.paymentHistory' },
-    { $match: { 'subscription.paymentHistory.status': 'completed', 'subscription.paymentHistory.paidAt': { $gte: new Date(Date.now() - 400 * 86_400_000) } } },
-    { $lookup: { from: PlatformInvoice.collection.collectionName, localField: 'subscription.paymentHistory.orderId', foreignField: 'orderId', as: 'inv' } },
-    { $match: { inv: { $size: 0 } } },
-    { $project: { _id: 0, orderId: '$subscription.paymentHistory.orderId' } },
-    { $limit: limit },
-  ]);
+  const waiting = await waitingInvoiceOrders(limit);
+  const missing = await paymentsWithoutInvoice(new Date(Date.now() - 400 * 86_400_000), limit);
   let issued = 0;
   let held = 0;
-  for (const { orderId } of [...waiting, ...missing]) {
+  for (const orderId of [...waiting, ...missing]) {
     const r = await issueSubscriptionInvoice(orderId).catch(() => null);
     if (r?.status === 'issued' && r.fresh) issued++;
     else if (r?.status === 'held') held++;
@@ -235,23 +176,19 @@ export async function issueHeldInvoices(limit = 50): Promise<{ issued: number; h
  * serial. An invoice not issued yet is cancelled before it takes one.
  */
 export async function cancelSubscriptionInvoice(orderId: string, reason: string): Promise<void> {
-  await connectDB();
-  await PlatformInvoice.updateOne(
-    { orderId, status: { $ne: 'cancelled' } },
-    { $set: { status: 'cancelled', cancelledAt: new Date(), cancelledReason: reason }, $unset: { lockAt: 1 } }
-  );
+  await cancelInvoiceByOrder(orderId, reason);
 }
 
-export function renderPlatformInvoice(invoice: IPlatformInvoice | Record<string, any>): string {
+export function renderPlatformInvoice(invoice: PlatformInvoiceDoc | Record<string, any>): string {
   return platformInvoiceHTML({ invoice: invoice as any, timezone: 'Asia/Manila' });
 }
 
 /** Email the invoice to the clinic's billing address, as a PDF when one can be made. */
-export async function emailInvoice(invoice: IPlatformInvoice): Promise<boolean> {
+export async function emailInvoice(invoice: PlatformInvoiceDoc): Promise<boolean> {
   const to = invoice.buyer?.email;
   if (!to || invoice.status !== 'issued') return false;
   const html = renderPlatformInvoice(invoice);
-  const filename = pdfFilename('Sales-Invoice', invoice.serialNo);
+  const filename = pdfFilename('Sales-Invoice', invoice.serialNo ?? '');
   let attachments: { filename: string; content: Buffer; contentType: string }[] | undefined;
   try {
     attachments = [{ filename, content: Buffer.from(await htmlToPdf(html)), contentType: 'application/pdf' }];
@@ -272,6 +209,6 @@ export async function emailInvoice(invoice: IPlatformInvoice): Promise<boolean> 
 <p>${attachments ? 'It is attached to this email.' : ''}${sponsored ? '' : ' You can also download it any time from Admin → Subscription → Payments.'}</p>`,
     attachments,
   });
-  if (result.success) await PlatformInvoice.updateOne({ _id: invoice._id }, { $set: { emailedAt: new Date() } });
+  if (result.success) await markInvoiceEmailed(invoice._id);
   return result.success;
 }

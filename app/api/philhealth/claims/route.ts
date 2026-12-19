@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getSettings } from '@/lib/settings';
 import { isSettledStatus, philhealthSettingsOf } from '@/lib/philhealth';
-import { listOpenClaims, listSettledClaims } from '@/lib/philhealth-claims';
+import { listOpenClaims, listSettledClaims } from '@/lib/data/philhealth-claims';
 
 /**
  * GET: PhilHealth claims on the clinic's bills (refunded bills left out). Billing staff
@@ -22,7 +21,6 @@ export async function GET(request: NextRequest) {
   const sp = request.nextUrl.searchParams;
 
   try {
-    await connectDB();
     const { filingDays } = philhealthSettingsOf((await getSettings(ctx.tenantId)).philhealthSettings);
     if (sp.get('view') === 'done') {
       const page = Math.max(1, Math.floor(Number(sp.get('page')) || 1));

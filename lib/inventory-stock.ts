@@ -1,7 +1,5 @@
-import { Types } from 'mongoose';
-import InventoryItem from '@/models/Inventory';
 import type { AdjustReason } from '@/lib/inventory';
-import { recordMovement, type MovementInput } from '@/lib/inventory-movements';
+import { itemColumns, itemDoc, writeStockChange, type InventoryDoc, type MovementInput } from '@/lib/data/inventory';
 
 /** What an item looks like before the change: its stock and expiry. */
 export type StockCurrent = { quantity: number; expiryDate?: Date | null };
@@ -27,7 +25,7 @@ export type StockChangeInput = {
   ledger?: { unitCost?: number; supplier?: string };
 };
 
-type PlannedLine = Omit<MovementInput, 'quantityAfter' | 'tenantId' | 'item'> & { quantityAfter?: number };
+type PlannedLine = Omit<MovementInput, 'quantityAfter' | 'tenantId' | 'itemId'> & { quantityAfter?: number };
 
 /**
  * The write for one stock change, without touching the database: the guard to add to the filter,
@@ -102,38 +100,36 @@ export function planStockChange(current: StockCurrent, input: StockChangeInput, 
 }
 
 export type StockChangeResult =
-  | { ok: true; item: any; restocking: boolean; discarding: boolean }
+  | { ok: true; item: InventoryDoc; restocking: boolean; discarding: boolean }
   /** not-found: no such item for this clinic; short: not that much in stock; changed: stock moved meanwhile. */
   | { ok: false; reason: 'not-found' | 'short' | 'changed' };
 
-/** Apply a planned stock change to one item and write its ledger lines. */
+/** Apply a planned stock change to one item and write its ledger lines, in one transaction. */
 export async function applyStockChange(opts: {
-  /** The item's tenant-scoped filter, e.g. tenantFilter(tenantId, { _id }). */
-  filter: Record<string, unknown>;
-  tenantId: Types.ObjectId;
+  tenantId: string;
+  itemId: string;
   current: StockCurrent;
   input: StockChangeInput;
   performedBy: string;
 }): Promise<StockChangeResult> {
-  const { filter, tenantId, current, input, performedBy } = opts;
+  const { tenantId, itemId, current, input, performedBy } = opts;
   const plan = planStockChange(current, input, { now: new Date(), performedBy });
+  const inc = (plan.update.$inc as { quantity?: number } | undefined)?.quantity;
 
-  const item = await InventoryItem.findOneAndUpdate({ ...filter, ...plan.guard }, plan.update, { new: true, runValidators: true });
-  if (!item) {
-    const exists = await InventoryItem.exists(filter);
-    if (!exists) return { ok: false, reason: 'not-found' };
+  const result = await writeStockChange(
+    tenantId,
+    itemId,
+    {
+      guard: plan.guard as { quantity?: number | { $gte: number } },
+      set: itemColumns(plan.update.$set as Record<string, unknown> | undefined, plan.update.$unset as Record<string, unknown> | undefined),
+      inc,
+      lines: plan.lines,
+    },
+    performedBy
+  );
+  if (!result.ok) {
+    if (result.reason === 'not-found') return { ok: false, reason: 'not-found' };
     return { ok: false, reason: input.delta !== undefined && input.delta < 0 ? 'short' : 'changed' };
   }
-
-  // Write the ledger: the last line ends at the saved stock, earlier ones at their own point.
-  for (let i = 0; i < plan.lines.length; i++) {
-    await recordMovement({
-      tenantId,
-      item: item._id,
-      ...plan.lines[i],
-      quantityAfter: i === plan.lines.length - 1 ? item.quantity : (plan.lines[i].quantityAfter ?? item.quantity),
-      performedBy,
-    });
-  }
-  return { ok: true, item, restocking: plan.restocking, discarding: plan.discarding };
+  return { ok: true, item: itemDoc(result.row), restocking: plan.restocking, discarding: plan.discarding };
 }

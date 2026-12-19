@@ -18,35 +18,23 @@ vi.mock('@/app/lib/auth-helpers', () => ({
   requirePermission: vi.fn().mockResolvedValue(null),
 }));
 
-vi.mock('@/lib/mongodb', () => ({
-  default: vi.fn(),
+
+vi.mock('@/lib/data/appointments', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/data/appointments')>()),
+  createAppointment: vi.fn(),
+  patientAtClinic: vi.fn(),
+  populateAppointments: vi.fn(async (_t: string, rows: any[]) => rows.map((r) => ({ _id: r.id, patient: { _id: r.patientId }, doctor: { _id: r.doctorId } }))),
 }));
 
-vi.mock('@/models/Appointment', () => {
-  const chain = { sort: vi.fn(), exec: vi.fn().mockResolvedValue(null) };
-  chain.sort.mockReturnValue(chain);
-  return {
-    default: {
-      findOne: vi.fn().mockReturnValue(chain),
-      find: vi.fn().mockReturnValue({ sort: vi.fn().mockResolvedValue([]) }),
-      create: vi.fn(),
-    },
-  };
-});
-
-vi.mock('@/models/Doctor', () => ({
-  default: {
-    findOne: vi.fn(),
-  },
+vi.mock('@/lib/data/doctors', () => ({
+  doctorExists: vi.fn(),
 }));
 
-vi.mock('@/models/Patient', () => ({
-  default: {
-    findOne: vi.fn(),
-  },
+vi.mock('@/lib/webhook-model-hooks', () => ({
+  appointmentCreatedWebhook: vi.fn(),
+  appointmentStatusWebhook: vi.fn(),
 }));
 
-const leanChain = (value: unknown) => ({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(value) }) });
 
 vi.mock('@/lib/clinic-timezone', () => ({
   getTenantTimezone: vi.fn().mockResolvedValue('Asia/Manila'),
@@ -61,10 +49,6 @@ vi.mock('@/lib/appointment-booking', async (importOriginal) => ({
 
 vi.mock('@/lib/subscription-limits', () => ({
   checkSubscriptionLimit: vi.fn().mockResolvedValue({ allowed: true }),
-}));
-
-vi.mock('@/models', () => ({
-  registerAllModels: vi.fn(),
 }));
 
 vi.mock('server-only', () => ({}));
@@ -106,9 +90,8 @@ describe('Appointments API', () => {
 
     it('should create appointment successfully', async () => {
       const { verifySession } = await import('@/app/lib/dal');
-      const Appointment = (await import('@/models/Appointment')).default;
-      const Doctor = (await import('@/models/Doctor')).default;
-      const Patient = (await import('@/models/Patient')).default;
+      const { createAppointment, patientAtClinic } = await import('@/lib/data/appointments');
+      const { doctorExists } = await import('@/lib/data/doctors');
 
       vi.mocked(verifySession).mockResolvedValue({
         userId: VALID_PATIENT_ID,
@@ -117,17 +100,15 @@ describe('Appointments API', () => {
         tenantId: VALID_TENANT_ID,
       } as any);
 
-      vi.mocked(Doctor.findOne).mockReturnValue(leanChain({ _id: VALID_DOCTOR_ID }) as any);
-      vi.mocked(Patient.findOne).mockReturnValue(leanChain({ _id: VALID_PATIENT_ID }) as any);
-
-      const mockAppointment = {
-        _id: VALID_APPT_ID,
-        patient: VALID_PATIENT_ID,
-        doctor: VALID_DOCTOR_ID,
-        populate: vi.fn().mockResolvedValue(undefined),
-      };
-
-      vi.mocked(Appointment.create).mockResolvedValue(mockAppointment as any);
+      vi.mocked(doctorExists).mockResolvedValue(true);
+      vi.mocked(patientAtClinic).mockResolvedValue(true);
+      vi.mocked(createAppointment).mockResolvedValue({
+        id: VALID_APPT_ID,
+        tenantId: VALID_TENANT_ID,
+        patientId: VALID_PATIENT_ID,
+        doctorId: VALID_DOCTOR_ID,
+        status: 'scheduled',
+      } as any);
 
       const request = new NextRequest('http://localhost:3000/api/appointments', {
         method: 'POST',
@@ -146,19 +127,20 @@ describe('Appointments API', () => {
 
       expect(response.status).toBe(201);
       expect(data.success).toBe(true);
-      expect(Appointment.create).toHaveBeenCalled();
-      const created = vi.mocked(Appointment.create).mock.calls[0][0] as any;
-      expect(String(created.tenantId)).toBe(VALID_TENANT_ID);
+      expect(createAppointment).toHaveBeenCalled();
+      // The session's clinic, never the tenantId in the body.
+      const [tenantArg, created] = vi.mocked(createAppointment).mock.calls[0] as any;
+      expect(tenantArg).toBe(VALID_TENANT_ID);
       expect(created.appointmentCode).toBe('APT-000001');
-      const patientFilter = vi.mocked(Patient.findOne).mock.calls[0][0] as any;
-      expect(String(patientFilter.tenantIds)).toBe(VALID_TENANT_ID);
+      expect(vi.mocked(patientAtClinic).mock.calls[0][0]).toBe(VALID_TENANT_ID);
+      const { appointmentCreatedWebhook } = await import('@/lib/webhook-model-hooks');
+      expect(appointmentCreatedWebhook).toHaveBeenCalled();
     });
 
     it('should trigger insurance verification if enabled', async () => {
       const { verifySession } = await import('@/app/lib/dal');
-      const Appointment = (await import('@/models/Appointment')).default;
-      const Doctor = (await import('@/models/Doctor')).default;
-      const Patient = (await import('@/models/Patient')).default;
+      const { createAppointment, patientAtClinic } = await import('@/lib/data/appointments');
+      const { doctorExists } = await import('@/lib/data/doctors');
       const { autoVerifyInsuranceForAppointment } = await import('@/lib/automations/insurance-verification');
 
       vi.mocked(verifySession).mockResolvedValue({
@@ -168,17 +150,15 @@ describe('Appointments API', () => {
         tenantId: VALID_TENANT_ID,
       } as any);
 
-      vi.mocked(Doctor.findOne).mockReturnValue(leanChain({ _id: VALID_DOCTOR_ID }) as any);
-      vi.mocked(Patient.findOne).mockReturnValue(leanChain({ _id: VALID_PATIENT_ID }) as any);
-
-      const mockAppointment = {
-        _id: VALID_APPT_ID,
-        patient: VALID_PATIENT_ID,
-        doctor: VALID_DOCTOR_ID,
-        populate: vi.fn().mockResolvedValue(undefined),
-      };
-
-      vi.mocked(Appointment.create).mockResolvedValue(mockAppointment as any);
+      vi.mocked(doctorExists).mockResolvedValue(true);
+      vi.mocked(patientAtClinic).mockResolvedValue(true);
+      vi.mocked(createAppointment).mockResolvedValue({
+        id: VALID_APPT_ID,
+        tenantId: VALID_TENANT_ID,
+        patientId: VALID_PATIENT_ID,
+        doctorId: VALID_DOCTOR_ID,
+        status: 'scheduled',
+      } as any);
 
       const request = new NextRequest('http://localhost:3000/api/appointments', {
         method: 'POST',

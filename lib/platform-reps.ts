@@ -1,14 +1,6 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import RepTeam from '@/models/RepTeam';
-import Tenant from '@/models/Tenant';
-import User from '@/models/User';
-import ClinicSponsorship from '@/models/ClinicSponsorship';
-import RepReferralCode from '@/models/RepReferralCode';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
-import { escapeRegex } from '@/lib/api/validate';
+import { isHexId } from '@/lib/db/ids';
+import { getRepRow, platformRepExtras, platformRepFigures, platformRepPage } from '@/lib/data/reps';
 import { getPlatformFees } from '@/lib/platform-config';
 
 /** Loaders for the platform console's Medical reps pages. Every value returned is plain JSON. */
@@ -22,15 +14,7 @@ export const REP_STATE_LABEL: Record<RepState, string> = {
   'on-leave': 'On leave',
 };
 
-/** Mongo filter for each state. "Awaiting" = registered but the activation fee isn't paid yet. */
-const STATE_FILTER: Record<RepState, Record<string, unknown>> = {
-  active: { isActivated: true, status: 'active' },
-  awaiting: { isActivated: { $ne: true } },
-  inactive: { isActivated: true, status: 'inactive' },
-  'on-leave': { isActivated: true, status: 'on-leave' },
-};
-
-function stateOf(r: { isActivated?: boolean; status?: string }): RepState {
+function stateOf(r: { isActivated?: boolean | null; status?: string | null }): RepState {
   if (!r.isActivated) return 'awaiting';
   return r.status === 'inactive' ? 'inactive' : r.status === 'on-leave' ? 'on-leave' : 'active';
 }
@@ -48,7 +32,7 @@ function lastMonths(now: Date, n: number): { keys: string[]; from: Date } {
   }
   return { keys, from: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (n - 1), 1)) };
 }
-const nameOf = (r: { firstName?: string; lastName?: string; title?: string }) => `${r.firstName ?? ''} ${r.lastName ?? ''}`.trim() || '—';
+const nameOf = (r: { firstName?: string | null; lastName?: string | null }) => `${r.firstName ?? ''} ${r.lastName ?? ''}`.trim() || '—';
 
 /** How the rep may book clinic visits: free for everyone, their own plan, their team's, or none. */
 export type BookingPlan =
@@ -58,16 +42,16 @@ export type BookingPlan =
   | { kind: 'none'; endedOn: string | null };
 
 function bookingPlan(
-  r: { subscription?: { expiresAt?: Date }; teamId?: Types.ObjectId },
-  team: { name: string; subscription?: { expiresAt?: Date; seats?: number } } | undefined,
+  r: { subscriptionExpiresAt: Date | null },
+  team: { name: string; seats: number | null; expiresAt: Date | null } | null | undefined,
   free: boolean,
   now: Date
 ): BookingPlan {
   if (free) return { kind: 'free' };
-  const own = r.subscription?.expiresAt;
+  const own = r.subscriptionExpiresAt;
   if (own && new Date(own) > now) return { kind: 'own', until: iso(own)! };
-  const teamEnds = team?.subscription?.expiresAt;
-  if (team && teamEnds && new Date(teamEnds) > now && (team.subscription?.seats ?? 0) > 0) {
+  const teamEnds = team?.expiresAt;
+  if (team && teamEnds && new Date(teamEnds) > now && (team.seats ?? 0) > 0) {
     return { kind: 'team', team: team.name, until: iso(teamEnds)! };
   }
   return { kind: 'none', endedOn: iso(own) };
@@ -101,108 +85,44 @@ export interface PlatformRepList {
 
 export type RepSort = 'newest' | 'oldest' | 'name';
 export const REP_SORTS: RepSort[] = ['newest', 'oldest', 'name'];
-const REP_SORT_SPEC: Record<RepSort, Record<string, 1 | -1>> = {
-  newest: { createdAt: -1 },
-  oldest: { createdAt: 1 },
-  name: { firstName: 1, lastName: 1, _id: 1 },
-};
 
 export async function loadPlatformReps(opts: { q?: string; state?: RepState | ''; page?: number; sort?: RepSort }): Promise<PlatformRepList> {
-  await connectDB();
   const now = new Date();
   const pageSize = 25;
   const page = Math.max(1, opts.page ?? 1);
-
-  const search: Record<string, unknown> = {};
-  const q = opts.q?.trim();
-  if (q) {
-    const re = new RegExp(escapeRegex(q), 'i');
-    search.$or = [{ firstName: re }, { lastName: re }, { email: re }, { company: re }, { territory: re }, { phone: re }];
-  }
-  const filter = opts.state ? { ...search, ...STATE_FILTER[opts.state] } : search;
-
   const months = lastMonths(now, REP_MONTHS);
-  const [total, countsArr, reps, fees, signups] = await Promise.all([
-    MedicalRepresentative.countDocuments(filter),
-    Promise.all(REP_STATES.map((s) => MedicalRepresentative.countDocuments({ ...search, ...STATE_FILTER[s] }))),
-    MedicalRepresentative.find(filter)
-      .sort(REP_SORT_SPEC[opts.sort ?? 'newest'])
-      .skip((page - 1) * pageSize)
-      .limit(pageSize)
-      .select('firstName lastName email company territory status isActivated tenantIds teamId subscription.expiresAt userId lastLogin createdAt')
-      .lean<any[]>(),
-    getPlatformFees(),
-    // Small collection; no createdAt-only index, so this scans it.
-    MedicalRepresentative.aggregate<{ _id: string; count: number }>([
-      { $match: { createdAt: { $gte: months.from } } },
-      { $group: { _id: { $dateToString: { format: '%Y-%m', date: '$createdAt', timezone: 'UTC' } }, count: { $sum: 1 } } },
-    ]),
-  ]);
-  const signupBy = new Map(signups.map((x) => [x._id, x.count]));
 
-  const ids = reps.map((r) => r._id as Types.ObjectId);
-  const teamIds = reps.map((r) => r.teamId).filter(Boolean);
-  const userIds = reps.map((r) => r.userId).filter(Boolean);
+  const [list, fees] = await Promise.all([
+    platformRepPage({ q: opts.q, state: opts.state, page, pageSize, sort: opts.sort ?? 'newest', since: months.from }, REP_STATES),
+    getPlatformFees(),
+  ]);
   // Visits counted from the records: the stored performanceMetrics counters only move when a
   // clinic closes a visit, so they miss older and imported ones. Older visits carry only userId.
-  const repByUser = new Map(reps.filter((r) => r.userId).map((r) => [String(r.userId), String(r._id)]));
-  const [teams, users, referred, sponsoring, visitAgg] = await Promise.all([
-    teamIds.length ? RepTeam.find({ _id: { $in: teamIds } }).select('name subscription.expiresAt subscription.seats').lean<any[]>() : [],
-    userIds.length ? User.find({ _id: { $in: userIds } }).select('lastLogin').lean<any[]>() : [],
-    ids.length
-      ? Tenant.aggregate<{ _id: Types.ObjectId; n: number }>([{ $match: { 'referral.repId': { $in: ids } } }, { $group: { _id: '$referral.repId', n: { $sum: 1 } } }])
-      : [],
-    ids.length
-      ? ClinicSponsorship.aggregate<{ _id: Types.ObjectId; n: number }>([{ $match: { repId: { $in: ids }, status: 'accepted' } }, { $group: { _id: '$repId', n: { $sum: 1 } } }])
-      : [],
-    ids.length
-      ? MedicalRepresentativeVisit.aggregate<{ _id: { rep: Types.ObjectId | null; user: Types.ObjectId }; total: number; completed: number }>([
-          { $match: { $or: [{ medicalRepresentativeId: { $in: ids } }, ...(userIds.length ? [{ userId: { $in: userIds } }] : [])] } },
-          {
-            $group: {
-              _id: { rep: '$medicalRepresentativeId', user: '$userId' },
-              total: { $sum: 1 },
-              completed: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, 1, 0] } },
-            },
-          },
-        ])
-      : [],
-  ]);
-  const visitsBy = new Map<string, { total: number; completed: number }>();
-  for (const v of visitAgg) {
-    const rep = v._id.rep ? String(v._id.rep) : repByUser.get(String(v._id.user));
-    if (!rep) continue;
-    const cur = visitsBy.get(rep) ?? { total: 0, completed: 0 };
-    visitsBy.set(rep, { total: cur.total + v.total, completed: cur.completed + v.completed });
-  }
-  const teamBy = new Map(teams.map((t) => [String(t._id), t]));
-  const loginBy = new Map(users.map((u) => [String(u._id), u.lastLogin]));
-  const referredBy = new Map(referred.map((x) => [String(x._id), x.n]));
-  const sponsoringBy = new Map(sponsoring.map((x) => [String(x._id), x.n]));
+  const figures = await platformRepFigures(list.rows);
   const free = fees.medrepMonthlyFee === 0;
 
-  const counts = { all: countsArr.reduce((a, b) => a + b, 0) } as PlatformRepList['counts'];
-  REP_STATES.forEach((s, i) => (counts[s] = countsArr[i]));
+  const counts = { all: list.counts.reduce((a, b) => a + b, 0) } as PlatformRepList['counts'];
+  REP_STATES.forEach((s, i) => (counts[s] = list.counts[i]));
 
   return {
-    total,
+    total: list.total,
     page,
     pageSize,
     counts,
-    signupsByMonth: months.keys.map((month) => ({ month, count: signupBy.get(month) ?? 0 })),
-    rows: reps.map((r) => ({
-      id: String(r._id),
+    signupsByMonth: months.keys.map((month) => ({ month, count: list.signups.get(month) ?? 0 })),
+    rows: list.rows.map((r) => ({
+      id: r.id,
       name: nameOf(r),
       email: r.email,
       company: r.company || '—',
       territory: r.territory || null,
       state: stateOf(r),
-      plan: bookingPlan(r, r.teamId ? teamBy.get(String(r.teamId)) : undefined, free, now),
-      clinics: (r.tenantIds ?? []).length,
-      referred: referredBy.get(String(r._id)) ?? 0,
-      sponsoring: sponsoringBy.get(String(r._id)) ?? 0,
-      visits: visitsBy.get(String(r._id)) ?? { total: 0, completed: 0 },
-      lastLogin: iso(loginBy.get(String(r.userId)) ?? r.lastLogin),
+      plan: bookingPlan(r, r.teamId ? figures.teams.get(r.teamId) : undefined, free, now),
+      clinics: figures.clinics.get(r.id) ?? 0,
+      referred: figures.referred.get(r.id) ?? 0,
+      sponsoring: figures.sponsoring.get(r.id) ?? 0,
+      visits: figures.visits.get(r.id) ?? { total: 0, completed: 0 },
+      lastLogin: iso((r.userId ? figures.logins.get(r.userId) : undefined) ?? r.lastLogin),
       createdAt: iso(r.createdAt)!,
     })),
   };
@@ -240,54 +160,21 @@ export interface PlatformRepDetail {
 export type VisitStatus = 'requested' | 'scheduled' | 'declined' | 'completed' | 'cancelled' | 'no-show';
 
 export async function loadPlatformRep(id: string): Promise<PlatformRepDetail | null> {
-  if (!Types.ObjectId.isValid(id)) return null;
-  await connectDB();
-  const r = await MedicalRepresentative.findById(id)
-    .select('-password -profileImage -internalNotes -availability -availabilityOverrides')
-    .lean<any>();
+  if (!isHexId(id)) return null;
+  const r = await getRepRow(id);
   if (!r) return null;
   const now = new Date();
-  const repId = r._id as Types.ObjectId;
-
   const months = lastMonths(now, REP_MONTHS);
-  // Visits carry medicalRepresentativeId, or only the rep's userId on older records; both are indexed.
-  const visitMatch = { $or: [{ medicalRepresentativeId: repId }, ...(r.userId ? [{ userId: r.userId }] : [])] };
-  const [team, user, clinics, sponsorships, codes, fees, visitStatus, visitMonths] = await Promise.all([
-    r.teamId ? RepTeam.findById(r.teamId).select('name subscription.expiresAt subscription.seats').lean<any>() : null,
-    r.userId ? User.findById(r.userId).select('lastLogin').lean<any>() : null,
-    (r.tenantIds ?? []).length
-      ? Tenant.find({ _id: { $in: r.tenantIds } }).sort({ name: 1 }).select('name displayName subdomain referral.repId').lean<any[]>()
-      : [],
-    ClinicSponsorship.find({ repId }).sort({ createdAt: -1 }).limit(50).select('tenantId status paidThrough payments createdAt').lean<any[]>(),
-    RepReferralCode.find({ repId }).sort({ createdAt: -1 }).select('code source status uses maxUses').lean<any[]>(),
-    getPlatformFees(),
-    MedicalRepresentativeVisit.aggregate<{ _id: VisitStatus; n: number }>([
-      { $match: visitMatch },
-      { $group: { _id: '$status', n: { $sum: 1 } } },
-    ]),
-    MedicalRepresentativeVisit.aggregate<{ _id: { m: string; done: boolean }; n: number }>([
-      { $match: { ...visitMatch, date: { $gte: months.from } } },
-      {
-        $group: {
-          _id: { m: { $dateToString: { format: '%Y-%m', date: '$date', timezone: 'UTC' } }, done: { $eq: ['$status', 'completed'] } },
-          n: { $sum: 1 },
-        },
-      },
-    ]),
-  ]);
+  const [x, fees] = await Promise.all([platformRepExtras(r, months.from), getPlatformFees()]);
+
   const monthAgg = new Map<string, { completed: number; other: number }>(months.keys.map((k) => [k, { completed: 0, other: 0 }]));
-  for (const x of visitMonths) {
-    const m = monthAgg.get(x._id.m);
-    if (m) m[x._id.done ? 'completed' : 'other'] += x.n;
+  for (const m of x.byMonth) {
+    const slot = monthAgg.get(m.month);
+    if (slot) slot[m.done ? 'completed' : 'other'] += m.n;
   }
-  const sponsoredIds = [...new Set(sponsorships.map((s) => String(s.tenantId)))];
-  const sponsoredTenants = sponsoredIds.length
-    ? await Tenant.find({ _id: { $in: sponsoredIds } }).select('name displayName').lean<any[]>()
-    : [];
-  const tenantName = new Map(sponsoredTenants.map((t) => [String(t._id), t.displayName || t.name]));
 
   return {
-    id: String(repId),
+    id: r.id,
     name: nameOf(r),
     title: r.title || null,
     email: r.email,
@@ -298,7 +185,7 @@ export async function loadPlatformRep(id: string): Promise<PlatformRepDetail | n
     bio: r.bio || null,
     state: stateOf(r),
     createdAt: iso(r.createdAt)!,
-    lastLogin: iso(user?.lastLogin ?? r.lastLogin),
+    lastLogin: iso(x.lastLogin ?? r.lastLogin),
     hasLogin: !!r.userId,
     activation: {
       paid: r.paymentStatus === 'completed',
@@ -308,36 +195,36 @@ export async function loadPlatformRep(id: string): Promise<PlatformRepDetail | n
       reference: r.paymentReference || null,
       status: r.paymentStatus || 'pending',
     },
-    plan: bookingPlan(r, team ?? undefined, fees.medrepMonthlyFee === 0, now),
-    payments: (r.subscription?.paymentHistory ?? [])
+    plan: bookingPlan(r, x.team, fees.medrepMonthlyFee === 0, now),
+    payments: x.payments
       .slice()
-      .sort((a: any, b: any) => new Date(b.paidAt).getTime() - new Date(a.paidAt).getTime())
-      .map((p: any) => ({ amount: p.amount, cycle: p.billingCycle, paidAt: iso(p.paidAt)! })),
-    team: team ? { name: team.name, seats: team.subscription?.seats ?? 0, until: iso(team.subscription?.expiresAt) } : null,
+      .sort((a, b) => new Date(b.paidAt).getTime() - new Date(a.paidAt).getTime())
+      .map((p) => ({ amount: p.amount, cycle: p.billingCycle, paidAt: iso(p.paidAt)! })),
+    team: x.team ? { name: x.team.name, seats: x.team.seats ?? 0, until: iso(x.team.expiresAt) } : null,
     visits: {
-      total: r.performanceMetrics?.totalVisits ?? 0,
-      completed: r.performanceMetrics?.completedVisits ?? 0,
-      cancelled: r.performanceMetrics?.cancelledVisits ?? 0,
+      total: r.performanceTotalVisits ?? 0,
+      completed: r.performanceCompletedVisits ?? 0,
+      cancelled: r.performanceCancelledVisits ?? 0,
     },
     visitLog: {
-      byStatus: Object.fromEntries(visitStatus.map((x) => [x._id, x.n])),
+      byStatus: Object.fromEntries(x.byStatus.map((s) => [s.status, s.n])),
       byMonth: months.keys.map((month) => ({ month, ...monthAgg.get(month)! })),
     },
-    clinics: clinics.map((t) => ({
-      id: String(t._id),
+    clinics: x.clinics.map((t) => ({
+      id: t.id,
       name: t.displayName || t.name,
       subdomain: t.subdomain,
-      referredByThisRep: String(t.referral?.repId ?? '') === String(repId),
+      referredByThisRep: t.referralRepId === r.id,
     })),
-    sponsorships: sponsorships.map((s) => ({
-      id: String(s._id),
-      clinicId: String(s.tenantId),
-      clinic: tenantName.get(String(s.tenantId)) ?? 'Removed clinic',
+    sponsorships: x.sponsorships.map((s) => ({
+      id: s.id,
+      clinicId: s.tenantId,
+      clinic: s.clinic ?? 'Removed clinic',
       status: s.status,
       paidThrough: iso(s.paidThrough),
-      payments: (s.payments ?? []).length,
+      payments: Number(s.payments),
       createdAt: iso(s.createdAt)!,
     })),
-    codes: codes.map((c) => ({ code: c.code, source: c.source, status: c.status, uses: c.uses, maxUses: c.maxUses ?? null })),
+    codes: x.codes.map((c) => ({ code: c.code, source: c.source, status: c.status, uses: c.uses, maxUses: c.maxUses ?? null })),
   };
 }

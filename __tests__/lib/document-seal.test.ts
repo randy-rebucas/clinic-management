@@ -1,56 +1,63 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { newId } from '@/lib/db/ids';
 import { NextRequest } from 'next/server';
-import { Types } from 'mongoose';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/settings', () => ({
   getSettings: vi.fn().mockResolvedValue({ clinicName: 'Sunrise Clinic', billingSettings: { currency: 'PHP' } }),
 }));
 vi.mock('@/lib/clinic-timezone', () => ({ getTenantTimezone: vi.fn().mockResolvedValue('Asia/Manila') }));
+vi.mock('qrcode',() => ({ default: { toDataURL: vi.fn().mockResolvedValue('data:image/png;base64,AAAA') } }));
+
+// In-memory seal store (lib/data/document-seals) with its per-document copy counter.
+const seals: any[] = [];
 const counters = new Map<string, number>();
-vi.mock('@/lib/counters', () => ({
-  nextSequence: vi.fn(async (tenantId: unknown, key: string, seed?: () => Promise<number>) => {
-    const k = `${String(tenantId)}:${key}`;
-    const next = (counters.has(k) ? counters.get(k)! : seed ? await seed() : 0) + 1;
+vi.mock('@/lib/data/document-seals', () => ({
+  insertSeal: vi.fn(async (doc: any) => {
+    if (seals.some((s) => s.serial === doc.serial)) return false;
+    seals.push({ ...doc, id: String(newId()), verificationCount: 0 });
+    return true;
+  }),
+  getSealBySerial: vi.fn(async (serial: string) => seals.find((s) => s.serial === serial) ?? null),
+  findReusableSeal: vi.fn(async () => null),
+  countSeals: vi.fn(async () => seals.length),
+  nextPrintNumber: vi.fn(async (tenantId: string | null, type: string, id: string) => {
+    const k = `${tenantId}:${type}:${id}`;
+    const next = (counters.get(k) ?? seals.filter((s) => s.documentId === id).length) + 1;
     counters.set(k, next);
     return next;
   }),
-}));
-vi.mock('qrcode',() => ({ default: { toDataURL: vi.fn().mockResolvedValue('data:image/png;base64,AAAA') } }));
-
-// In-memory seal store
-const seals: any[] = [];
-vi.mock('@/models/DocumentSeal', () => ({
-  default: {
-    create: vi.fn(async (doc: any) => {
-      seals.push({ ...doc, _id: new Types.ObjectId() });
-      return doc;
-    }),
-    findOne: vi.fn(({ serial }: any) => ({ lean: async () => seals.find((s) => s.serial === serial) ?? null })),
-    countDocuments: vi.fn(async () => seals.length),
-    updateOne: vi.fn(async () => ({ modifiedCount: 1 })),
-  },
+  noteSealVerified: vi.fn(async () => undefined),
+  revokeSealBySerial: vi.fn(async () => true),
+  sealNames: vi.fn(async (patientIds: string[], userIds: string[]) => ({
+    patients: new Map(
+      patientIds.map((id) => [id, { _id: id, firstName: currentRx.patient.firstName, lastName: currentRx.patient.lastName }])
+    ),
+    users: new Map(userIds.map((id) => [id, { _id: id, name: id === String(currentRx.prescribedBy._id) ? 'Dr. Santos' : 'Nurse Joy' }])),
+  })),
 }));
 
+// The stored prescription the seal checks against (ids, not populated, as Postgres gives it).
 let currentRx: any = null;
-const thenable = (get: () => any) => {
-  const q: any = { populate: () => q, then: (res: any, rej: any) => Promise.resolve(get()).then(res, rej) };
-  return q;
-};
-vi.mock('@/models/Prescription', () => ({ default: { findOne: vi.fn(() => thenable(() => currentRx)) } }));
-vi.mock('@/models/Visit', () => ({ default: { findOne: vi.fn() } }));
-vi.mock('@/models/LabResult', () => ({ default: { findOne: vi.fn() } }));
-vi.mock('@/models/Invoice', () => ({ default: { findOne: vi.fn() } }));
-vi.mock('@/models/Patient', () => ({ default: {} }));
-vi.mock('@/models/User', () => ({
-  default: { findById: vi.fn(() => ({ select: () => ({ lean: async () => ({ name: 'Nurse Joy' }) }) })) },
+vi.mock('@/lib/data/prescriptions', () => ({
+  getPrescriptionForSeal: vi.fn(async () =>
+    currentRx
+      ? {
+          ...currentRx,
+          _id: String(currentRx._id),
+          patient: String(currentRx.patient._id),
+          prescribedBy: String(currentRx.prescribedBy._id),
+          visit: String(currentRx.visit),
+        }
+      : null
+  ),
 }));
+vi.mock('@/lib/data/visits', () => ({ getVisitForSeal: vi.fn(async () => null) }));
 
 import { issueSeal, verifySeal, normalizeSerial, formatSerial } from '@/lib/document-seal';
 import { escapeHtml, safeImageSrc } from '@/lib/document-protection';
 
-const tenantId = new Types.ObjectId().toString();
+const tenantId = newId().toString();
 const request = () =>
   new NextRequest('http://sunrise.localhost:3000/api/prescriptions/x/print', {
     headers: { host: 'sunrise.localhost:3000', 'user-agent': 'vitest' },
@@ -58,13 +65,13 @@ const request = () =>
 
 function makePrescription() {
   return {
-    _id: new Types.ObjectId(),
+    _id: newId(),
     prescriptionCode: 'RX-0001',
     status: 'active',
     issuedAt: new Date('2026-10-01T08:00:00Z'),
-    patient: { _id: new Types.ObjectId(), firstName: 'Juan', lastName: 'Dela Cruz' },
-    prescribedBy: { _id: new Types.ObjectId(), name: 'Dr. Santos' },
-    visit: new Types.ObjectId(),
+    patient: { _id: newId(), firstName: 'Juan', lastName: 'Dela Cruz' },
+    prescribedBy: { _id: newId(), name: 'Dr. Santos' },
+    visit: newId(),
     notes: 'Take with food',
     medications: [{ name: 'Amoxicillin', genericName: 'Amoxicillin', quantity: 21, instructions: '1 cap TID x 7 days' }],
   };
@@ -76,7 +83,7 @@ async function issue(copyType: 'patient' | 'clinic' = 'patient') {
     documentType: 'prescription',
     document: currentRx,
     tenantId,
-    userId: new Types.ObjectId().toString(),
+    userId: newId().toString(),
     copyType,
   });
 }

@@ -143,24 +143,13 @@ QueueSchema.index(
   }
 );
 
-// Fallback only: routes normally allocate the number via nextQueueNumber (per tenant, clinic-local day).
-// Imported lazily because lib/queue-number imports this model.
-QueueSchema.pre('validate', async function (next) {
+// The staff queue is on Postgres (lib/data/queue.ts), which gives out queue numbers. The patient
+// app's Mongo entries (app/api/patients/me/_lib/legacy-queue.ts) always come with one.
+QueueSchema.pre('validate', function (next) {
   if (this.queueNumber || !this.tenantId) return next();
-  try {
-    const [{ nextQueueNumber }, { getTenantTimezone }] = await Promise.all([
-      import('@/lib/queue-number'),
-      import('@/lib/clinic-timezone'),
-    ]);
-    const tz = await getTenantTimezone(this.tenantId as Types.ObjectId);
-    this.queueNumber = await nextQueueNumber(this.tenantId as Types.ObjectId, this.queueType as string, tz);
-    next();
-  } catch (err) {
-    next(err as Error);
-  }
+  next(new Error('queueNumber is required'));
 });
 
-// Pre-save hook to calculate consultation duration
 QueueSchema.pre('save', function (next) {
   if (this.status === 'completed' && this.startedAt && this.completedAt) {
     // Type assertion for Date fields in hook context

@@ -1,6 +1,5 @@
 import { NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import PlatformInvoice from '@/models/PlatformInvoice';
+import { tenantIssuedInvoices } from '@/lib/data/platform-invoices';
 import { refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 
@@ -10,15 +9,11 @@ export async function GET() {
   if (isTenantSessionError(ctx)) return ctx;
   if (!['admin', 'owner'].includes(ctx.session.role)) return refuseAccess(ctx.session, 'Forbidden', 'subscription', 'read');
 
-  await connectDB();
-  const rows = await PlatformInvoice.find({ tenantId: ctx.tenantObjectId, status: { $in: ['issued', 'cancelled'] } })
-    .sort({ issuedAt: -1 })
-    .select('serialNo status plan billingCycle amount currency paidAt issuedAt cancelledReason')
-    .lean();
+  const rows = await tenantIssuedInvoices(ctx.tenantId);
   return NextResponse.json({
     success: true,
-    data: rows.map((r: any) => ({
-      id: String(r._id),
+    data: rows.map((r) => ({
+      id: r._id,
       serialNo: r.serialNo,
       status: r.status,
       plan: r.plan,

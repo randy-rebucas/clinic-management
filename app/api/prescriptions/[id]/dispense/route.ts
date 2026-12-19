@@ -1,13 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Prescription from '@/models/Prescription';
-import InventoryItem from '@/models/Inventory';
-import { recordMovement } from '@/lib/inventory-movements';
+import { getDb } from '@/lib/db';
 import { getPermissionChecker, requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
-import { parseBody, isValidationError, escapeRegex } from '@/lib/api/validate';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
+import { getPrescription, recordDispense } from '@/lib/data/prescriptions';
+import { alertOnTransitions, lockStock, recordMovement, stockForMedicine, takeStock, type StatusTransition } from '@/lib/data/inventory';
+import { parseBody, isValidationError } from '@/lib/api/validate';
 import { distribute, dispensedPerMedication, type DispenseItem } from '@/lib/prescription-dispense';
 
 const dispenseSchema = z.object({
@@ -27,13 +25,20 @@ const dispenseSchema = z.object({
 
 type Item = DispenseItem;
 
+/** Thrown inside the dispense transaction to roll it back with a response. */
+class Refusal extends Error {
+  constructor(readonly response: NextResponse) {
+    super('refused');
+  }
+}
+
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   // Whoever may change prescriptions may dispense them; the front desk may only dispense.
   if (!(await getPermissionChecker(session))('prescriptions', 'update')) {
@@ -42,7 +47,6 @@ export async function POST(
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Prescription');
 
@@ -50,7 +54,7 @@ export async function POST(
     if (isValidationError(parsed)) return parsed;
     const body = parsed.data;
 
-    const prescription = await Prescription.findOne(tenantFilter(tenantId, { _id: id }));
+    const prescription = await getPrescription(tenantId, id);
     if (!prescription) return notFound('Prescription');
 
     if (prescription.status === 'cancelled') {
@@ -60,9 +64,9 @@ export async function POST(
       return NextResponse.json({ success: false, error: 'This prescription has already been fully dispensed' }, { status: 409 });
     }
 
-    const medications: any[] = prescription.medications || [];
+    const medications: any[] = prescription.medications;
     const prescribed = medications.map((m) => Math.max(0, Number(m.quantity) || 0));
-    const already = dispensedPerMedication(prescribed, prescription.pharmacyDispenses || []);
+    const already = dispensedPerMedication(prescribed, prescription.pharmacyDispenses);
 
     let items: Item[];
     if (body.items && body.items.length) {
@@ -107,45 +111,7 @@ export async function POST(
       return NextResponse.json({ success: false, error: 'Enter a quantity to dispense' }, { status: 400 });
     }
 
-    // Deduct stock first; a shortage of a stocked item blocks the dispense.
-    const warnings: string[] = [];
-    const deducted: Array<{ itemId: Types.ObjectId; quantity: number; after: number }> = [];
-    const restoreStock = async () => {
-      for (const d of deducted) {
-        await InventoryItem.updateOne({ _id: d.itemId, tenantId: tenantObjectId }, { $inc: { quantity: d.quantity } });
-      }
-    };
-    for (const it of items) {
-      const med = medications[it.medicationIndex];
-      // A stock item linked to the medicine, or else one not linked to any medicine with the same name.
-      const byName = { name: new RegExp(`^${escapeRegex(String(med.name || '').trim())}$`, 'i') };
-      const match: Record<string, unknown> = med.medicineId
-        ? { $or: [{ medicineId: med.medicineId }, { medicineId: null, ...byName }] }
-        : byName;
-      const stockItem = await InventoryItem.findOne(tenantFilter(tenantObjectId, { category: 'medicine', ...match }))
-        .sort({ medicineId: -1 }) // the linked item first
-        .select('_id quantity')
-        .lean() as any;
-      if (!stockItem) {
-        warnings.push(`No inventory item matches ${med.name}; stock was not deducted.`);
-        continue;
-      }
-      const updated = await InventoryItem.findOneAndUpdate(
-        { _id: stockItem._id, tenantId: tenantObjectId, quantity: { $gte: it.quantity } },
-        { $inc: { quantity: -it.quantity } },
-        { new: true }
-      );
-      if (!updated) {
-        await restoreStock();
-        return NextResponse.json(
-          { success: false, error: `Insufficient stock for ${med.name} (available: ${stockItem.quantity ?? 0})` },
-          { status: 409 }
-        );
-      }
-      deducted.push({ itemId: stockItem._id, quantity: it.quantity, after: updated.quantity });
-    }
-
-    const dispenses = prescription.pharmacyDispenses || [];
+    const dispenses = prescription.pharmacyDispenses;
     const after = already.slice();
     for (const it of items) after[it.medicationIndex] += it.quantity;
     const tracked = prescribed.map((q, i) => ({ q, d: after[i] })).filter((x) => x.q > 0);
@@ -153,64 +119,92 @@ export async function POST(
       ? tracked.every((x) => x.d >= x.q)
       : after.every((d) => d > 0);
 
-    // Recorded only if no other dispense landed since this one read the prescription; otherwise
-    // the remaining quantities checked above are stale, and the stock goes back.
+    // One transaction: the stock comes off, the dispense is recorded, and the ledger lines are
+    // written, or none of it happens. A shortage of a stocked item blocks the dispense; another
+    // dispense landing since this one read the prescription makes the remaining quantities stale.
+    const warnings: string[] = [];
+    const transitions: StatusTransition[] = [];
     let saved;
     try {
-      saved = await Prescription.findOneAndUpdate(
-        {
-          _id: prescription._id,
-          tenantId: tenantObjectId,
-          status: { $nin: ['cancelled', 'dispensed', 'completed'] },
-          [`pharmacyDispenses.${dispenses.length}`]: { $exists: false },
-        },
-        {
-          $push: {
-            pharmacyDispenses: {
-              pharmacyId: body.pharmacyId,
-              pharmacyName: body.pharmacyName,
-              dispensedAt: new Date(),
-              dispensedBy: body.dispensedBy || session.name || session.email || 'Pharmacy Staff',
-              quantityDispensed,
-              items,
-              notes: body.notes,
-              trackingNumber: body.trackingNumber,
-            },
+      saved = await getDb().transaction(async (tx) => {
+        const deducted: Array<{ itemId: string; quantity: number; after: number }> = [];
+        const lines = [];
+        for (const it of items) {
+          const med = medications[it.medicationIndex];
+          // A stock item linked to the medicine, or else one not linked to any medicine with the same name.
+          lines.push({ it, med, stockItem: await stockForMedicine(tenantId, { medicineId: med.medicineId, name: med.name }, tx) });
+        }
+        await lockStock(tenantId, lines.flatMap((l) => (l.stockItem ? [l.stockItem.id] : [])), tx);
+        for (const { it, med, stockItem } of lines) {
+          if (!stockItem) {
+            warnings.push(`No inventory item matches ${med.name}; stock was not deducted.`);
+            continue;
+          }
+          const taken = await takeStock(tenantId, stockItem.id, it.quantity, tx);
+          if (!taken) {
+            const used = deducted.reduce((s, d) => (d.itemId === stockItem.id ? s + d.quantity : s), 0);
+            throw new Refusal(
+              NextResponse.json(
+                { success: false, error: `Insufficient stock for ${med.name} (available: ${(stockItem.quantity ?? 0) - used})` },
+                { status: 409 }
+              )
+            );
+          }
+          transitions.push({ id: taken.row.id, tenantId, prev: taken.prev, next: taken.row.status });
+          deducted.push({ itemId: stockItem.id, quantity: it.quantity, after: taken.row.quantity });
+        }
+
+        const row = await recordDispense(
+          tenantId,
+          prescription._id,
+          dispenses.length,
+          {
+            pharmacyId: body.pharmacyId,
+            pharmacyName: body.pharmacyName,
+            dispensedBy: String(body.dispensedBy || session.name || session.email || 'Pharmacy Staff'),
+            quantityDispensed,
+            items,
+            notes: body.notes,
+            trackingNumber: body.trackingNumber,
           },
-          $set: { status: fullyDispensed ? 'dispensed' : 'partially-dispensed' },
-        },
-        { new: true, runValidators: true }
-      );
+          fullyDispensed ? 'dispensed' : 'partially-dispensed',
+          tx
+        );
+        if (!row) {
+          throw new Refusal(
+            NextResponse.json(
+              { success: false, error: 'This prescription was dispensed by someone else just now. Reload it and try again.' },
+              { status: 409 }
+            )
+          );
+        }
+
+        // The stock ledger records each deduction against this prescription.
+        for (const d of deducted) {
+          await recordMovement(
+            {
+              tenantId,
+              itemId: d.itemId,
+              type: 'dispense',
+              change: -d.quantity,
+              quantityAfter: d.after,
+              prescriptionId: row.id,
+              prescriptionCode: row.prescriptionCode ?? undefined,
+              performedById: session.userId,
+            },
+            tx
+          );
+        }
+        return row;
+      });
     } catch (error) {
-      await restoreStock();
+      if (error instanceof Refusal) return error.response;
       throw error;
     }
-    if (!saved) {
-      await restoreStock();
-      return NextResponse.json(
-        { success: false, error: 'This prescription was dispensed by someone else just now. Reload it and try again.' },
-        { status: 409 }
-      );
-    }
+    alertOnTransitions(transitions);
 
-    // Every deduction held, so the stock ledger can record them against this prescription.
-    for (const d of deducted) {
-      await recordMovement({
-        tenantId: tenantObjectId,
-        item: d.itemId,
-        type: 'dispense',
-        change: -d.quantity,
-        quantityAfter: d.after,
-        prescription: saved._id,
-        prescriptionCode: saved.prescriptionCode,
-        performedBy: session.userId,
-      });
-    }
-
-    await saved.populate({ path: 'patient', select: 'firstName lastName patientCode', match: { tenantIds: tenantObjectId } });
-    await saved.populate({ path: 'prescribedBy', select: 'name email', match: { tenantId: tenantObjectId } });
-
-    return NextResponse.json({ success: true, data: saved, warnings });
+    const data = await getPrescription(tenantId, saved.id, { visitFields: false });
+    return NextResponse.json({ success: true, data, warnings });
   } catch (error: any) {
     console.error('Error recording dispense:', error);
     return NextResponse.json(

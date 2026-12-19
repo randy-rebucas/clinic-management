@@ -1,5 +1,5 @@
 import type { NextRequest } from 'next/server';
-import Specialization from '@/models/Specialization';
+import { specializationNames } from '@/lib/data/specializations';
 import { createAuditLog } from '@/lib/audit';
 import type { TenantSession } from '@/lib/api/tenant-session';
 import { STATUS_LABEL, WEEKDAY_SHORT, hoursRange, weekSummary, type DoctorStatus } from '@/lib/doctors';
@@ -13,7 +13,7 @@ type Snapshot = Record<string, any>;
 type Change = { field: string; oldValue: unknown; newValue: unknown };
 
 /** "Dr. Ana Reyes"; the title the profile carries, "Dr." when none. */
-export const doctorLabel = (d: { title?: string; firstName?: string; lastName?: string }) =>
+export const doctorLabel = (d: { title?: string | null; firstName?: string; lastName?: string }) =>
   `${d.title?.trim() || 'Dr.'} ${d.firstName ?? ''} ${d.lastName ?? ''}`.replace(/\s+/g, ' ').trim();
 
 /** Profile fields compared on a change, in the order the form shows them. */
@@ -31,14 +31,6 @@ function timeOffWords(o: { date: Date | string; isAvailable?: boolean; startTime
   const day = `${WEEKDAY_SHORT[d.getUTCDay()]}, ${d.toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' })}`;
   const what = o.isAvailable && o.startTime && o.endTime ? hoursRange(o.startTime, o.endTime) : 'off';
   return `${day}: ${what}${o.reason?.trim() ? ` (${o.reason.trim()})` : ''}`;
-}
-
-/** The specialties' names by id, for the ids given (the catalogue is shared by all clinics). */
-async function specialtyNames(ids: unknown[]): Promise<Map<string, string>> {
-  const wanted = [...new Set(ids.filter((v) => !blank(v)).map(String))];
-  if (!wanted.length) return new Map();
-  const rows = await Specialization.find({ _id: { $in: wanted } }).select('name').lean<{ _id: unknown; name: string }[]>();
-  return new Map(rows.map((r) => [String(r._id), r.name]));
 }
 
 /** The id behind a specializationId that may be populated. */
@@ -59,7 +51,7 @@ export async function doctorChanges(before: Snapshot, after: Snapshot): Promise<
   if ('specializationId' in after && String(specId(before.specializationId) ?? '') !== String(specId(after.specializationId) ?? '')) {
     const was = specId(before.specializationId);
     const now = specId(after.specializationId);
-    const names = await specialtyNames([was, now]);
+    const names = await specializationNames([String(was ?? ''), String(now ?? '')]);
     changes.push({
       field: 'specialization',
       oldValue: blank(was) ? null : names.get(String(was)) ?? 'A specialty no longer on file',

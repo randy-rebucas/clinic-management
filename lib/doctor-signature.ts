@@ -1,7 +1,5 @@
 import 'server-only';
-import connectDB from '@/lib/mongodb';
-import Doctor from '@/models/Doctor';
-import User from '@/models/User';
+import { getSignerByUser, getSignerDoctor, type SignerDoctorRow } from '@/lib/data/doctors';
 import { safeImageSrc } from '@/lib/document-protection';
 
 /**
@@ -41,31 +39,17 @@ export interface Signer {
   signatureSrc: string | null;
 }
 
-type DoctorRow = {
-  _id: { toString(): string };
-  title?: string;
-  firstName?: string;
-  lastName?: string;
-  licenseNumber?: string;
-  ptr?: string;
-  ptrNumber?: string;
-  s2Number?: string;
-  signature?: { image?: string };
-};
-
-const DOCTOR_FIELDS = 'title firstName lastName licenseNumber ptr ptrNumber s2Number +signature.image';
-
-function toSigner(doc: DoctorRow | null, fallbackName?: string): Signer | null {
+function toSigner(doc: SignerDoctorRow | null, fallbackName?: string): Signer | null {
   if (!doc) return fallbackName ? { doctorId: null, name: fallbackName, licenseNumber: null, ptr: null, s2Number: null, signatureSrc: null } : null;
   const fullName = [doc.firstName, doc.lastName].filter(Boolean).join(' ');
   const name = fullName ? [doc.title, fullName].filter(Boolean).join(' ') : fallbackName || 'Physician';
   return {
-    doctorId: doc._id.toString(),
+    doctorId: doc.id,
     name,
     licenseNumber: doc.licenseNumber || null,
     ptr: doc.ptrNumber || doc.ptr || null,
     s2Number: doc.s2Number || null,
-    signatureSrc: safeImageSrc(doc.signature?.image),
+    signatureSrc: safeImageSrc(doc.signatureImage),
   };
 }
 
@@ -78,25 +62,17 @@ export async function loadSigner(params: {
   doctorId?: unknown;
   userId?: unknown;
 }): Promise<Signer | null> {
-  await connectDB();
   const { tenantId } = params;
   const idOf = (v: unknown) => (v && typeof v === 'object' && '_id' in v ? String((v as { _id: unknown })._id) : v ? String(v) : null);
 
   const doctorId = idOf(params.doctorId);
-  if (doctorId) {
-    const doc = await Doctor.findOne({ _id: doctorId, tenantId }).select(DOCTOR_FIELDS).lean<DoctorRow | null>();
-    return toSigner(doc);
-  }
+  if (doctorId) return toSigner(await getSignerDoctor(tenantId, doctorId));
 
   const userId = idOf(params.userId);
   if (!userId) return null;
-  const user = await User.findById(userId).select('name doctorProfile').lean<{ name?: string; doctorProfile?: unknown } | null>();
+  const user = await getSignerByUser(tenantId, userId);
   if (!user) return null;
-  const profileId = idOf(user.doctorProfile);
-  const doc = profileId
-    ? await Doctor.findOne({ _id: profileId, tenantId }).select(DOCTOR_FIELDS).lean<DoctorRow | null>()
-    : null;
-  return toSigner(doc, user.name);
+  return toSigner(user.doctor, user.name);
 }
 
 /** The per-document signature if present, else the signer's stored one when allowed. */

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { refuseAccess } from '@/app/lib/auth-helpers';
-import connectDB from '@/lib/mongodb';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
+import { readJson } from '@/lib/api/validate';
 
 // This is a placeholder for pharmacy integration
 // In production, this would connect to actual pharmacy APIs or a pharmacy database
@@ -44,8 +44,6 @@ export async function GET(request: NextRequest) {
   if (isTenantSessionError(ctx)) return ctx;
 
   try {
-    await connectDB();
-
     const searchParams = request.nextUrl.searchParams;
     const search = searchParams.get('search');
 
@@ -82,7 +80,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const body = await request.json().catch(() => ({}));
+    const body = await readJson(request).catch(() => ({}));
     const text = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
     const name = text(body?.name, 200);
     if (!name) {

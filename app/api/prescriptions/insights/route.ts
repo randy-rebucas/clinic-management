@@ -1,7 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Prescription from '@/models/Prescription';
+import { prescriptionInsights } from '@/lib/data/prescriptions';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
@@ -15,38 +13,21 @@ import { dayRangeOffsetInTz, formatInTz } from '@/lib/tz';
 export async function GET(request: NextRequest) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   const permissionCheck = await requirePermission(session, 'prescriptions', 'read');
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const tz = await getTenantTimezone(tenantId);
     const now = new Date();
-    const scope: Record<string, unknown> = { tenantId: tenantObjectId };
-    if (request.nextUrl.searchParams.get('mine') === 'true') scope.prescribedBy = new Types.ObjectId(session.userId);
+    const mine = request.nextUrl.searchParams.get('mine') === 'true';
 
     const from30 = dayRangeOffsetInTz(-29, now, tz).start;
     const from90 = dayRangeOffsetInTz(-89, now, tz).start;
 
-    const [statusRows, dayRows, medRows] = await Promise.all([
-      Prescription.aggregate([{ $match: scope }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
-      Prescription.aggregate([
-        { $match: { ...scope, issuedAt: { $gte: from30 }, status: { $ne: 'cancelled' } } },
-        { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$issuedAt', timezone: tz } }, n: { $sum: 1 } } },
-      ]),
-      Prescription.aggregate([
-        { $match: { ...scope, issuedAt: { $gte: from90 }, status: { $ne: 'cancelled' } } },
-        { $unwind: '$medications' },
-        { $match: { 'medications.name': { $nin: [null, ''] } } },
-        { $group: { _id: { $toLower: { $trim: { input: '$medications.name' } } }, name: { $first: { $trim: { input: '$medications.name' } } }, n: { $sum: 1 } } },
-        { $sort: { n: -1, _id: 1 } },
-        { $limit: 6 },
-      ]),
-    ]);
-
-    const perDay = new Map(dayRows.map((r: { _id: string; n: number }) => [r._id, r.n]));
+    const insights = await prescriptionInsights(tenantId, { prescribedById: mine ? session.userId : undefined, from30, from90, tz });
+    const perDay = insights.perDay;
     const days: { date: string; issued: number }[] = [];
     for (let i = 29; i >= 0; i--) {
       const key = formatInTz(dayRangeOffsetInTz(-i, now, tz).start, 'yyyy-MM-dd', tz);
@@ -57,9 +38,9 @@ export async function GET(request: NextRequest) {
       success: true,
       data: {
         today: formatInTz(now, 'yyyy-MM-dd', tz),
-        status: Object.fromEntries(statusRows.map((r: { _id: string; n: number }) => [r._id || 'active', r.n])),
+        status: insights.status,
         days,
-        medicines: medRows.map((r: { name: string; n: number }) => ({ name: r.name, count: r.n })),
+        medicines: insights.medicines,
       },
     });
   } catch (error) {

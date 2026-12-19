@@ -7,7 +7,6 @@ import {
   otpFailureResponse,
   parseOptionalTenantId,
   patientLoginResponse,
-  phoneFilter,
   phoneRateKey,
 } from '../../shared';
 import { linkRecordsByVerifiedPhone } from '../../../me/_lib/linked-records';

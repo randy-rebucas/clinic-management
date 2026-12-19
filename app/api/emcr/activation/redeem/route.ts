@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import logger from '@/lib/logger';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
@@ -39,7 +38,7 @@ export async function POST(request: NextRequest) {
     const limited = await applyRateLimit(request, rateLimiters.voucherRedeem, `voucher:${account._id}`);
     if (limited) return limited;
 
-    const result = await redeemActivationCode(new Types.ObjectId(String(account._id)), body.code);
+    const result = await redeemActivationCode(account._id, body.code);
     if (!result.ok) {
       return NextResponse.json({ success: false, code: result.reason.toUpperCase(), error: MESSAGES[result.reason] }, { status: 400 });
     }

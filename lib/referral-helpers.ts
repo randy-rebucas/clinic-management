@@ -1,9 +1,5 @@
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import Patient from '@/models/Patient';
-import Doctor from '@/models/Doctor';
-import Visit from '@/models/Visit';
-import Appointment from '@/models/Appointment';
+import { referralRefExists, type ReferralRefKind } from '@/lib/data/referrals';
 import { isValidId } from '@/lib/api/tenant-session';
 import { zObjectId } from '@/lib/api/validate';
 import { DIRECTIONS, REFERRAL_STATUSES, URGENCIES, type ReferralDirection } from '@/lib/referrals';
@@ -132,35 +128,13 @@ export function normalizeReferral(d: Details, patientId?: string): { set: Record
   return { set, unset: [...new Set(unset)].filter((k) => !(k in set)), problems };
 }
 
-export function referralPopulate(tenantObjectId: Types.ObjectId, patientSelect = 'firstName lastName patientCode') {
-  const doctor = (path: string) => ({
-    path,
-    select: 'firstName lastName title specializationId',
-    populate: { path: 'specializationId', select: 'name' },
-    match: { tenantId: tenantObjectId },
-  });
-  return [
-    doctor('referringDoctor'),
-    doctor('receivingDoctor'),
-    { path: 'patient', select: patientSelect, match: { tenantIds: tenantObjectId } },
-    { path: 'referringPatient', select: 'firstName lastName patientCode', match: { tenantIds: tenantObjectId } },
-  ];
-}
-
 /** Linked records in a referral body must belong to the caller's clinic, and a visit to the patient. */
-export async function validateReferralRefs(data: Record<string, any>, tenantObjectId: Types.ObjectId, patientId?: string): Promise<string | null> {
-  const checks: Array<[string, () => Promise<unknown>]> = [
-    ['patient', () => Patient.exists({ _id: data.patient, tenantIds: tenantObjectId })],
-    ['referringPatient', () => Patient.exists({ _id: data.referringPatient, tenantIds: tenantObjectId })],
-    ['referringDoctor', () => Doctor.exists({ _id: data.referringDoctor, tenantId: tenantObjectId })],
-    ['receivingDoctor', () => Doctor.exists({ _id: data.receivingDoctor, tenantId: tenantObjectId })],
-    ['visit', () => Visit.exists({ _id: data.visit, tenantId: tenantObjectId, ...(patientId ? { patient: patientId } : {}) })],
-    ['appointment', () => Appointment.exists({ _id: data.appointment, tenantId: tenantObjectId })],
-  ];
-  for (const [key, check] of checks) {
+export async function validateReferralRefs(data: Record<string, any>, tenantId: string, patientId?: string): Promise<string | null> {
+  const keys: ReferralRefKind[] = ['patient', 'referringPatient', 'referringDoctor', 'receivingDoctor', 'visit', 'appointment'];
+  for (const key of keys) {
     const value = data[key];
     if (value === undefined || value === null || value === '') continue;
-    if (!isValidId(value) || !(await check())) {
+    if (!isValidId(value) || !(await referralRefExists(tenantId, key, String(value), key === 'visit' ? patientId : undefined))) {
       if (key === 'patient') return 'Invalid patient selected. Please select a patient from this clinic.';
       if (key === 'referringPatient') return 'The recommending patient isn’t a patient of this clinic.';
       if (key.endsWith('Doctor')) return `Invalid ${key === 'referringDoctor' ? 'referring' : 'receiving'} doctor selected. Please select a doctor from this clinic.`;

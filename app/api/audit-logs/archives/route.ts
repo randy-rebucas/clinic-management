@@ -1,6 +1,5 @@
 import { NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import AuditLogArchive from '@/models/AuditLogArchive';
+import { listAuditArchives } from '@/lib/data/audit';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { AUDIT_ARCHIVE_DEFAULTS, isArchiveStorageConfigured } from '@/lib/audit-archive';
@@ -12,23 +11,19 @@ import { AUDIT_ARCHIVE_DEFAULTS, isArchiveStorageConfigured } from '@/lib/audit-
 export async function GET() {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
   if (!isAdmin(session)) {
     return refuseAccess(session, 'Only clinic administrators can read the audit log', 'audit-log');
   }
 
   try {
-    await connectDB();
-    const archives = await AuditLogArchive.find({ tenantId: tenantObjectId })
-      .select('month entries bytes firstAt lastAt createdAt')
-      .sort({ month: -1, createdAt: -1 })
-      .lean();
+    const archives = await listAuditArchives(tenantId);
 
     return NextResponse.json({
       success: true,
       data: {
         archives: archives.map((a) => ({
-          id: String(a._id),
+          id: a.id,
           month: a.month,
           entries: a.entries,
           bytes: a.bytes,

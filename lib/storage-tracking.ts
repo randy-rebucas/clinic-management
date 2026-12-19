@@ -3,15 +3,10 @@
  * Tracks storage usage per tenant in a shared database architecture
  */
 
-import connectDB from '@/lib/mongodb';
-import Document from '@/models/Document';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
-import LabResult from '@/models/LabResult';
 import { checkSubscriptionStatus } from '@/lib/subscription';
-import { getSubscriptionLimitations, checkLimit } from '@/lib/subscription-packages';
-import { Types } from 'mongoose';
-import Settings from '@/models/Settings';
+import { getSubscriptionLimitations } from '@/lib/subscription-packages';
+import { displayAdBytes } from '@/lib/data/settings';
+import { storageTotals } from '@/lib/data/documents';
 
 export interface StorageUsage {
   totalBytes: number;
@@ -38,89 +33,27 @@ export interface StorageUsage {
  * - Waiting-room ad images (Settings.queueSettings.displayAdFiles)
  */
 export async function calculateStorageUsage(
-  tenantId: string | Types.ObjectId
+  tenantId: string | { toString(): string }
 ): Promise<StorageUsage> {
   try {
-    await connectDB();
+    const tenantIdObj = String(tenantId);
+    const totals = await storageTotals(tenantIdObj);
 
-    const tenantIdObj = typeof tenantId === 'string' 
-      ? new Types.ObjectId(tenantId) 
-      : tenantId;
+    // 1. Documents not deleted (inline files count as base64).
+    const documentsBytes = totals.documentsBytes;
+    let cloudinaryBytes = totals.documentsCloudinaryBytes;
+    let base64Bytes = documentsBytes - cloudinaryBytes;
 
-    // 1. Calculate storage from Document model (aggregated server-side; never loads base64 bodies)
-    const [docAgg] = await Document.aggregate([
-      { $match: { tenantId: tenantIdObj, status: { $ne: 'deleted' } } },
-      {
-        $project: {
-          size: { $ifNull: ['$size', 0] },
-          isBase64: { $eq: [{ $substrCP: [{ $ifNull: ['$url', ''] }, 0, 5] }, 'data:'] },
-          isCloudinary: {
-            $or: [
-              { $gt: [{ $ifNull: ['$metadata.cloudinaryPublicId', null] }, null] },
-              { $regexMatch: { input: { $ifNull: ['$url', ''] }, regex: /cloudinary\.com/ } },
-            ],
-          },
-        },
-      },
-      {
-        $group: {
-          _id: null,
-          total: { $sum: '$size' },
-          cloudinary: { $sum: { $cond: [{ $and: [{ $not: ['$isBase64'] }, '$isCloudinary'] }, '$size', 0] } },
-        },
-      },
-    ]);
-
-    const documentsBytes: number = docAgg?.total || 0;
-    let cloudinaryBytes: number = docAgg?.cloudinary || 0;
-    let base64Bytes: number = documentsBytes - cloudinaryBytes;
-
-    // 2. Calculate storage from attachments in other models
+    // 2. Patient files this clinic uploaded, and visit and lab files.
     let attachmentsBytes = 0;
-
-    const attachmentTotals = async (model: any, match: Record<string, unknown>, fileMatch: Record<string, unknown> = {}) => {
-      const [agg] = await model.aggregate([
-        { $match: match },
-        { $project: { attachments: 1 } },
-        { $unwind: '$attachments' },
-        { $match: { 'attachments.size': { $gt: 0 }, ...fileMatch } },
-        {
-          $group: {
-            _id: null,
-            total: { $sum: '$attachments.size' },
-            base64: {
-              $sum: {
-                $cond: [
-                  { $eq: [{ $substrCP: [{ $ifNull: ['$attachments.url', ''] }, 0, 5] }, 'data:'] },
-                  '$attachments.size',
-                  0,
-                ],
-              },
-            },
-          },
-        },
-      ]);
-      return { total: agg?.total || 0, base64: agg?.base64 || 0 };
-    };
-
-    // Patient belongs to many tenants via `tenantIds`; each clinic is charged for the files it uploaded.
-    const totals = await Promise.all([
-      attachmentTotals(Patient, { tenantIds: tenantIdObj }, { 'attachments.tenantId': tenantIdObj }),
-      attachmentTotals(Visit, { tenantId: tenantIdObj }),
-      attachmentTotals(LabResult, { tenantId: tenantIdObj }),
-    ]);
-    for (const t of totals) {
+    for (const t of totals.attachments) {
       attachmentsBytes += t.total;
       base64Bytes += t.base64;
       cloudinaryBytes += t.total - t.base64;
     }
 
     // 3. Waiting-room ad images (always on Cloudinary), recorded by the ad upload route.
-    const [adAgg] = await Settings.aggregate([
-      { $match: { tenantId: tenantIdObj } },
-      { $project: { bytes: { $sum: { $map: { input: { $ifNull: ['$queueSettings.displayAdFiles', []] }, as: 'f', in: { $ifNull: ['$$f.bytes', 0] } } } } } },
-    ]);
-    const displayAdsBytes: number = adAgg?.bytes || 0;
+    const displayAdsBytes = await displayAdBytes(String(tenantIdObj));
     cloudinaryBytes += displayAdsBytes;
 
     // Total storage
@@ -163,7 +96,7 @@ export async function calculateStorageUsage(
  * Check if tenant can upload a file of given size
  */
 export async function checkStorageLimit(
-  tenantId: string | Types.ObjectId,
+  tenantId: string | { toString(): string },
   fileSizeBytes: number
 ): Promise<{
   allowed: boolean;
@@ -246,7 +179,7 @@ export function formatGB(gb: number, decimals: number = 2): string {
  * Get storage usage summary for API response
  */
 export async function getStorageUsageSummary(
-  tenantId: string | Types.ObjectId
+  tenantId: string | { toString(): string }
 ): Promise<{
   usage: StorageUsage;
   formatted: {

@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { clinicPatientCredentials } from '@/lib/data/patient-auth';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import logger from '@/lib/logger';
 import { issuePatientLoginQr, LOGIN_QR_TTL_MINUTES, revokeAllPatientAccess } from '../../auth/shared';
 
@@ -32,11 +31,10 @@ export async function POST(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Patient');
 
-    const patient = await Patient.findOne(patientTenantFilter(ctx.tenantId, { _id: id })).select('_id active').lean<{ active?: boolean }>();
+    const patient = await clinicPatientCredentials(ctx.tenantId, id);
     if (!patient) return notFound('Patient');
     if (patient.active === false) {
       return NextResponse.json(
@@ -93,11 +91,10 @@ export async function DELETE(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Patient');
 
-    const patient = await Patient.findOne(patientTenantFilter(ctx.tenantId, { _id: id })).select('_id').lean();
+    const patient = await clinicPatientCredentials(ctx.tenantId, id);
     if (!patient) return notFound('Patient');
 
     await revokeAllPatientAccess(id);

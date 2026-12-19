@@ -4,9 +4,13 @@ import { createHmac } from 'crypto';
 import { SignJWT, jwtVerify, JWTPayload } from 'jose';
 import { cookies } from 'next/headers';
 import type { NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import {
+  addRevokedUserSession,
+  bumpUserSessionVersion,
+  getUserSessionRow,
+  getUserSessionVersion,
+  getUserSummary,
+} from '@/lib/data/users';
 import { redisPipeline } from '@/lib/redis';
 
 const secretKey = process.env.SESSION_SECRET;
@@ -221,30 +225,17 @@ async function loadUserSessionState(userId: string): Promise<UserSessionState | 
   }
 
   const readAt = Date.now();
-  await connectDB();
-  await import('@/models/Role');
-  const user = await User.findById(userId)
-    .select('status isActive sessionVersion tenantId role revokedSessions')
-    .populate('role', 'name')
-    .lean<{
-      status?: string;
-      isActive?: boolean;
-      sessionVersion?: number;
-      tenantId?: { toString(): string };
-      role?: { _id?: { toString(): string }; name?: string } | { toString(): string };
-      revokedSessions?: { jti: string; exp: Date }[];
-    } | null>();
+  const user = await getUserSessionRow(userId);
 
   let state: UserSessionState | null = null;
   if (user) {
-    const role = user.role as { _id?: { toString(): string }; name?: string } | undefined;
     state = {
-      active: user.status === 'active' && user.isActive !== false,
-      sessionVersion: user.sessionVersion ?? 0,
-      tenantId: user.tenantId ? user.tenantId.toString() : undefined,
-      roleId: role && typeof role === 'object' && role._id ? role._id.toString() : undefined,
-      roleName: role && typeof role === 'object' && typeof role.name === 'string' ? role.name : undefined,
-      revoked: new Set((user.revokedSessions ?? []).map((r) => r.jti)),
+      active: user.status === 'active',
+      sessionVersion: user.sessionVersion,
+      tenantId: user.tenantId ?? undefined,
+      roleId: user.roleId,
+      roleName: user.roleName,
+      revoked: new Set(user.revokedJtis),
     };
   }
   rememberUserState(userId, state, readAt);
@@ -285,8 +276,7 @@ export async function verifySessionToken(token: string | undefined): Promise<Ses
  * Other server instances may accept old tokens for up to SESSION_CHECK_TTL_MS.
  */
 export async function revokeUserSessions(userId: string): Promise<void> {
-  await connectDB();
-  await User.updateOne({ _id: userId }, { $inc: { sessionVersion: 1 } });
+  await bumpUserSessionVersion(String(userId));
   await forgetUserSessionState(String(userId));
 }
 
@@ -298,10 +288,8 @@ export async function revokeSessionToken(token: string | undefined): Promise<voi
   const session = await decrypt(token);
   if (!session?.jti) return;
   const exp = typeof session.exp === 'number' ? new Date(session.exp * 1000) : new Date(Date.now() + SESSION_TTL_MS);
-  await connectDB();
   // Entries past their token's expiry are dropped as new ones are added.
-  await User.updateOne({ _id: session.userId }, { $pull: { revokedSessions: { exp: { $lt: new Date() } } } });
-  await User.updateOne({ _id: session.userId }, { $push: { revokedSessions: { jti: session.jti, exp } } });
+  await addRevokedUserSession(String(session.userId), session.jti, exp);
   await forgetUserSessionState(String(session.userId));
 }
 
@@ -321,9 +309,7 @@ export async function issueSessionToken(
 ): Promise<{ token: string; expiresAt: Date }> {
   let sv = sessionVersion;
   if (sv === undefined) {
-    await connectDB();
-    const user = await User.findById(userId).select('sessionVersion').lean<{ sessionVersion?: number } | null>();
-    sv = user?.sessionVersion ?? 0;
+    sv = (await getUserSessionVersion(userId)) ?? 0;
   }
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
   const token = await encrypt({ userId, email, role, roleId, tenantId, expiresAt, sv });
@@ -449,82 +435,24 @@ export const verifySession = cache(async (): Promise<SessionPayload | null> => {
   }
 });
 
+/**
+ * The signed-in staff user for the app shell: id, name, email, tenant and role. Secrets are
+ * never read. `role` is the role name (string), `roleData` the role's name and label.
+ */
 export const getUser = cache(async () => {
   try {
     const session = await verifySession();
     if (!session) return null;
 
-    await connectDB();
+    const user = await getUserSummary(session.userId);
+    if (!user) return null;
 
-    // First get user without populating to check role type
-    const user = await User.findById(session.userId)
-      .select('-password -totpSecret -totpLastUsedStep')
-      .lean();
-    if (!user || Array.isArray(user)) return null;
-
-    // Type assertion for lean() result
-    const userObj = user as unknown as { _id: { toString(): string }; role?: any; [key: string]: any };
-
-    // Handle role - could be ObjectId, string, or already populated object
-    let roleData: { name: string; displayName?: string } | null = null;
-
-    if (userObj.role) {
-      // If role is already an object (populated), use it directly
-      if (typeof userObj.role === 'object' && userObj.role !== null && 'name' in userObj.role) {
-        roleData = {
-          name: (userObj.role as any).name,
-          displayName: (userObj.role as any).displayName,
-        };
-      }
-      // If role is a string (legacy data or invalid ObjectId), look up by name
-      else if (typeof userObj.role === 'string') {
-        const Role = (await import('@/models/Role')).default;
-        const roleDoc = await Role.findOne({ name: userObj.role }).lean();
-        if (roleDoc && !Array.isArray(roleDoc)) {
-          const roleObj = roleDoc as unknown as { name: string; displayName?: string };
-          roleData = {
-            name: roleObj.name,
-            displayName: roleObj.displayName,
-          };
-        }
-      }
-      // If role is an ObjectId, populate it
-      else {
-        try {
-          const Role = (await import('@/models/Role')).default;
-          const roleDoc = await Role.findById(userObj.role).lean();
-          if (roleDoc && !Array.isArray(roleDoc)) {
-            const roleObj = roleDoc as unknown as { name: string; displayName?: string };
-            roleData = {
-              name: roleObj.name,
-              displayName: roleObj.displayName,
-            };
-          }
-        } catch (populateError) {
-          // If populate fails (invalid ObjectId), try to find by name from session
-          if (session.role) {
-            const Role = (await import('@/models/Role')).default;
-            const roleDoc = await Role.findOne({ name: session.role }).lean();
-            if (roleDoc && !Array.isArray(roleDoc)) {
-              const roleObj = roleDoc as unknown as { name: string; displayName?: string };
-              roleData = {
-                name: roleObj.name,
-                displayName: roleObj.displayName,
-              };
-            }
-          }
-        }
-      }
-    }
-
-    // Use role name from populated data or fallback to session role
-    const roleName = roleData?.name || session.role || 'receptionist';
-
+    const { id, roleId, roleName, roleDisplayName, ...rest } = user;
     return {
-      ...userObj,
-      _id: userObj._id.toString(),
-      role: roleName, // Return role as string for compatibility
-      roleData: roleData, // Include full role data if available
+      ...rest,
+      _id: id,
+      role: roleName || session.role || 'receptionist',
+      roleData: { name: roleName, displayName: roleDisplayName },
     };
   } catch (error) {
     console.error('Failed to get user:', error);
@@ -724,18 +652,9 @@ const patientStateCache = new Map<string, { state: PatientSessionState | null; e
 async function loadPatientSessionState(patientId: string, options: { fresh?: boolean } = {}) {
   const cached = patientStateCache.get(patientId);
   if (!options.fresh && cached && cached.expires > Date.now()) return cached.state;
-  await connectDB();
-  const Patient = (await import('@/models/Patient')).default;
-  const patient = await Patient.findById(patientId)
-    .select('active sessionVersion revokedSessions')
-    .lean<{ active?: boolean; sessionVersion?: number; revokedSessions?: { jti: string }[] } | null>();
-  const state = patient
-    ? {
-        active: patient.active !== false,
-        sessionVersion: patient.sessionVersion ?? 0,
-        revoked: new Set((patient.revokedSessions ?? []).map((r) => r.jti)),
-      }
-    : null;
+  const { patientSessionState } = await import('@/lib/data/patient-auth');
+  const found = await patientSessionState(patientId);
+  const state = found ? { active: found.active, sessionVersion: found.sessionVersion, revoked: new Set(found.revoked) } : null;
   patientStateCache.set(patientId, { state, expires: Date.now() + SESSION_CHECK_TTL_MS });
   if (patientStateCache.size > 5000) {
     const now = Date.now();
@@ -754,11 +673,8 @@ const emcrAccountCache = new Map<string, { state: EmcrAccountState; expires: num
 async function loadEmcrAccountState(accountId: string, options: { fresh?: boolean } = {}): Promise<EmcrAccountState> {
   const cached = emcrAccountCache.get(accountId);
   if (!options.fresh && cached && cached.expires > Date.now()) return cached.state;
-  await connectDB();
-  const EmcrAccount = (await import('@/models/EmcrAccount')).default;
-  const account = await EmcrAccount.findById(accountId)
-    .select('disabled sessionVersion')
-    .lean<{ disabled?: boolean; sessionVersion?: number } | null>();
+  const { emcrAccountSessionRow } = await import('@/lib/data/emcr-accounts');
+  const account = await emcrAccountSessionRow(accountId);
   const state = { ok: !!account && !account.disabled, sessionVersion: account?.sessionVersion ?? 0 };
   emcrAccountCache.set(accountId, { state, expires: Date.now() + SESSION_CHECK_TTL_MS });
   if (emcrAccountCache.size > 5000) {
@@ -775,11 +691,8 @@ async function loadEmcrAccountState(accountId: string, options: { fresh?: boolea
  * password) or no account.
  */
 export async function emcrAccountPasswordChange(accountId: string): Promise<'pending' | 'done' | 'gone'> {
-  await connectDB();
-  const EmcrAccount = (await import('@/models/EmcrAccount')).default;
-  const account = await EmcrAccount.findById(accountId)
-    .select('mustChangePassword passwordSetAt disabled')
-    .lean<{ mustChangePassword?: boolean; passwordSetAt?: Date; disabled?: boolean } | null>();
+  const { emcrAccountSessionRow } = await import('@/lib/data/emcr-accounts');
+  const account = await emcrAccountSessionRow(accountId);
   if (!account || account.disabled || !account.passwordSetAt) return 'gone';
   return account.mustChangePassword ? 'pending' : 'done';
 }
@@ -794,9 +707,8 @@ export async function emcrAccountRefreshState(accountId: string): Promise<EmcrAc
 
 /** The account's current session version, read fresh (for issuing tokens; never cached). */
 export async function emcrAccountSessionVersion(accountId: string): Promise<number> {
-  await connectDB();
-  const EmcrAccount = (await import('@/models/EmcrAccount')).default;
-  const account = await EmcrAccount.findById(accountId).select('sessionVersion').lean<{ sessionVersion?: number } | null>();
+  const { emcrAccountSessionRow } = await import('@/lib/data/emcr-accounts');
+  const account = await emcrAccountSessionRow(accountId);
   return account?.sessionVersion ?? 0;
 }
 
@@ -806,38 +718,20 @@ export async function emcrAccountSessionVersion(accountId: string): Promise<numb
  * Patient.sessionVersion bumps of those flows never reach them. Returns the new version.
  */
 export async function revokeEmcrAccountSessions(accountId: string): Promise<number> {
-  await connectDB();
-  const EmcrAccount = (await import('@/models/EmcrAccount')).default;
-  const updated = await EmcrAccount.findByIdAndUpdate(
-    accountId,
-    { $inc: { sessionVersion: 1 } },
-    { new: true, projection: { sessionVersion: 1 } }
-  ).lean<{ sessionVersion?: number } | null>();
+  // Also revokes the live share links made through this account (a family member's summary),
+  // as a patient's own links end in revokeAllPatientAccess.
+  const { bumpEmcrAccountSessionVersion } = await import('@/lib/data/emcr-accounts');
+  const version = await bumpEmcrAccountSessionVersion(String(accountId));
   emcrAccountCache.delete(String(accountId));
-  // Share links made through this account (a family member's summary) end with its sessions,
-  // as a patient's own links do in revokeAllPatientAccess.
-  if (Types.ObjectId.isValid(accountId)) {
-    const HealthSummaryShareLink = (await import('@/models/HealthSummaryShareLink')).default;
-    const now = new Date();
-    await HealthSummaryShareLink.updateMany(
-      { account: new Types.ObjectId(accountId), revokedAt: null, expiresAt: { $gt: now } },
-      { $set: { revokedAt: now } }
-    );
-  }
-  return updated?.sessionVersion ?? 0;
+  return version;
 }
 
 /** Invalidate every patient token issued so far (e.g. after a password change). Returns the new version. */
 export async function revokePatientSessions(patientId: string): Promise<number> {
-  await connectDB();
-  const Patient = (await import('@/models/Patient')).default;
-  const updated = await Patient.findByIdAndUpdate(
-    patientId,
-    { $inc: { sessionVersion: 1 } },
-    { new: true, projection: { sessionVersion: 1 } }
-  ).lean<{ sessionVersion?: number } | null>();
+  const { bumpPatientSessionVersion } = await import('@/lib/data/patient-auth');
+  const version = await bumpPatientSessionVersion(String(patientId));
   patientStateCache.delete(String(patientId));
-  return updated?.sessionVersion ?? 0;
+  return version;
 }
 
 /**
@@ -850,11 +744,10 @@ export async function revokePatientToken(token: string | undefined): Promise<voi
   const jti = session?.jti;
   if (!session || typeof jti !== 'string') return;
   const exp = typeof session.exp === 'number' ? new Date(session.exp * 1000) : new Date(Date.now() + PATIENT_TOKEN_TTL_SECONDS * 1000);
-  await connectDB();
-  const Patient = (await import('@/models/Patient')).default;
+  if (!OBJECT_ID_FORMAT.test(session.patientId)) return;
+  const { addRevokedPatientToken } = await import('@/lib/data/patient-auth');
   // Entries past their token's expiry are dropped as new ones are added.
-  await Patient.updateOne({ _id: session.patientId }, { $pull: { revokedSessions: { exp: { $lt: new Date() } } } });
-  await Patient.updateOne({ _id: session.patientId }, { $push: { revokedSessions: { jti, exp } } });
+  await addRevokedPatientToken(session.patientId, jti, exp);
   patientStateCache.delete(String(session.patientId));
 }
 
@@ -876,6 +769,7 @@ export async function verifyPatientSession(
     const p = payload as Record<string, unknown>;
     if (
       typeof p.patientId !== 'string' ||
+      !OBJECT_ID_FORMAT.test(p.patientId) ||
       p.type !== 'patient' ||
       (p.typ !== undefined && p.typ !== 'patient') ||
       p.userId !== undefined

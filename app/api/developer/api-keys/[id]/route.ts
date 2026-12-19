@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import ApiKey from '@/models/ApiKey';
+import { revokeApiKey } from '@/lib/data/developer';
 import { isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { requireDeveloperAdmin } from '@/lib/api/developer-session';
 import { createAuditLog } from '@/lib/audit';
@@ -12,12 +11,7 @@ export async function DELETE(_request: NextRequest, { params }: { params: Promis
   const { id } = await params;
   if (!isValidId(id)) return notFound('API key');
 
-  await connectDB();
-  const key = await ApiKey.findOneAndUpdate(
-    { _id: id, tenantId: ctx.tenantObjectId, revokedAt: null },
-    { $set: { revokedAt: new Date() } },
-    { new: true, projection: { name: 1, preview: 1 } }
-  ).lean<any>();
+  const key = await revokeApiKey(id.toLowerCase(), ctx.tenantId);
   if (!key) return notFound('API key');
 
   await createAuditLog({

@@ -1,11 +1,9 @@
 // Membership Expiry Automation
 // Sends renewal reminders before membership expires and auto-expires past-due memberships.
 
-import connectDB from '@/lib/mongodb';
-import Membership from '@/models/Membership';
+import { expireLapsedMemberships, membershipsEndingSoon, setExpiryReminders } from '@/lib/data/memberships';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { sendSMS } from '@/lib/sms';
-import { Types } from 'mongoose';
 import {
   forEachTenant,
   pendingThreshold,
@@ -15,6 +13,7 @@ import {
   BATCH_LIMIT,
   type AutomationTenant,
 } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 const REMINDER_DAYS = [30, 14, 7, 3, 1]; // Days before expiry to send reminders
 
@@ -44,19 +43,10 @@ async function processTenant(tenant: AutomationTenant): Promise<MembershipExpiry
   // 1. Reminders for upcoming expiries (each threshold once; a missed run catches up)
   try {
     const maxReminderDate = new Date(now.getTime() + 31 * 24 * 60 * 60 * 1000);
-    const memberships = await Membership.find({
-      tenantId: tenant.tenantObjectId,
-      status: 'active',
-      expiryDate: { $gte: now, $lte: maxReminderDate },
-    })
-      .populate('patient', 'firstName lastName email phone')
-      .sort({ expiryDate: 1 })
-      .limit(BATCH_LIMIT);
+    const memberships = await membershipsEndingSoon(tenant.tenantId, now, maxReminderDate, BATCH_LIMIT);
 
-    for (const membership of memberships) {
+    for (const { row: membership, patient } of memberships) {
       result.reminders.processed++;
-
-      const patient = membership.patient as any;
       if (!patient || !membership.expiryDate) continue;
 
       const expiryDate = membership.expiryDate;
@@ -79,7 +69,7 @@ async function processTenant(tenant: AutomationTenant): Promise<MembershipExpiry
 
       try {
         if (patient.phone) {
-          await sendSMS({ tenantId: tenant.tenantObjectId, category: 'promotional', template: 'membership-expiry', patientId: patient._id, to: patient.phone, message: smsMessage });
+          await sendSMS({ tenantId: tenant.tenantId, category: 'promotional', template: 'membership-expiry', patientId: patient._id, to: patient.phone, message: smsMessage });
         }
 
         if (patient.email) {
@@ -111,17 +101,9 @@ async function processTenant(tenant: AutomationTenant): Promise<MembershipExpiry
       }
 
       try {
-        await Membership.updateOne(
-          { _id: membership._id, tenantId: tenant.tenantObjectId },
-          {
-            $set: {
-              expiryRemindersSent: Array.from(new Set([...sentLevels, ...due.crossed])),
-              expiryRemindersFor: expiryDate,
-            },
-          }
-        );
+        await setExpiryReminders(tenant.tenantId, membership.id, Array.from(new Set([...sentLevels, ...due.crossed])), expiryDate);
       } catch (err) {
-        result.errors.push(`Marker for membership ${membership._id}: ${errorMessage(err)}`);
+        result.errors.push(`Marker for membership ${membership.id}: ${errorMessage(err)}`);
       }
     }
   } catch (err: unknown) {
@@ -130,12 +112,9 @@ async function processTenant(tenant: AutomationTenant): Promise<MembershipExpiry
 
   // 2. Auto-expire past-due memberships
   try {
-    const expired = await Membership.updateMany(
-      { tenantId: tenant.tenantObjectId, status: 'active', expiryDate: { $lt: now } },
-      { $set: { status: 'expired' } }
-    );
-    result.expired.processed = expired.matchedCount ?? 0;
-    result.expired.updated = expired.modifiedCount ?? 0;
+    const updated = await expireLapsedMemberships(tenant.tenantId, now);
+    result.expired.processed = updated;
+    result.expired.updated = updated;
   } catch (err: unknown) {
     result.errors.push(`Auto-expire failed: ${errorMessage(err)}`);
   }
@@ -148,10 +127,8 @@ async function processTenant(tenant: AutomationTenant): Promise<MembershipExpiry
  * Without a tenantId every active tenant is processed.
  */
 export async function sendMembershipExpiryReminders(
-  tenantId?: Types.ObjectId | string
+  tenantId?: IdLike | string
 ): Promise<MembershipExpiryResult> {
-  await connectDB();
-
   const total: MembershipExpiryResult = {
     reminders: { processed: 0, sent: 0, failed: 0 },
     expired: { processed: 0, updated: 0 },

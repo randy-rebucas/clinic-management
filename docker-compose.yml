@@ -17,5 +17,26 @@ services:
       timeout: 5s
       retries: 20
 
+  # PostgreSQL target for the MongoDB -> Postgres migration (branch feat/postgres).
+  #   pnpm db:pg:up   start it
+  postgres:
+    image: postgres:17
+    container_name: clinic-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: clinic
+      POSTGRES_PASSWORD: clinic
+      POSTGRES_DB: clinic_management
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - clinic-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U clinic -d clinic_management"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
 volumes:
   clinic-mongo-data:
+  clinic-postgres-data:

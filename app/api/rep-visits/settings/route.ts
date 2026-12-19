@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Settings from '@/models/Settings';
+import { getRepVisitSettingsRaw, saveRepVisitSettings } from '@/lib/data/settings';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
@@ -12,9 +11,7 @@ export async function GET() {
     const ctx = await requireTenantSession();
     if (isTenantSessionError(ctx)) return ctx;
     if (!isAdmin(ctx.session)) return refuseAccess(ctx.session, 'Admin access required', 'medical-representatives');
-    await connectDB();
-    const doc = await Settings.findOne({ tenantId: ctx.tenantObjectId }).select('repVisitSettings').lean<any>();
-    return NextResponse.json({ success: true, data: normalizeRepVisitSettings(doc?.repVisitSettings) });
+    return NextResponse.json({ success: true, data: normalizeRepVisitSettings(await getRepVisitSettingsRaw(ctx.tenantId)) });
   } catch (error) {
     console.error('Get rep visit settings error:', error);
     return NextResponse.json({ success: false, error: 'Failed to load rep visiting hours' }, { status: 500 });
@@ -36,13 +33,8 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ success: false, error: 'Add at least one visiting window before turning rep booking on.' }, { status: 400 });
     }
 
-    await connectDB();
-    // The Settings document normally exists (made at onboarding); upsert keeps this safe if not.
-    await Settings.updateOne(
-      { tenantId: ctx.tenantObjectId },
-      { $set: { repVisitSettings: parsed.data }, $setOnInsert: { tenantId: ctx.tenantObjectId } },
-      { upsert: true }
-    );
+    // The settings row normally exists (made at onboarding); this creates it if not.
+    await saveRepVisitSettings(ctx.tenantId, parsed.data);
     return NextResponse.json({ success: true, data: parsed.data, message: 'Rep visiting hours saved' });
   } catch (error) {
     console.error('Save rep visit settings error:', error);

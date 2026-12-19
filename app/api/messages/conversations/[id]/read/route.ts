@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Conversation from '@/models/Conversation';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
+import { markConversationRead, markConversationUnread } from '@/lib/data/chat';
 
 /** Mark the conversation read for the caller. */
 export async function POST(
@@ -11,19 +9,13 @@ export async function POST(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Conversation');
 
-    const me = new Types.ObjectId(session.userId);
-    const result = await Conversation.updateOne(
-      { _id: id, tenantId: tenantObjectId, 'members.user': me },
-      { $set: { 'members.$.unread': 0, 'members.$.lastReadAt': new Date() } }
-    );
-    if (result.matchedCount === 0) return notFound('Conversation');
+    if (!(await markConversationRead(tenantId, session.userId, id))) return notFound('Conversation');
 
     return NextResponse.json({ success: true });
   } catch (error: any) {
@@ -39,19 +31,13 @@ export async function DELETE(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Conversation');
 
-    const me = new Types.ObjectId(session.userId);
-    const result = await Conversation.updateOne(
-      { _id: id, tenantId: tenantObjectId, members: { $elemMatch: { user: me, hidden: { $ne: true } } } },
-      { $max: { 'members.$.unread': 1 } }
-    );
-    if (result.matchedCount === 0) return notFound('Conversation');
+    if (!(await markConversationUnread(tenantId, session.userId, id))) return notFound('Conversation');
 
     return NextResponse.json({ success: true });
   } catch (error: any) {

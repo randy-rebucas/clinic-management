@@ -1,5 +1,4 @@
 import 'server-only';
-import type { Types } from 'mongoose';
 import { normalizePhone } from '@/lib/phone';
 import { isMinor } from '@/lib/patient-family';
 import type { PatientTokenClaims } from '@/app/lib/dal';
@@ -16,7 +15,7 @@ type OtpPatient = { phone?: string | null; dateOfBirth?: unknown; tenantIds?: un
 export function otpSignInScope(
   patient: OtpPatient,
   phone: string,
-  tenantId?: Types.ObjectId
+  tenantId?: string
 ): { claims: PatientTokenClaims; linkRecords: boolean } | null {
   const proven = normalizePhone(phone);
   if (proven && patient.phone && normalizePhone(patient.phone) === proven) {

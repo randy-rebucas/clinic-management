@@ -1,10 +1,6 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Settings from '@/models/Settings';
-import Tenant from '@/models/Tenant';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
+import { findSettings } from '@/lib/data/settings';
+import { activeClinicTenant, bookedSlotCounts as slotCounts, bumpRepVisitMetrics } from '@/lib/data/rep-field';
 import { notifyStaff } from '@/lib/notify';
 import { notifyRep } from '@/lib/rep-notify';
 import { normalizeRepVisitSettings, localNow, slotsForDay, type RepVisitSettings } from '@/lib/rep-visit-rules';
@@ -41,16 +37,13 @@ function locationOf(tenant: any, settings: any): string {
 }
 
 /** A clinic's rep-visit settings with what the rep app shows about the clinic. Null if the clinic is not active. */
-export async function getClinicForReps(tenantId: string | Types.ObjectId): Promise<ClinicForReps | null> {
-  await connectDB();
-  const tid = new Types.ObjectId(String(tenantId));
-  const [tenant, settings] = await Promise.all([
-    Tenant.findOne({ _id: tid, status: 'active' }).select('name displayName address').lean<any>(),
-    Settings.findOne({ tenantId: tid }).select('clinicName clinicAddress repVisitSettings generalSettings.timezone').lean<any>(),
-  ]);
+export async function getClinicForReps(tenantId: string | { toString(): string }): Promise<ClinicForReps | null> {
+  const tid = String(tenantId).toLowerCase();
+  const tenant = await activeClinicTenant(tid);
   if (!tenant) return null;
+  const settings = (await findSettings(tid)) as any;
   return {
-    id: String(tid),
+    id: tid,
     name: tenant.displayName || tenant.name,
     location: locationOf(tenant, settings) || '—',
     timezone: settings?.generalSettings?.timezone || 'Asia/Manila',
@@ -59,14 +52,8 @@ export async function getClinicForReps(tenantId: string | Types.ObjectId): Promi
 }
 
 /** Approved visits per start time at a clinic on a day (the stored UTC-midnight date). */
-export async function bookedSlotCounts(clinicId: string | Types.ObjectId, date: Date, excludeVisitId?: string): Promise<Record<string, number>> {
-  const match: Record<string, unknown> = { clinicId: new Types.ObjectId(String(clinicId)), date, status: 'scheduled' };
-  if (excludeVisitId) match._id = { $ne: new Types.ObjectId(excludeVisitId) };
-  const rows = await MedicalRepresentativeVisit.aggregate<{ _id: string; n: number }>([
-    { $match: match },
-    { $group: { _id: '$time', n: { $sum: 1 } } },
-  ]);
-  return Object.fromEntries(rows.map((r) => [r._id, r.n]));
+export async function bookedSlotCounts(clinicId: string | { toString(): string }, date: Date, excludeVisitId?: string): Promise<Record<string, number>> {
+  return slotCounts(String(clinicId), date, excludeVisitId);
 }
 
 /** Slots left at `time` on `date`, honouring the clinic's hours, horizon and the clinic's "now". */
@@ -152,11 +139,5 @@ export async function notifyRepOfVisit(visit: VisitLike, event: RepEvent, note?:
 /** Keep the rep's visit counters (shown to clinics) in step with a clinic visit closing. */
 export async function bumpRepMetrics(medicalRepresentativeId: unknown, outcome: 'completed' | 'cancelled') {
   if (!medicalRepresentativeId) return;
-  await MedicalRepresentative.updateOne(
-    { _id: medicalRepresentativeId },
-    {
-      $inc: { 'performanceMetrics.totalVisits': 1, [`performanceMetrics.${outcome}Visits`]: 1 },
-      $set: { 'performanceMetrics.lastUpdated': new Date() },
-    }
-  );
+  await bumpRepVisitMetrics(String(medicalRepresentativeId), outcome);
 }

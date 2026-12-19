@@ -1,10 +1,7 @@
 import { redirect } from 'next/navigation';
-import connectDB from '@/lib/mongodb';
-import Doctor from '@/models/Doctor';
-import '@/models/Specialization';
+import { listDoctorSummaries } from '@/lib/data/doctors';
 import { verifySession } from '@/app/lib/dal';
 import { denyPage, getPermissionChecker } from '@/app/lib/auth-helpers';
-import { tenantFilter } from '@/lib/api/tenant-session';
 
 export interface SchedulingDoctor {
   _id: string;
@@ -16,21 +13,14 @@ export interface SchedulingDoctor {
 
 /** The clinic's doctors as names and specialty only, for scheduling and queue screens. */
 export async function loadClinicDoctors(tenantId: string): Promise<SchedulingDoctor[]> {
-  await connectDB();
-  const rows = await Doctor.find(tenantFilter(tenantId))
-    .select('firstName lastName status specializationId')
-    .populate('specializationId', 'name')
-    .sort({ lastName: 1, firstName: 1 })
-    .lean();
-  return (rows as unknown as { _id: unknown; firstName?: string; lastName?: string; status?: string; specializationId?: { name?: string } | null }[]).map(
-    (d) => ({
-      _id: String(d._id),
-      firstName: d.firstName ?? '',
-      lastName: d.lastName ?? '',
-      status: d.status,
-      specializationId: d.specializationId?.name ? { name: String(d.specializationId.name) } : null,
-    })
-  );
+  const rows = await listDoctorSummaries(tenantId);
+  return rows.map((d) => ({
+    _id: d.id,
+    firstName: d.firstName ?? '',
+    lastName: d.lastName ?? '',
+    status: d.status,
+    specializationId: d.specialization ? { name: d.specialization } : null,
+  }));
 }
 
 /**

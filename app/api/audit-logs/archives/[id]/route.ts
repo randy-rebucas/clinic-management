@@ -1,20 +1,19 @@
 import { NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import AuditLogArchive from '@/models/AuditLogArchive';
+import { getAuditArchive } from '@/lib/data/audit';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { readAuditArchive } from '@/lib/audit-archive';
 import { createAuditLog } from '@/lib/audit';
 
 /**
- * Download one archived audit log month: gzipped JSON lines, one entry per line, in canonical
- * Extended JSON (the database backup format).
+ * Download one archived audit log month: gzipped JSON lines, one entry per line (see
+ * lib/audit-archive.ts for the format).
  * GET /api/audit-logs/archives/:id
  */
 export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
   if (!isAdmin(session)) {
     return refuseAccess(session, 'Only clinic administrators can read the audit log', 'audit-log');
   }
@@ -23,10 +22,7 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
   if (!isValidId(id)) return notFound('Archive');
 
   try {
-    await connectDB();
-    const archive = await AuditLogArchive.findOne({ _id: id, tenantId: tenantObjectId })
-      .select('month pathname entries')
-      .lean();
+    const archive = await getAuditArchive(id.toLowerCase(), tenantId);
     if (!archive) return notFound('Archive');
 
     const file = await readAuditArchive(archive);

@@ -1,4 +1,4 @@
-import { ITenantSettings } from '@/models/Tenant';
+import { ITenantSettings } from '@/lib/domain/Tenant';
 
 /**
  * Get currency symbol for a currency code

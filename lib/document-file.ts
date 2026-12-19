@@ -1,6 +1,6 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
-import DocumentModel from '@/models/Document';
+import { markDocumentDeleted } from '@/lib/data/documents';
 import { fetchCloudinaryAsset, cloudinaryRefFromStored, deleteFromCloudinary, isCloudinaryConfigured, CloudinaryAssetRef } from '@/lib/cloudinary';
 
 /**
@@ -84,34 +84,18 @@ export async function removeDocumentFile(doc: { url?: string; metadata?: any }):
   };
 }
 
-/** Records of deleted documents whose Cloudinary file may still exist. */
-export const PENDING_FILE_REMOVAL = {
-  status: 'deleted',
-  'metadata.cloudinaryPublicId': { $exists: true },
-  'metadata.fileRemovedAt': { $exists: false },
-} as const;
-
 /**
  * Delete a document the way the app always does: the record stays for the audit trail, the
  * file goes. A Cloudinary file is removed (or left marked for retry), and an inline file
  * (stored in the record as a data URL) is wiped with any OCR text. Null when no record matches.
  */
 export async function softDeleteDocument(
-  filter: Record<string, unknown>,
-  document: { url?: string; metadata?: any },
+  target: { tenantId: string; id: string },
+  document: { url?: string | null; metadata?: any },
   userId: string
 ): Promise<{ deleted: { _id: unknown; documentCode?: string; status: string } | null; fileGone: boolean }> {
-  const { gone, fields } = await removeDocumentFile(document);
-  const deleted = await DocumentModel.findOneAndUpdate(
-    filter,
-    {
-      $set: { status: 'deleted', url: 'removed:', lastModifiedBy: userId, lastModifiedDate: new Date(), ...fields },
-      $unset: { ocrText: 1, thumbnailUrl: 1 },
-    },
-    { new: true }
-  )
-    .select('_id documentCode status')
-    .lean<{ _id: unknown; documentCode?: string; status: string } | null>();
+  const { gone, fields } = await removeDocumentFile({ url: document.url ?? undefined, metadata: document.metadata ?? undefined });
+  const deleted = await markDocumentDeleted(target.tenantId, target.id, userId, fields);
   return { deleted, fileGone: gone };
 }
 

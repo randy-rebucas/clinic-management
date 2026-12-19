@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
+import { clinicForValidation } from '@/lib/data/subscriptions';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 
 /**
@@ -61,12 +60,8 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
     // Load tenant + subscription — no staff auth required (public endpoint)
-    const tenant = await Tenant.findOne({ subdomain: rawSubdomain })
-      .select('name displayName subdomain status settings address subscription')
-      .lean() as any;
+    const tenant = await clinicForValidation(rawSubdomain);
 
     // ── 1. Existence check ──────────────────────────────────────────────────
     if (!tenant) {
@@ -105,7 +100,7 @@ export async function GET(request: NextRequest) {
       success: true,
       valid: true,
       tenant: {
-        id: String(tenant._id),
+        id: tenant.id,
         name: tenant.name,
         displayName: tenant.displayName || tenant.name,
         subdomain: tenant.subdomain,
@@ -113,7 +108,7 @@ export async function GET(request: NextRequest) {
         city: tenant.address?.city ?? null,
         state: tenant.address?.state ?? null,
         country: tenant.address?.country ?? null,
-        logo: tenant.settings?.logo ?? null,
+        logo: tenant.logo ?? null,
       },
       // Public and unauthenticated: only whether the clinic is open, never its plan or expiry
       // (who is on a trial or about to lapse is a target list).

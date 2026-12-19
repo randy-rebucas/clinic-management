@@ -5,56 +5,10 @@ import 'server-only';
 
 import { cache } from 'react';
 import { headers } from 'next/headers';
-import connectDB from '@/lib/mongodb';
-import Tenant, { ITenant } from '@/models/Tenant';
-import { Types } from 'mongoose';
 import { extractSubdomain } from '@/lib/subdomain';
+import { findActiveTenantBySubdomain as findActiveTenant, findTenantSubdomain, type TenantData } from '@/lib/data/tenants';
 
-// Type for lean tenant result from database
-type TenantLean = {
-  _id: Types.ObjectId;
-  name: string;
-  subdomain: string;
-  displayName?: string;
-  status: 'active' | 'inactive' | 'suspended';
-  settings?: {
-    timezone?: string;
-    currency?: string;
-    dateFormat?: string;
-    logo?: string;
-    primaryColor?: string;
-    secondaryColor?: string;
-  };
-  subscription?: {
-    plan?: string;
-    status?: 'active' | 'cancelled' | 'expired';
-    expiresAt?: Date;
-  };
-  createdAt?: Date;
-  updatedAt?: Date;
-};
-
-// Type for tenant data returned in context (with string _id)
-export type TenantData = {
-  _id: string;
-  name: string;
-  subdomain: string;
-  displayName?: string;
-  status: 'active' | 'inactive' | 'suspended';
-  settings?: {
-    timezone?: string;
-    currency?: string;
-    dateFormat?: string;
-    logo?: string;
-    primaryColor?: string;
-    secondaryColor?: string;
-  };
-  subscription?: {
-    plan?: string;
-    status?: 'active' | 'cancelled' | 'expired';
-    expiresAt?: Date | string;
-  };
-};
+export type { TenantData };
 
 export interface TenantContext {
   tenantId: string | null;
@@ -70,17 +24,13 @@ export { extractSubdomain };
  * ago is found at once. Other instances see a change (suspension, settings) within the TTL.
  */
 const TENANT_CACHE_TTL_MS = 60 * 1000;
-const tenantBySubdomain = new Map<string, { tenant: TenantLean; expires: number }>();
+const tenantBySubdomain = new Map<string, { tenant: TenantData; expires: number }>();
 
-async function findActiveTenantBySubdomain(subdomain: string): Promise<TenantLean | null> {
+async function findActiveTenantBySubdomain(subdomain: string): Promise<TenantData | null> {
   const hit = tenantBySubdomain.get(subdomain);
   if (hit && hit.expires > Date.now()) return hit.tenant;
 
-  await connectDB();
-  const tenant = await Tenant.findOne({
-    subdomain,
-    status: 'active'
-  }).select('_id name subdomain displayName status settings subscription').lean() as TenantLean | null;
+  const tenant = await findActiveTenant(subdomain);
 
   if (tenant) tenantBySubdomain.set(subdomain, { tenant, expires: Date.now() + TENANT_CACHE_TTL_MS });
   else tenantBySubdomain.delete(subdomain);
@@ -122,23 +72,7 @@ export const getTenantContext = cache(async (): Promise<TenantContext> => {
       };
     }
 
-    return {
-      tenantId: tenant._id.toString(),
-      subdomain: tenant.subdomain,
-      tenant: {
-        _id: tenant._id.toString(),
-        name: tenant.name,
-        subdomain: tenant.subdomain,
-        displayName: tenant.displayName,
-        status: tenant.status,
-        settings: tenant.settings,
-        subscription: tenant.subscription ? {
-          plan: tenant.subscription.plan,
-          status: tenant.subscription.status,
-          expiresAt: tenant.subscription.expiresAt,
-        } : undefined,
-      },
-    };
+    return { tenantId: tenant._id, subdomain: tenant.subdomain, tenant };
   } catch (error) {
     console.error('Error getting tenant context:', error);
     return {
@@ -167,22 +101,10 @@ const subdomainById = new Map<string, string>();
 export async function getTenantSubdomain(tenantId: string): Promise<string> {
   const known = subdomainById.get(tenantId);
   if (known) return known;
-  await connectDB();
-  const tenant = await Tenant.findById(tenantId).select('subdomain').lean<{ subdomain?: string } | null>();
-  if (!tenant?.subdomain) throw new Error(`Clinic ${tenantId} has no subdomain`);
-  subdomainById.set(tenantId, tenant.subdomain);
-  return tenant.subdomain;
-}
-
-export async function getTenantBySlug(slug: string): Promise<ITenant | null> {
-  try {
-    await connectDB();
-    const tenant = await Tenant.findOne({ slug: slug.toLowerCase(), status: 'active' }).lean<ITenant | null>();
-    return tenant;
-  } catch (error) {
-    console.error('Error getting tenant by slug:', error);
-    return null;
-  }
+  const subdomain = await findTenantSubdomain(tenantId);
+  if (!subdomain) throw new Error(`Clinic ${tenantId} has no subdomain`);
+  subdomainById.set(tenantId, subdomain);
+  return subdomain;
 }
 
 /**
@@ -190,29 +112,7 @@ export async function getTenantBySlug(slug: string): Promise<ITenant | null> {
  */
 export async function verifyTenant(subdomain: string): Promise<TenantData | null> {
   try {
-    await connectDB();
-    const tenant = await Tenant.findOne({ 
-      subdomain: subdomain.toLowerCase(),
-      status: 'active'
-    }).select('_id name subdomain displayName status settings subscription').lean() as TenantLean | null;
-
-    if (!tenant) {
-      return null;
-    }
-
-    return {
-      _id: tenant._id.toString(),
-      name: tenant.name,
-      subdomain: tenant.subdomain,
-      displayName: tenant.displayName,
-      status: tenant.status,
-      settings: tenant.settings,
-      subscription: tenant.subscription ? {
-        plan: tenant.subscription.plan,
-        status: tenant.subscription.status,
-        expiresAt: tenant.subscription.expiresAt,
-      } : undefined,
-    };
+    return await findActiveTenant(subdomain.toLowerCase());
   } catch (error) {
     console.error('Error verifying tenant:', error);
     return null;

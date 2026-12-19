@@ -3,26 +3,21 @@
  * Middleware and utilities to enforce subscription limitations
  */
 
-import connectDB from '@/lib/mongodb';
 import { checkSubscriptionStatus } from '@/lib/subscription';
 import { getSubscriptionLimitations, checkLimit, hasFeature } from '@/lib/subscription-packages';
 import { checkGracePeriod, isActionAllowed } from '@/lib/subscription-grace-period';
-import Patient from '@/models/Patient';
-import User from '@/models/User';
-import Doctor from '@/models/Doctor';
-import Appointment from '@/models/Appointment';
-import Visit from '@/models/Visit';
-import SmsUsage from '@/models/SmsUsage';
-import { Types } from 'mongoose';
+import { countOpenTenantUsers } from '@/lib/data/users';
+import { countActiveDoctors } from '@/lib/data/doctors';
+import { countClinicPatients } from '@/lib/data/patients';
+import { countAppointmentsCreated } from '@/lib/data/appointments';
+import { countVisitsCreated } from '@/lib/data/visits';
+import { smsSegmentsUsed } from '@/lib/data/sms';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { clinicMonth, dayRangeInTz, monthRangeInTz } from '@/lib/tz';
-
-function tid(tenantId: string | Types.ObjectId): Types.ObjectId {
-  return new Types.ObjectId(String(tenantId));
-}
+import { type IdLike } from '@/lib/db/ids';
 
 /** Clinic-local month start and day window, so limits reset at the clinic's midnight. */
-async function clinicWindows(tenantId: string | Types.ObjectId, now = new Date()) {
+async function clinicWindows(tenantId: string | IdLike, now = new Date()) {
   const tz = await getTenantTimezone(tenantId);
   const month = monthRangeInTz(now, tz);
   const day = dayRangeInTz(now, tz);
@@ -42,7 +37,7 @@ export interface LimitCheckResult {
  * Check if tenant can perform an action based on subscription limits
  */
 export async function checkSubscriptionLimit(
-  tenantId: string | Types.ObjectId,
+  tenantId: string | IdLike,
   action: 'createPatient' | 'createUser' | 'createDoctor' | 'createAppointment' | 'createVisit' | 'useFeature',
   featureName?: string
 ): Promise<{
@@ -53,8 +48,6 @@ export async function checkSubscriptionLimit(
   remaining?: number | null;
 }> {
   try {
-    await connectDB();
-
     // Get subscription status
     const subscriptionStatus = await checkSubscriptionStatus(tenantId);
     
@@ -122,32 +115,27 @@ export async function checkSubscriptionLimit(
     switch (action) {
       case 'createPatient':
         limitType = 'patients';
-        currentCount = await Patient.countDocuments({ tenantIds: tid(tenantId) });
+        currentCount = await countClinicPatients(String(tenantId));
         break;
       
       case 'createUser':
         limitType = 'users';
-        currentCount = await User.countDocuments({ tenantId: tid(tenantId), status: { $ne: 'inactive' } });
+        currentCount = await countOpenTenantUsers(String(tenantId));
         break;
       
       case 'createDoctor':
         limitType = 'doctors';
-        currentCount = await Doctor.countDocuments({ tenantId: tid(tenantId), status: 'active' });
+        currentCount = await countActiveDoctors(String(tenantId));
         break;
       
       case 'createAppointment': {
         // Check both monthly and daily limits
         const { startOfMonth, startOfDay, endOfDay } = await clinicWindows(tenantId, now);
 
-        const monthlyCount = await Appointment.countDocuments({
-          tenantId: tid(tenantId),
-          createdAt: { $gte: startOfMonth },
-        });
-
-        const dailyCount = await Appointment.countDocuments({
-          tenantId: tid(tenantId),
-          createdAt: { $gte: startOfDay, $lte: endOfDay },
-        });
+        const [monthlyCount, dailyCount] = await Promise.all([
+          countAppointmentsCreated(String(tenantId), startOfMonth),
+          countAppointmentsCreated(String(tenantId), startOfDay, endOfDay),
+        ]);
 
         // Check monthly limit
         const monthlyLimit = await checkLimit(plan, 'appointmentsPerMonth', monthlyCount);
@@ -179,10 +167,7 @@ export async function checkSubscriptionLimit(
       case 'createVisit': {
         limitType = 'visitsPerMonth';
         const { startOfMonth: visitStartOfMonth } = await clinicWindows(tenantId, now);
-        currentCount = await Visit.countDocuments({
-          tenantId: tid(tenantId),
-          createdAt: { $gte: visitStartOfMonth },
-        });
+        currentCount = await countVisitsCreated(String(tenantId), visitStartOfMonth);
         break;
       }
       
@@ -225,7 +210,7 @@ export async function checkSubscriptionLimit(
 /**
  * Get current usage statistics for a tenant
  */
-export async function getSubscriptionUsage(tenantId: string | Types.ObjectId): Promise<{
+export async function getSubscriptionUsage(tenantId: string | IdLike): Promise<{
   patients: { current: number; limit: number | null; remaining: number | null };
   users: { current: number; limit: number | null; remaining: number | null };
   doctors: { current: number; limit: number | null; remaining: number | null };
@@ -236,14 +221,11 @@ export async function getSubscriptionUsage(tenantId: string | Types.ObjectId): P
   storage: { currentGB: number; limitGB: number | null; remainingGB: number | null; percentageUsed: number; exceeded: boolean };
 }> {
   try {
-    await connectDB();
-
     const subscriptionStatus = await checkSubscriptionStatus(tenantId);
     const plan = subscriptionStatus.plan || 'trial';
     const limitations = getSubscriptionLimitations(plan);
 
     const { startOfMonth, startOfDay, endOfDay } = await clinicWindows(tenantId);
-    const tenantObjectId = tid(tenantId);
 
     const timezone = await getTenantTimezone(tenantId);
 
@@ -256,29 +238,20 @@ export async function getSubscriptionUsage(tenantId: string | Types.ObjectId): P
       visitsThisMonth,
       smsUsage,
     ] = await Promise.all([
-      Patient.countDocuments({ tenantIds: tenantObjectId }),
-      User.countDocuments({ tenantId: tenantObjectId, status: { $ne: 'inactive' } }),
-      Doctor.countDocuments({ tenantId: tenantObjectId, status: 'active' }),
-      Appointment.countDocuments({
-        tenantId: tenantObjectId,
-        createdAt: { $gte: startOfMonth },
-      }),
-      Appointment.countDocuments({
-        tenantId: tenantObjectId,
-        createdAt: { $gte: startOfDay, $lte: endOfDay },
-      }),
-      Visit.countDocuments({
-        tenantId: tenantObjectId,
-        createdAt: { $gte: startOfMonth },
-      }),
-      SmsUsage.findOne({ tenantId: tenantObjectId, month: clinicMonth(timezone) }).select('segments').lean<{ segments: number } | null>(),
+      countClinicPatients(String(tenantId)),
+      countOpenTenantUsers(String(tenantId)),
+      countActiveDoctors(String(tenantId)),
+      countAppointmentsCreated(String(tenantId), startOfMonth),
+      countAppointmentsCreated(String(tenantId), startOfDay, endOfDay),
+      countVisitsCreated(String(tenantId), startOfMonth),
+      smsSegmentsUsed(String(tenantId), clinicMonth(timezone)),
     ]);
 
     // Get storage usage
     const { calculateStorageUsage } = await import('@/lib/storage-tracking');
     const storageUsage = await calculateStorageUsage(tenantId);
 
-    const smsThisMonth = smsUsage?.segments ?? 0;
+    const smsThisMonth = smsUsage;
 
     return {
       patients: {

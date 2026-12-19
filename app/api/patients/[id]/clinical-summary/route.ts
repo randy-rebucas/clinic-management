@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
-import Prescription from '@/models/Prescription';
-import LabResult from '@/models/LabResult';
+import { patientPrescriptions } from '@/lib/data/prescriptions';
+import { labFields, patientLabs } from '@/lib/data/lab-results';
 import { getPermissionChecker, refuseAccess } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
+import { getClinicPatient } from '@/lib/data/patients';
+import { patientVisits, pickFields } from '@/lib/data/visits';
 
 /**
  * What a clinician needs beside a note they are writing: who the patient is (age, sex), what
@@ -24,43 +23,42 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   }
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Patient');
 
     // The visit being edited, so "last visits" means the ones before it.
     const exclude = request.nextUrl.searchParams.get('excludeVisit');
 
-    const patient = await Patient.findOne(patientTenantFilter(tenantId, { _id: id }))
-      .select('firstName lastName patientCode dateOfBirth sex phone allergies preExistingConditions')
-      .lean();
-    if (!patient) return notFound('Patient');
+    const record = await getClinicPatient(tenantId, id);
+    if (!record) return notFound('Patient');
+    const patient: Record<string, unknown> = { _id: record._id };
+    for (const f of ['firstName', 'lastName', 'patientCode', 'dateOfBirth', 'sex', 'phone', 'allergies', 'preExistingConditions']) {
+      if (record[f] !== undefined) patient[f] = record[f];
+    }
 
     const [visits, prescriptions, labs] = await Promise.all([
-      Visit.find(
-        tenantFilter(tenantId, {
-          patient: id,
-          status: { $nin: ['cancelled', 'draft'] },
-          ...(exclude && isValidId(exclude) ? { _id: { $ne: exclude } } : {}),
-        })
-      )
-        .sort({ date: -1 })
-        .limit(3)
-        .select('visitCode date chiefComplaint diagnoses vitals status')
-        .lean(),
+      patientVisits(tenantId, id, {
+        statusNotIn: ['cancelled', 'draft'],
+        excludeId: exclude && isValidId(exclude) ? exclude : undefined,
+        limit: 3,
+      }).then((rows) => rows.map((v) => pickFields(v, ['visitCode', 'date', 'chiefComplaint', 'diagnoses', 'vitals', 'status']))),
       can('prescriptions', 'read')
-        ? Prescription.find(tenantFilter(tenantId, { patient: id, status: { $in: ['active', 'partially-dispensed'] } }))
-            .sort({ issuedAt: -1 })
-            .limit(5)
-            .select('prescriptionCode issuedAt status medications.name medications.dose medications.frequency')
-            .lean()
+        ? patientPrescriptions(tenantId, id, { statuses: ['active', 'partially-dispensed'], limit: 5 }).then((rows) =>
+            rows.map((rx) => ({
+              _id: rx._id,
+              prescriptionCode: rx.prescriptionCode,
+              issuedAt: rx.issuedAt,
+              status: rx.status,
+              medications: rx.medications.map((m) =>
+                Object.fromEntries(['name', 'dose', 'frequency'].filter((k) => m[k] !== undefined).map((k) => [k, m[k]]))
+              ),
+            }))
+          )
         : null,
       can('lab-results', 'read')
-        ? LabResult.find(tenantFilter(tenantId, { patient: id, status: { $in: ['ordered', 'in-progress', 'completed'] } }))
-            .sort({ orderDate: -1 })
-            .limit(5)
-            .select('requestCode orderDate status request.testType')
-            .lean()
+        ? patientLabs(tenantId, id, { statuses: ['ordered', 'in-progress', 'completed'], limit: 5 }).then((rows) =>
+            rows.map((l) => labFields(l, ['requestCode', 'orderDate', 'status'], ['testType']))
+          )
         : null,
     ]);
 

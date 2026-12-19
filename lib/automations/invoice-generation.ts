@@ -1,25 +1,23 @@
 // Automatic Invoice Generation Automation
 // Generates invoices automatically when visits are completed
 
-import connectDB from '@/lib/mongodb';
-import Invoice from '@/models/Invoice';
-import Visit from '@/models/Visit';
-import Service from '@/models/Service';
+import { listServices } from '@/lib/data/services';
+import { getVisitRow, populateVisits, procedureTypes, visitDocs } from '@/lib/data/visits';
+import { patientDiscountEligibility } from '@/lib/data/patients';
+import { createVisitInvoiceOnce, invoiceDocs, invoiceForVisit, populateInvoices } from '@/lib/data/invoices';
 import { getSettings } from '@/lib/settings';
 import { calculateDiscounts, getBestDiscount, DiscountEligibility } from '@/lib/discount-calculator';
-import Procedure from '@/models/Procedure';
 import { computeInvoiceTotals } from '@/lib/invoice-totals';
 import { taxProfileOf } from '@/lib/bir';
 import { createNotification } from '@/lib/notifications';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { FALLBACK_VISIT_FEE, pickVisitFee } from '@/lib/services';
-import { nextSequence, formatCode, maxCodeSeed } from '@/lib/counters';
-import { Types } from 'mongoose';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface AutoInvoiceOptions {
-  visitId: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId;
-  createdBy?: string | Types.ObjectId;
+  visitId: string | IdLike;
+  tenantId?: string | IdLike;
+  createdBy?: string | IdLike;
   sendNotification?: boolean;
   sendEmail?: boolean;
 }
@@ -35,22 +33,21 @@ export async function generateInvoiceForVisit(options: AutoInvoiceOptions): Prom
   reason?: string;
 }> {
   try {
-    await connectDB();
-
     if (!options.tenantId) {
       return { success: false, error: 'Tenant is required' };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
-    const visitId = new Types.ObjectId(String(options.visitId));
+    const tenantId = String(options.tenantId).toLowerCase();
+    const tid = String(tenantId);
 
     // Get visit with populated data
-    const visit = await Visit.findOne({ _id: visitId, tenantId })
-      .populate('patient', 'firstName lastName patientCode email phone dateOfBirth discountEligibility')
-      .populate('provider', 'name email');
-
-    if (!visit) {
+    const row = await getVisitRow(tid, String(options.visitId));
+    if (!row) {
       return { success: false, error: 'Visit not found' };
     }
+    const [visit] = (await populateVisits(tid, await visitDocs([row], { links: true }), {
+      patientFields: ['firstName', 'lastName', 'patientCode', 'email', 'phone', 'dateOfBirth'],
+      providerFields: ['name', 'email'],
+    })) as any[];
 
     // Check if visit is closed/completed
     if (visit.status !== 'closed') {
@@ -62,19 +59,19 @@ export async function generateInvoiceForVisit(options: AutoInvoiceOptions): Prom
     }
 
     // Check if invoice already exists for this visit
-    const existingInvoice = await Invoice.findOne({ visit: visitId, tenantId });
+    const existingInvoice = await invoiceForVisit(tid, row.id);
 
     if (existingInvoice) {
       return { 
         success: false, 
         skipped: true, 
         reason: 'Invoice already exists for this visit',
-        invoice: existingInvoice
+        invoice: (await invoiceDocs([existingInvoice]))[0],
       };
     }
 
     // Get settings for invoice prefix and billing configuration
-    const settings = await getSettings(tenantId.toString());
+    const settings = await getSettings(tid);
     const invoicePrefix =
       String(settings.billingSettings?.invoicePrefix || 'INV').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 10) || 'INV';
     const autoInvoiceEnabled = (settings.automationSettings as any)?.autoInvoiceGeneration !== false; // Default to true
@@ -93,15 +90,16 @@ export async function generateInvoiceForVisit(options: AutoInvoiceOptions): Prom
     if (!patient) {
       return { success: false, error: 'Patient not found' };
     }
+    patient.discountEligibility = await patientDiscountEligibility(tid, patient._id);
 
     // Build invoice items from visit
     const items: any[] = [];
     const vatOf = (v?: string) => (v === 'exempt' || v === 'zero_rated' ? v : 'vatable');
 
     // Add consultation fee based on visit type: the same rule /admin/services shows
-    const catalog = await Service.find({ tenantId, category: { $in: ['consultation', 'procedure'] }, active: true })
-      .select('name code category type unitPrice vatClass active')
-      .lean<{ _id: Types.ObjectId; name: string; code: string; category: string; type?: string; unitPrice: number; vatClass?: string; active: boolean }[]>();
+    const catalog = (await listServices(tid, { categories: ['consultation', 'procedure'], limit: 2000 })) as {
+      _id: string; name: string; code: string; category: string; type?: string; unitPrice: number; vatClass?: string; active: boolean;
+    }[];
     const consultations = catalog.filter((s) => s.category === 'consultation');
     const consultationService = pickVisitFee(consultations, String(visit.visitType || ''))?.service ?? null;
 
@@ -130,7 +128,7 @@ export async function generateInvoiceForVisit(options: AutoInvoiceOptions): Prom
     // Procedures done in the visit, priced from the price list: a procedure service whose kind
     // (or name) matches the procedure's type. Unpriced procedures are left for staff to add.
     if (visit.proceduresPerformed && visit.proceduresPerformed.length > 0) {
-      const procedures = await Procedure.find({ tenantId, _id: { $in: visit.proceduresPerformed } }).select('type').lean<{ type?: string }[]>();
+      const procedures = await procedureTypes(tid, visit.proceduresPerformed);
       const norm = (v?: string) => String(v ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
       const priced = catalog.filter((s) => s.category === 'procedure');
       for (const proc of procedures) {
@@ -195,42 +193,43 @@ export async function generateInvoiceForVisit(options: AutoInvoiceOptions): Prom
       taxProfile,
     });
 
-    // Same counter key as app/api/invoices so both paths share one sequence.
-    const seq = await nextSequence(
-      tenantId,
-      'invoice',
-      maxCodeSeed(Invoice, 'invoiceNumber', { tenantId, invoiceNumber: { $exists: true, $ne: null } })
-    );
-    const invoiceNumber = formatCode(invoicePrefix, seq);
-
-    // Create invoice
-    const invoiceData: any = {
-      tenantId,
+    // Same counter as app/api/invoices so both paths share one sequence.
+    const appliedBy = options.createdBy || visit.provider?._id;
+    const created = await createVisitInvoiceOnce(tid, invoicePrefix, {
       patient: patient._id,
-      visit: visit._id,
-      invoiceNumber,
+      visit: row.id,
       items: totals.items,
       subtotal: totals.subtotal,
-      discounts: totals.discounts.map((d) => ({ ...d, appliedBy: options.createdBy || visit.provider?._id })),
+      discounts: totals.discounts.map((d) => ({ ...d, appliedBy })),
       tax: totals.tax,
       total: totals.total,
       ...(totals.breakdown ? { taxBreakdown: totals.breakdown } : {}),
       outstandingBalance: totals.total,
       totalPaid: 0,
       status: totals.total > 0 ? 'unpaid' : 'paid',
-      createdBy: options.createdBy || visit.provider?._id,
-    };
-
-    const invoice = await Invoice.create(invoiceData);
+      createdBy: appliedBy,
+    });
+    if (!created) {
+      const other = await invoiceForVisit(tid, row.id);
+      return {
+        success: false,
+        skipped: true,
+        reason: 'Invoice already exists for this visit',
+        invoice: other ? (await invoiceDocs([other]))[0] : undefined,
+      };
+    }
+    const invoiceNumber = created.invoiceNumber;
 
     // Populate invoice for notifications
-    await invoice.populate('patient', 'firstName lastName email phone');
-    await invoice.populate('visit', 'visitCode date');
+    const [invoice] = await populateInvoices(tid, await invoiceDocs([created]), {
+      patientFields: ['firstName', 'lastName', 'email', 'phone'],
+      visitFields: ['visitCode', 'date'],
+    });
 
     // Send notifications
     if (options.sendNotification !== false) {
       // Patients have no User account; only the provider (a User) gets an in-app notification.
-      const providerId = (visit.provider as any)?._id;
+      const providerId = visit.provider?._id;
       if (providerId && String(providerId) !== String(options.createdBy || '')) {
         await createNotification({
           userId: providerId,

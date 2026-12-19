@@ -1,12 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import { createAuditLog, recordPatientRefused } from '@/lib/audit';
-import connectDB from '@/lib/mongodb';
-import Appointment from '@/models/Appointment';
-import Patient from '@/models/Patient';
-import Queue from '@/models/Queue';
-import '@/models/Doctor';
-import '@/models/Room';
+import { createAuditLog } from '@/lib/audit';
 import logger from '@/lib/logger';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
@@ -14,15 +7,20 @@ import { readCheckInQr, verifyCheckInCode } from '@/lib/clinic-checkin';
 import { getSettings } from '@/lib/settings';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { dayRangeInTz } from '@/lib/tz';
-import { createQueueEntry } from '@/lib/queue-entry';
-import { queuePosition } from '@/lib/queue-position';
 import { scopedTenantIds } from '../_lib/patient-scope';
 import { linkedRecords, recordAtClinic } from '../_lib/linked-records';
+import { activeSessionPatient } from '../_lib/owned-record';
+import { countWaitingAhead, seatPatientOnce } from '@/lib/data/queue';
+import { getSignInPatient } from '@/lib/data/patient-auth';
+import {
+  arrivableAppointmentToday,
+  getQueueRowById,
+  livePatientQueueRow,
+  markQueueCheckedIn,
+  patientQueueDoc,
+} from '@/lib/data/patient-app-schedule';
 import { requireActiveEmcr } from '@/lib/emcr/activation';
-
-const ACTIVE = ['waiting', 'in-progress', 'away'];
-/** Appointments a patient can arrive for: anything booked and not finished or cancelled. */
-const ARRIVABLE = ['pending', 'scheduled', 'confirmed', 'rescheduled'];
+import { readJson } from '@/lib/api/validate';
 
 function refuse(status: number, code: string, error: string) {
   return NextResponse.json({ success: false, code, error }, { status });
@@ -48,21 +46,16 @@ export async function POST(request: NextRequest) {
   const limited = await applyRateLimit(request, rateLimiters.api, `patient-checkin:${session.patientId}`);
   if (limited) return limited;
 
-  const body = await request.json().catch(() => null);
+  const body = await readJson(request).catch(() => null);
   const qr = readCheckInQr(body?.qrCode);
   if (!qr) return refuse(400, 'INVALID_QR', 'That isn’t a clinic check-in code. Scan the QR on the clinic’s check-in screen.');
 
   try {
-    await connectDB();
-    const patient = await Patient.findById(session.patientId).select('active email tenantIds accountId').lean();
-    if (!patient) return NextResponse.json({ success: false, error: 'Patient not found.' }, { status: 404 });
-    if ((patient as any).active === false) {
-      await recordPatientRefused(patient as any, request, 'access');
-      return NextResponse.json({ success: false, error: 'Account is inactive.' }, { status: 403 });
-    }
+    const patient = await activeSessionPatient(request, session);
+    if (patient instanceof NextResponse) return patient;
 
-    const linked = await linkedRecords(patient as any);
-    const inScope = (scopedTenantIds(linked.tenantIds, session) ?? []).some((id) => String(id) === qr.tenantId);
+    const linked = await linkedRecords(patient);
+    const inScope = (scopedTenantIds(linked.tenantIds, session) ?? []).includes(qr.tenantId.toLowerCase());
     const recordId = inScope ? recordAtClinic(linked, qr.tenantId) : null;
     if (!recordId) {
       return refuse(403, 'NOT_REGISTERED', 'You’re not registered at this clinic yet. Please check in at the front desk.');
@@ -76,35 +69,18 @@ export async function POST(request: NextRequest) {
       return refuse(400, 'QR_EXPIRED', 'This check-in code has expired. Scan the code on the clinic’s screen again.');
     }
 
-    const tenantObjectId = new Types.ObjectId(qr.tenantId);
+    const tenantId = qr.tenantId.toLowerCase();
+    let entryId = '';
     let status: 'checked-in' | 'already-checked-in' = 'checked-in';
 
-    let entry = await Queue.findOne({ tenantId: tenantObjectId, patient: { $in: linked.patientIds }, status: { $in: ACTIVE } })
-      .sort({ queuedAt: -1 })
-      .lean<Record<string, any> | null>();
+    // An entry (live) at this clinic, on any of this person's records.
+    const found = await livePatientQueueRow({ patientIds: linked.patientIds, tenantIds: [tenantId] });
 
-    if (entry) {
-      if (entry.checkedIn) {
-        status = 'already-checked-in';
-      } else {
-        await Queue.updateOne(
-          { _id: entry._id, checkedIn: { $ne: true } },
-          { $set: { checkedIn: true, checkedInAt: new Date(), checkInMethod: 'app' } }
-        );
-      }
-    } else {
-      const tz = await getTenantTimezone(qr.tenantId);
+    let entry: { id: string; checkedIn: boolean | null } | null = found;
+    if (!entry) {
+      const tz = await getTenantTimezone(tenantId);
       const { start, end } = dayRangeInTz(new Date(), tz);
-      const appointment = await Appointment.findOne({
-        tenantId: tenantObjectId,
-        patient: { $in: linked.patientIds },
-        status: { $in: ARRIVABLE },
-        modality: { $ne: 'teleconsult' },
-        $or: [{ appointmentDate: { $gte: start, $lte: end } }, { scheduledAt: { $gte: start, $lte: end } }],
-      })
-        .sort({ appointmentTime: 1, scheduledAt: 1 })
-        .select('patient doctor')
-        .lean<{ _id: Types.ObjectId; patient: Types.ObjectId; doctor?: Types.ObjectId } | null>();
+      const appointment = await arrivableAppointmentToday(tenantId, linked.patientIds, { start, end });
       if (!appointment) {
         return refuse(
           404,
@@ -113,32 +89,41 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      const seated = await Patient.findById(appointment.patient)
-        .select('_id firstName lastName')
-        .lean<{ _id: Types.ObjectId; firstName: string; lastName: string } | null>();
+      const seated = await getSignInPatient(appointment.patient);
       if (!seated) return refuse(404, 'NO_APPOINTMENT', 'We couldn’t find an appointment for you here today. Please check in at the front desk.');
 
-      const created = await createQueueEntry({
-        tenantId: tenantObjectId,
-        patient: seated,
+      const seat = await seatPatientOnce({
+        tenantId,
+        patient: { id: seated._id, firstName: seated.firstName, lastName: seated.lastName },
         queueType: 'appointment',
         appointmentId: appointment._id,
         doctorId: appointment.doctor,
         checkIn: { method: 'app' },
-      });
-      entry = { _id: created._id };
+      }, tz);
+      // The desk seated them meanwhile: that entry is the one to check in.
+      if (seat.seated) entryId = seat.row.id;
+      else entry = seat.live;
+    }
+    if (entry) {
+      entryId = entry.id;
+      if (entry.checkedIn) {
+        status = 'already-checked-in';
+      } else {
+        await markQueueCheckedIn(entry.id);
+      }
     }
 
-    const queue = await Queue.findById(entry._id)
-      .select('queueNumber status awayReason checkedIn checkedInAt queuedAt priority doctor room tenantId estimatedWaitTime')
-      .populate({ path: 'doctor', select: 'firstName lastName', match: { tenantId: tenantObjectId } })
-      .populate({ path: 'room', select: 'name', match: { tenantId: tenantObjectId } })
-      .lean<Record<string, any> | null>();
-    if (!queue) return NextResponse.json({ success: false, error: 'Failed to check in' }, { status: 500 });
+    const row = await getQueueRowById(entryId);
+    if (!row) return NextResponse.json({ success: false, error: 'Failed to check in' }, { status: 500 });
+    const full = await patientQueueDoc(row, { sameClinic: true });
+    const queue: Record<string, any> = { _id: full._id };
+    for (const field of ['queueNumber', 'status', 'awayReason', 'checkedIn', 'checkedInAt', 'queuedAt', 'priority', 'doctor', 'room', 'tenantId', 'estimatedWaitTime']) {
+      if (full[field] !== undefined) queue[field] = full[field];
+    }
 
     const position =
-      queue.status === 'waiting'
-        ? await queuePosition(tenantObjectId, queue as { doctor?: unknown; priority?: number; queuedAt: Date })
+      row.status === 'waiting'
+        ? (await countWaitingAhead(tenantId, { doctor: row.doctorId, priority: row.priority, queuedAt: row.queuedAt })) + 1
         : null;
 
     if (status === 'checked-in') {
@@ -155,7 +140,7 @@ export async function POST(request: NextRequest) {
         metadata: { checkInMethod: 'app' },
       });
       import('@/lib/automations/queue-notifications')
-        .then(({ notifyQueuePositions }) => notifyQueuePositions(tenantObjectId))
+        .then(({ notifyQueuePositions }) => notifyQueuePositions(tenantId))
         .catch((error) => logger.error('Queue position updates after check-in failed', error as Error));
     }
 

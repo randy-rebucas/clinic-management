@@ -2,13 +2,10 @@ import 'server-only';
 
 import { cache } from 'react';
 import { headers } from 'next/headers';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
 import { getSettings } from '@/lib/settings';
 import { WEEKDAYS, WEEKDAY_LABEL, clock12, type Weekday } from '@/lib/clinic-settings';
-import Doctor from '@/models/Doctor';
-import Service from '@/models/Service';
-import '@/models/Specialization';
+import { listDoctors } from '@/lib/data/doctors';
+import { listServices } from '@/lib/data/services';
 import type { TenantData } from '@/lib/tenant';
 
 /**
@@ -81,23 +78,18 @@ export const getClinicIdentity = cache(async (tenant: TenantData): Promise<Clini
 });
 
 export const getClinicWebsite = cache(async (tenant: TenantData): Promise<ClinicWebsiteData> => {
-  await connectDB();
-  const tenantId = new Types.ObjectId(tenant._id);
+  const tenantId = String(tenant._id).toLowerCase();
 
   const [settings, identity, doctors, services] = await Promise.all([
     getSettings(tenant._id),
     getClinicIdentity(tenant),
-    Doctor.find({ tenantId, status: 'active' })
-      .select('firstName lastName title bio qualifications specializationId schedule')
-      .populate('specializationId', 'name')
-      .sort({ lastName: 1, firstName: 1 })
-      .limit(MAX_DOCTORS)
-      .lean<Record<string, any>[]>(),
-    Service.find({ tenantId, active: true })
-      .select('name description category unitPrice unit')
-      .sort({ category: 1, name: 1 })
-      .limit(MAX_SERVICES)
-      .lean<Record<string, any>[]>(),
+    listDoctors(tenantId).then((rows) =>
+      rows
+        .filter((d) => d.status === 'active')
+        .sort((a, b) => a.lastName.localeCompare(b.lastName) || a.firstName.localeCompare(b.firstName))
+        .slice(0, MAX_DOCTORS) as Record<string, any>[]
+    ),
+    listServices(tenantId, { limit: MAX_SERVICES }),
   ]);
 
   const stored = (settings?.businessHours ?? []) as { day: Weekday; open?: string; close?: string; closed?: boolean }[];

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { inviteRepToTeam } from '@/lib/data/reps';
 import { parseBody, isValidationError, zEmail } from '@/lib/api/validate';
 import { notifyRep } from '@/lib/rep-notify';
 import { requireRepSession, isRepSessionError } from '../../_lib/rep-session';
@@ -23,31 +23,19 @@ export async function POST(request: NextRequest) {
     const ctx = await requireTeamManager(rep);
     if (isTeamError(ctx)) return ctx;
 
-    const invitee = await MedicalRepresentative.findOneAndUpdate(
-      {
-        email: parsed.data.email,
-        isActivated: true,
-        status: 'active',
-        teamId: { $exists: false },
-        'teamInvite.teamId': { $exists: false },
-      },
-      { $set: { teamInvite: { teamId: ctx.team._id, invitedBy: rep.userObjectId, invitedAt: new Date() } } },
-      { new: true }
-    )
-      .select('userId notificationsEnabled')
-      .lean<any>();
+    const invitee = await inviteRepToTeam(parsed.data.email, ctx.team._id, rep.owner.userId);
 
     if (invitee?.userId) {
       // Inbox record always; push unless the invitee switched it off. Never throws.
       await notifyRep(
-        { userId: invitee.userId, notificationsEnabled: invitee.notificationsEnabled !== false },
+        { userId: invitee.userId, notificationsEnabled: invitee.notificationsEnabled },
         {
           kind: 'team',
           title: 'Team invite',
           body: `${ctx.me.firstName} ${ctx.me.lastName} invited you to join ${ctx.team.name}.`,
           screen: 'team',
-          id: String(ctx.team._id),
-          tag: `medrep-team-invite-${String(ctx.team._id)}`,
+          id: ctx.team._id,
+          tag: `medrep-team-invite-${ctx.team._id}`,
         }
       );
     }

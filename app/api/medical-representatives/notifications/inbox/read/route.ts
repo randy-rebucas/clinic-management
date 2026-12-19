@@ -1,11 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Notification from '@/models/Notification';
+import { markOwnNotificationsRead } from '@/lib/data/notifications';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 import { requireRepSession, isRepSessionError } from '../../../_lib/rep-session';
-import { unreadCount } from '../../../_lib/rep-inbox';
+import { repInbox, unreadCount } from '../../../_lib/rep-inbox';
 
 const schema = z.union([
   z.object({ ids: z.array(zObjectId).min(1).max(100) }).strict(),
@@ -23,12 +21,10 @@ export async function POST(request: NextRequest) {
     const parsed = await parseBody(request, schema);
     if (isValidationError(parsed)) return parsed;
 
-    await connectDB();
-    const filter: Record<string, unknown> = { user: rep.userObjectId, read: false };
-    if ('ids' in parsed.data) filter._id = { $in: [...new Set(parsed.data.ids)].map((id) => new Types.ObjectId(id)) };
-    await Notification.updateMany(filter, { $set: { read: true, readAt: new Date() } });
+    const userId = rep.owner.userId;
+    await markOwnNotificationsRead(repInbox(userId), 'ids' in parsed.data ? { ids: parsed.data.ids } : {});
 
-    return NextResponse.json({ success: true, data: { unreadCount: await unreadCount(rep.userObjectId) } });
+    return NextResponse.json({ success: true, data: { unreadCount: await unreadCount(userId) } });
   } catch (error) {
     console.error('Rep notification mark-read error:', error);
     return NextResponse.json({ success: false, error: 'Internal server error' }, { status: 500 });

@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { createAuditLog } from '@/lib/audit';
-import DocumentRequest from '@/models/DocumentRequest';
-// Registers the model behind .populate('visit') (a cold server would throw MissingSchemaError).
-import '@/models/Visit';
+import { cancelDocumentRequest } from '@/lib/data/patient-app-schedule';
 import logger from '@/lib/logger';
 import { patientAuthError, verifyPatientAuth } from '@/app/lib/patient-auth';
 import { requireActiveEmcr } from '@/lib/emcr/activation';
@@ -26,18 +24,12 @@ export async function DELETE(request: NextRequest, { params }: Params) {
 
   try {
     const { id } = await params;
-    const me = await signedInPatient(request, session.patientId);
+    const me = await signedInPatient(request, session);
     if (me instanceof NextResponse) return me;
     const found = await ownedDocumentRequest(id, me.linked, session);
     if (!found) return requestNotFound();
 
-    const updated = await DocumentRequest.findOneAndUpdate(
-      { _id: found._id, status: 'pending' },
-      { $set: { status: 'cancelled', decidedAt: new Date() } },
-      { new: true }
-    )
-      .populate({ path: 'visit', select: 'visitCode date' })
-      .lean<Record<string, any> | null>();
+    const updated = await cancelDocumentRequest(found._id);
     if (!updated) {
       return NextResponse.json(
         { success: false, code: 'NOT_PENDING', error: 'The clinic has already answered this request.' },

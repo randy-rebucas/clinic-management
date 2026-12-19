@@ -4,7 +4,6 @@ import { NextRequest } from 'next/server';
 vi.mock('next/server', async (orig) => ({ ...(await orig<typeof import('next/server')>()), after: (fn: () => unknown) => fn() }));
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/audit', () => ({ createAuditLog: vi.fn() }));
 vi.mock('@/lib/middleware/rate-limit', () => ({ applyRateLimit: vi.fn().mockResolvedValue(null), rateLimiters: {} }));
 vi.mock('@/lib/support', () => ({ notifyPlatformTeam: vi.fn() }));
@@ -15,11 +14,11 @@ vi.mock('@/app/lib/patient-auth', async () => {
     patientAuthError: () => NextResponse.json({ success: false, error: 'Not authenticated. Please login.' }, { status: 401 }),
   };
 });
-vi.mock('@/models/Patient', () => ({ default: { findById: vi.fn() } }));
-vi.mock('@/models/SupportRequest', () => ({ default: { findOne: vi.fn(), create: vi.fn() } }));
+vi.mock('@/lib/data/patients', () => ({ patientContacts: vi.fn() }));
+vi.mock('@/lib/data/support', () => ({ openDeletionRequestOf: vi.fn(), createSupportRequest: vi.fn() }));
 
-import Patient from '@/models/Patient';
-import SupportRequest from '@/models/SupportRequest';
+import { patientContacts } from '@/lib/data/patients';
+import { createSupportRequest, openDeletionRequestOf } from '@/lib/data/support';
 import { verifyPatientAuth } from '@/app/lib/patient-auth';
 import { notifyPlatformTeam } from '@/lib/support';
 import { createAuditLog } from '@/lib/audit';
@@ -34,17 +33,15 @@ const CREATED = new Date('2026-11-15T08:00:00Z');
 const json = (path: string, body: unknown) =>
   new NextRequest(`http://localhost${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
-const patient = (p: Record<string, unknown> | null) =>
-  vi.mocked(Patient.findById).mockReturnValue({ select: () => ({ lean: async () => p }) } as any);
-const openRequest = (r: Record<string, unknown> | null) =>
-  vi.mocked(SupportRequest.findOne).mockReturnValue({ select: () => ({ sort: () => ({ lean: async () => r }) }) } as any);
+const patient = (p: Record<string, unknown> | null) => vi.mocked(patientContacts).mockResolvedValue(p ? [{ email: null, ...p } as any] : []);
+const openRequest = (r: Record<string, unknown> | null) => vi.mocked(openDeletionRequestOf).mockResolvedValue(r as any);
 
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(verifyPatientAuth).mockResolvedValue({ patientId: SELF } as any);
   patient({ firstName: 'Ana', lastName: 'Cruz', phone: '+639171234567' });
   openRequest(null);
-  vi.mocked(SupportRequest.create).mockResolvedValue({ _id: REQ, createdAt: CREATED } as any);
+  vi.mocked(createSupportRequest).mockResolvedValue({ id: REQ, createdAt: CREATED });
 });
 
 describe('eMCR account deletion request', () => {
@@ -68,8 +65,9 @@ describe('eMCR account deletion request', () => {
     expect(res.status).toBe(201);
     expect((await res.json()).data).toEqual({ reference: 'SR-4390AB', status: 'open', requestedAt: CREATED.toISOString() });
 
-    const doc = vi.mocked(SupportRequest.create).mock.calls[0][0] as any;
-    expect(doc).toMatchObject({ source: 'patient', kind: 'account-deletion', category: 'account', phone: '+639171234567', status: 'open' });
+    const doc = vi.mocked(createSupportRequest).mock.calls[0][0];
+    expect(doc).toMatchObject({ source: 'patient', kind: 'account-deletion', category: 'account', phone: '+639171234567' });
+    expect(vi.mocked(openDeletionRequestOf).mock.calls[0][0]).toEqual({ patientId: SELF });
     expect(doc.email).toBeUndefined();
     expect(String(doc.patientId)).toBe(SELF);
     expect(doc.message).toContain('Reason: Moving abroad');
@@ -79,11 +77,11 @@ describe('eMCR account deletion request', () => {
   });
 
   it('POST while one is open returns it instead of filing another', async () => {
-    openRequest({ _id: REQ, status: 'in-progress', createdAt: CREATED });
+    openRequest({ id: REQ, status: 'in-progress', createdAt: CREATED });
     const res = await postDeletion(json('/api/patients/me/deletion-request', {}));
     expect(res.status).toBe(200);
     expect((await res.json()).data.status).toBe('in-progress');
-    expect(SupportRequest.create).not.toHaveBeenCalled();
+    expect(createSupportRequest).not.toHaveBeenCalled();
   });
 
   it('rejects an over-long reason', async () => {
@@ -103,7 +101,7 @@ describe('eMCR contact support', () => {
     );
     expect(res.status).toBe(201);
     expect((await res.json()).data).toEqual({ reference: 'SR-4390AB' });
-    const doc = vi.mocked(SupportRequest.create).mock.calls[0][0] as any;
+    const doc = vi.mocked(createSupportRequest).mock.calls[0][0];
     expect(doc).toMatchObject({ source: 'patient', category: 'general', email: 'ana@example.com', subject: 'eMCR app: My results page will not open.' });
     expect(doc.kind).toBeUndefined();
     expect(doc.message).toContain('App version: 1.1.6');

@@ -1,5 +1,4 @@
-import { Types } from 'mongoose';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
+import { memberVisitStats } from '@/lib/data/rep-field';
 import { localNow, parseVisitDay } from '@/lib/rep-visit-rules';
 
 /** The rep app's calendar: visit days are clinic days, and the clinics are in the Philippines. */
@@ -14,24 +13,10 @@ export type MemberStats = { visitsThisMonth: number; completedThisMonth: number;
  * and a request only counts as waiting from today on (an older one the clinic never answered
  * isn't waiting on anything any more).
  */
-export async function memberStats(userIds: Types.ObjectId[], now = new Date()): Promise<Map<string, MemberStats>> {
+export async function memberStats(userIds: unknown[], now = new Date()): Promise<Map<string, MemberStats>> {
   const today = parseVisitDay(localNow(REP_TIME_ZONE, now).day)!;
   const monthStart = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1));
   const nextMonth = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1, 1));
-  const inMonth = { $and: [{ $gte: ['$date', monthStart] }, { $lt: ['$date', nextMonth] }] };
-  const fromToday = { $gte: ['$date', today] };
-  const rows = await MedicalRepresentativeVisit.aggregate([
-    { $match: { userId: { $in: userIds } } },
-    {
-      $group: {
-        _id: '$userId',
-        visitsThisMonth: { $sum: { $cond: [{ $and: [inMonth, { $not: [{ $in: ['$status', ['cancelled', 'declined']] }] }] }, 1, 0] } },
-        completedThisMonth: { $sum: { $cond: [{ $and: [inMonth, { $eq: ['$status', 'completed'] }] }, 1, 0] } },
-        upcoming: { $sum: { $cond: [{ $and: [fromToday, { $eq: ['$status', 'scheduled'] }] }, 1, 0] } },
-        pendingRequests: { $sum: { $cond: [{ $and: [fromToday, { $eq: ['$status', 'requested'] }] }, 1, 0] } },
-        lastVisitAt: { $max: { $cond: [{ $eq: ['$status', 'completed'] }, '$date', null] } },
-      },
-    },
-  ]);
-  return new Map(rows.map((r: any) => [String(r._id), { ...r, _id: undefined }]));
+  const rows = await memberVisitStats(userIds.map(String), { today, monthStart, nextMonth });
+  return new Map(rows.map(({ userId, ...stats }) => [userId, stats]));
 }

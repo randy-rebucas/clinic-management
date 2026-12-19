@@ -1,25 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
-import VoucherBatch from '@/models/VoucherBatch';
-import ActivationCode from '@/models/ActivationCode';
+import { isHexId } from '@/lib/db/ids';
+import { pgError, UNIQUE_VIOLATION } from '@/lib/db/errors';
+import { clinicDisplayNames } from '@/lib/data/tenants';
+import { createVoucherBatch, type VoucherBatch } from '@/lib/data/emcr-vouchers';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { requirePlatformApi, isPlatformError } from '@/lib/platform-auth';
 import { createAuditLog } from '@/lib/audit';
 import logger from '@/lib/logger';
 import {
   ACTIVATION_DAYS,
-  createBatchCodes,
   MAX_BATCH_QUANTITY,
+  newBatchCodes,
 } from '@/lib/emcr/activation';
 import { getPlatformFees } from '@/lib/platform-config';
 import { loadVoucherOverview, newBatchNumber } from '@/lib/emcr/vouchers';
 
 const CreateSchema = z
   .object({
-    tenantId: z.string().refine((v) => Types.ObjectId.isValid(v), 'Choose a clinic'),
+    tenantId: z.string().refine((v) => isHexId(v), 'Choose a clinic'),
     quantity: z.number().int().min(1).max(MAX_BATCH_QUANTITY),
     plan: z.enum(['basic', 'plus']).default('basic'),
     // Omitted: the prices set under Platform → Configuration.
@@ -62,51 +61,48 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-    const tenant = await Tenant.findById(body.tenantId).select('name displayName status').lean<{ _id: Types.ObjectId; name?: string; displayName?: string; status?: string } | null>();
-    if (!tenant) return NextResponse.json({ success: false, error: 'Clinic not found' }, { status: 404 });
+    const tenantId = body.tenantId.toLowerCase();
+    const clinicName = (await clinicDisplayNames([tenantId])).get(tenantId);
+    if (!clinicName) return NextResponse.json({ success: false, error: 'Clinic not found' }, { status: 404 });
 
-    let batch: any = null;
+    // Batch and codes go in together; only a taken batch number is retried.
+    const { rows } = newBatchCodes(body.quantity);
+    let batch: VoucherBatch | null = null;
     for (let attempt = 0; attempt < 5 && !batch; attempt++) {
       try {
-        batch = await VoucherBatch.create({
-          batchNumber: newBatchNumber(),
-          tenantId: tenant._id,
-          clinicName: tenant.displayName || tenant.name || 'Clinic',
-          plan: body.plan,
-          quantity: body.quantity,
-          days: body.days,
-          faceValue: body.faceValue,
-          wholesalePrice: body.wholesalePrice,
-          status: 'unpaid',
-          notes: body.notes,
-          createdBy: admin.email,
-        });
-      } catch (error: any) {
-        if (error?.code !== 11000) throw error;
+        batch = await createVoucherBatch(
+          {
+            batchNumber: newBatchNumber(),
+            tenantId,
+            clinicName,
+            plan: body.plan,
+            quantity: body.quantity,
+            days: body.days,
+            faceValue: body.faceValue,
+            wholesalePrice: body.wholesalePrice,
+            notes: body.notes,
+            createdBy: admin.email,
+          },
+          rows
+        );
+      } catch (error) {
+        const pg = pgError(error);
+        if (pg?.code !== UNIQUE_VIOLATION || !pg.constraint?.includes('batch_number')) throw error;
       }
     }
     if (!batch) throw new Error('Could not allocate a batch number');
 
-    try {
-      await createBatchCodes(batch);
-    } catch (error) {
-      await ActivationCode.deleteMany({ batchId: batch._id });
-      await VoucherBatch.deleteOne({ _id: batch._id });
-      throw error;
-    }
-
     await createAuditLog({
       userEmail: admin.email,
       userRole: 'platform-admin',
-      tenantId: String(tenant._id),
+      tenantId,
       action: 'create',
       resource: 'settings',
-      resourceId: batch._id,
+      resourceId: batch.id,
       description: `eMCR voucher batch ${batch.batchNumber}: ${body.quantity} × ₱${body.faceValue} (₱${body.wholesalePrice} wholesale), unpaid`,
-      metadata: { platform: true, emcrVoucherBatch: String(batch._id) },
+      metadata: { platform: true, emcrVoucherBatch: batch.id },
     });
-    return NextResponse.json({ success: true, data: { id: String(batch._id), batchNumber: batch.batchNumber } }, { status: 201 });
+    return NextResponse.json({ success: true, data: { id: batch.id, batchNumber: batch.batchNumber } }, { status: 201 });
   } catch (error) {
     logger.error('Error creating eMCR voucher batch', error as Error);
     return NextResponse.json({ success: false, error: 'Failed to create the batch' }, { status: 500 });

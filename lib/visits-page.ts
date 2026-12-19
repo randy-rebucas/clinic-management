@@ -1,6 +1,5 @@
 import { redirect } from 'next/navigation';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { myDoctorProfileId } from '@/lib/data/doctors';
 import { verifySession } from '@/app/lib/dal';
 import { denyPage, getPermissionChecker } from '@/app/lib/auth-helpers';
 import { canIssueMedicalCertificates } from '@/lib/doctor-access';
@@ -24,10 +23,8 @@ export async function loadVisitsPageContext(): Promise<VisitsPageContext> {
 
   const isDoctor = session.role === 'doctor';
   let doctorProfileId: string | null = null;
-  if (isDoctor) {
-    await connectDB();
-    const user = (await User.findById(session.userId).select('doctorProfile').lean()) as { doctorProfile?: unknown } | null;
-    doctorProfileId = user?.doctorProfile ? String(user.doctorProfile) : null;
+  if (isDoctor && session.tenantId) {
+    doctorProfileId = await myDoctorProfileId(session.tenantId, session.userId);
   }
 
   return { canWrite: can('visits', 'write'), canSeeQueue: can('queue', 'read'), isDoctor, doctorProfileId };

@@ -1,9 +1,7 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import LabResult from '@/models/LabResult';
+import { getLabAttachment } from '@/lib/data/lab-results';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { attachmentResponse } from '@/lib/attachment-file';
 import { createAuditLog } from '@/lib/audit';
 
@@ -23,15 +21,11 @@ export async function GET(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
     const { id, fileId } = await params;
     if (!isValidId(id) || !isValidId(fileId)) return notFound('File');
 
-    const lab = (await LabResult.findOne(tenantFilter(ctx.tenantId, { _id: id }), {
-      patient: 1,
-      attachments: { $elemMatch: { _id: new Types.ObjectId(fileId) } },
-    }).lean()) as { patient?: Types.ObjectId; attachments?: { filename?: string; contentType?: string; url?: string }[] } | null;
-    const file = lab?.attachments?.[0];
+    const found = await getLabAttachment(ctx.tenantId, id, fileId);
+    const file = found?.file;
     if (!file?.url) return notFound('File');
 
     const download = request.nextUrl.searchParams.get('download') === '1';
@@ -43,12 +37,12 @@ export async function GET(
       action: download ? 'download' : 'view',
       resource: 'document',
       resourceId: fileId,
-      dataSubject: lab?.patient ? String(lab.patient) : undefined,
+      dataSubject: found?.patientId,
       isSensitive: true,
       description: `Opened lab result file ${file.filename ?? fileId}`,
     }));
 
-    const response = await attachmentResponse(file, { download, origin: request.nextUrl.origin });
+    const response = await attachmentResponse({ filename: file.filename, contentType: file.contentType ?? undefined, url: file.url }, { download, origin: request.nextUrl.origin });
     return response ?? notFound('File');
   } catch (error) {
     console.error('Error serving lab result file:', error);

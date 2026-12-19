@@ -1,26 +1,25 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Counter', () => ({ default: { findOne: vi.fn(() => ({ select: () => ({ lean: async () => null }) })) } }));
+vi.mock('@/lib/data/platform-invoices', () => ({ platformCounterSeq: vi.fn(async () => 0) }));
 vi.mock('@/lib/encryption', () => ({
   encryptData: (v: string) => `enc:${v}`,
   decryptData: (v: string) => v.replace(/^enc:/, ''),
 }));
 
+// In-memory stand-in for platform_settings, with the same merge rules as savePlatformSetting.
 const rows = new Map<string, any>();
-vi.mock('@/models/PlatformSetting', () => ({
-  default: {
-    findOne: vi.fn(({ key }: { key: string }) => ({ select: () => ({ lean: async () => rows.get(key) ?? null }) })),
-    updateOne: vi.fn(async ({ key }: { key: string }, update: any) => {
-      const row = rows.get(key) ?? { data: {}, secrets: {} };
-      row.data = update.$set.data;
-      for (const [path, value] of Object.entries(update.$set)) if (path.startsWith('secrets.')) row.secrets[path.slice(8)] = value;
-      for (const path of Object.keys(update.$unset ?? {})) delete row.secrets[path.slice(8)];
-      row.updatedAt = new Date();
-      rows.set(key, row);
-    }),
-  },
+vi.mock('@/lib/data/platform-settings', () => ({
+  readPlatformSetting: vi.fn(async (key: string) => rows.get(key) ?? null),
+  savePlatformSetting: vi.fn(async (key: string, data: any, by: string, secrets?: { set?: Record<string, string>; unset?: string[] }) => {
+    const row = rows.get(key) ?? { data: {}, secrets: {} };
+    row.data = data;
+    row.updatedBy = by;
+    Object.assign(row.secrets, secrets?.set ?? {});
+    for (const name of secrets?.unset ?? []) delete row.secrets[name];
+    row.updatedAt = new Date();
+    rows.set(key, row);
+  }),
 }));
 
 import {

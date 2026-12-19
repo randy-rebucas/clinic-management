@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError, zObjectId, zShortText } from '@/lib/api/validate';
 import { createAuditLog } from '@/lib/audit';
-import { linkUnlistedClaims } from '@/lib/hmo-claims';
+import { linkUnlistedClaims } from '@/lib/data/hmo-claims';
 
 const schema = z.object({ provider: zShortText.min(1), hmo: zObjectId });
 
@@ -22,7 +21,6 @@ export async function POST(request: NextRequest) {
   if (isValidationError(parsed)) return parsed;
 
   try {
-    await connectDB();
     const r = await linkUnlistedClaims(ctx.tenantId, parsed.data.provider, parsed.data.hmo);
     if (!r.ok) return NextResponse.json({ success: false, error: r.error }, { status: r.status });
     if (r.linked > 0) {

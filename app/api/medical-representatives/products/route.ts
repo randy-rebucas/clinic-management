@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withIdempotency } from '@/lib/idempotency';
-import connectDB from '@/lib/mongodb';
-import Product from '@/models/Product';
-import { sanitizeSearch } from '@/lib/utils';
+import { insertRepProduct, listRepProducts, productExpiryBuckets, type ProductFilters, type ProductSort } from '@/lib/data/rep-field';
 import { localNow, parseVisitDay } from '@/lib/rep-visit-rules';
 import { requireRepSession, isRepSessionError } from '../_lib/rep-session';
 import { readProductInput, VALID_PRODUCT_STATUSES } from '../_lib/rep-product-input';
+import { readJson } from '@/lib/api/validate';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Same window as the dashboard's count and the expiry push. */
@@ -23,11 +22,7 @@ const EXPIRY_BUCKETS = [
   { key: 'half', before: 181 },
 ] as const;
 
-const SORTS: Record<string, Record<string, 1 | -1>> = {
-  newest: { createdAt: -1 },
-  name: { name: 1, createdAt: -1 },
-  expiry: { expiryDate: 1, name: 1 },
-};
+const SORTS: ProductSort[] = ['newest', 'name', 'expiry'];
 
 /**
  * GET /api/medical-representatives/products
@@ -48,63 +43,31 @@ export async function GET(request: NextRequest) {
     const page = Math.max(1, parseInt(searchParams.get('page') ?? '1', 10) || 1);
     const limit = Math.min(100, Math.max(1, parseInt(searchParams.get('limit') ?? '50', 10) || 50));
 
-    const query: Record<string, unknown> = { ...rep.ownerFilter };
+    const filters: ProductFilters = {};
     const status = searchParams.get('status');
     if (status) {
       if (!VALID_PRODUCT_STATUSES.includes(status as typeof VALID_PRODUCT_STATUSES[number])) {
         return NextResponse.json({ success: false, error: 'Invalid status value.' }, { status: 400 });
       }
-      query.status = status;
+      filters.status = status as ProductFilters['status'];
     }
     const search = searchParams.get('search')?.trim();
-    if (search) {
-      const rx = { $regex: sanitizeSearch(search), $options: 'i' };
-      query.$or = [{ name: rx }, { manufacturer: rx }, { category: rx }];
-    }
+    if (search) filters.search = search;
     const todayStart = parseVisitDay(localNow('Asia/Manila').day)!;
     const daysOn = (n: number) => new Date(todayStart.getTime() + n * DAY_MS);
     const expiring = searchParams.get('expiring') === '1';
-    if (expiring) {
-      query.status = 'active';
-      query.expiryDate = { $lt: daysOn(EXPIRY_WINDOW_DAYS + 1) };
-    }
-    const sortParam = searchParams.get('sort') ?? (expiring ? 'expiry' : 'newest');
-    const sort = SORTS[sortParam];
-    if (!sort) return NextResponse.json({ success: false, error: 'Invalid sort value.' }, { status: 400 });
+    if (expiring) filters.expiringBefore = daysOn(EXPIRY_WINDOW_DAYS + 1);
+    const sort = (searchParams.get('sort') ?? (expiring ? 'expiry' : 'newest')) as ProductSort;
+    if (!SORTS.includes(sort)) return NextResponse.json({ success: false, error: 'Invalid sort value.' }, { status: 400 });
     const wantSummary = searchParams.get('summary') === '1';
 
-    await connectDB();
-
-    const [products, total, buckets] = await Promise.all([
-      Product.find(query)
-        .sort(sort)
-        .skip((page - 1) * limit)
-        .limit(limit)
-        .lean(),
-      Product.countDocuments(query),
-      wantSummary
-        ? Product.aggregate<{ _id: string; n: number }>([
-            { $match: { ...rep.ownerFilter, status: 'active' } },
-            {
-              $group: {
-                _id: {
-                  $switch: {
-                    branches: EXPIRY_BUCKETS.map((b) => ({
-                      case: { $lt: ['$expiryDate', daysOn(b.before)] },
-                      then: b.key,
-                    })),
-                    default: 'later',
-                  },
-                },
-                n: { $sum: 1 },
-              },
-            },
-          ])
-        : null,
+    const [{ data: products, total }, buckets] = await Promise.all([
+      listRepProducts(rep.owner, filters, sort, (page - 1) * limit, limit),
+      wantSummary ? productExpiryBuckets(rep.owner, EXPIRY_BUCKETS.map((b) => ({ key: b.key, before: daysOn(b.before) }))) : null,
     ]);
 
     const expiry = buckets
-      ? Object.fromEntries(['expired', 'soon', 'quarter', 'half', 'later'].map((k) => [k, buckets.find((b) => b._id === k)?.n ?? 0]))
+      ? Object.fromEntries(['expired', 'soon', 'quarter', 'half', 'later'].map((k) => [k, buckets[k] ?? 0]))
       : undefined;
 
     return NextResponse.json({
@@ -133,7 +96,7 @@ async function create(request: NextRequest) {
 
     let body: Record<string, unknown>;
     try {
-      body = await request.json();
+      body = await readJson(request);
     } catch {
       return NextResponse.json(
         { success: false, error: 'Invalid request body' },
@@ -146,13 +109,7 @@ async function create(request: NextRequest) {
       return NextResponse.json({ success: false, error: input.error }, { status: 400 });
     }
 
-    await connectDB();
-
-    const product = await Product.create({
-      ...rep.ownerFilter,
-      ...input.value,
-      specifications: [],
-    });
+    const product = await insertRepProduct(rep.owner, input.value);
 
     return NextResponse.json({
       success: true,
@@ -175,5 +132,5 @@ async function create(request: NextRequest) {
 export async function POST(request: NextRequest) {
   const rep = await requireRepSession();
   if (isRepSessionError(rep)) return rep;
-  return withIdempotency(request, rep.userObjectId, 'rep-product', () => create(request));
+  return withIdempotency(request, rep.owner.userId, 'rep-product', () => create(request));
 }

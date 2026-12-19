@@ -1,9 +1,9 @@
-import Survey from '@/models/Survey';
+import { insertSurvey, surveyExists } from '@/lib/data/surveys';
 
 /**
  * Post-visit feedback ("How was your visit?"), shared by the public token link sent by SMS/email
  * (app/api/feedback/[token]) and the patient app (app/api/patients/me/visits/[id]/feedback).
- * One response per visit: the Survey collection's unique `visitId` index enforces it.
+ * One response per visit: the `surveys` unique index on `visit_id` enforces it.
  */
 
 /** Feedback is taken for this long after the visit. */
@@ -36,7 +36,7 @@ export type FeedbackInput = {
   wouldRecommend?: boolean;
 };
 
-/** Matches the Survey model's `comments` maxlength. */
+/** The longest comment kept. */
 export const FEEDBACK_COMMENTS_MAX = 2000;
 
 const rating = (v: unknown) => (Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 5 ? (v as number) : undefined);
@@ -66,7 +66,7 @@ export function parseFeedbackInput(body: unknown): { ok: true; input: FeedbackIn
 
 /** Whether feedback was already given for this visit. */
 export async function feedbackSubmitted(visitId: unknown): Promise<boolean> {
-  return !!(await Survey.exists({ visitId }));
+  return surveyExists(String(visitId));
 }
 
 /**
@@ -79,18 +79,20 @@ export async function submitVisitFeedback(
   meta: { ipAddress?: string } = {}
 ): Promise<'created' | 'duplicate'> {
   if (await feedbackSubmitted(visit._id)) return 'duplicate';
-  try {
-    await Survey.create({
-      tenantId: visit.tenantId,
-      visitId: visit._id,
-      patientId: visit.patient,
-      ...input,
-      submittedAt: new Date(),
-      ipAddress: meta.ipAddress,
-    });
-    return 'created';
-  } catch (error: any) {
-    if (error?.code === 11000) return 'duplicate';
-    throw error;
-  }
+  const id = (v: unknown) => (v ? String(v).toLowerCase() : null);
+  const created = await insertSurvey({
+    tenantId: id(visit.tenantId),
+    visitId: id(visit._id)!,
+    patientId: id(visit.patient),
+    overallRating: input.overallRating,
+    doctorRating: input.doctorRating ?? null,
+    staffRating: input.staffRating ?? null,
+    facilityRating: input.facilityRating ?? null,
+    waitTimeRating: input.waitTimeRating ?? null,
+    comments: input.comments ?? null,
+    wouldRecommend: input.wouldRecommend ?? null,
+    submittedAt: new Date(),
+    ipAddress: meta.ipAddress ?? null,
+  });
+  return created ? 'created' : 'duplicate';
 }

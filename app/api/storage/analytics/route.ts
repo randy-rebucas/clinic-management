@@ -1,5 +1,4 @@
 import { NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { getStorageAnalytics } from '@/lib/storage-optimization';
@@ -16,7 +15,6 @@ export async function GET() {
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
 
     const analytics = await getStorageAnalytics(ctx.tenantId);
 

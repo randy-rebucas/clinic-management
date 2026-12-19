@@ -1,9 +1,7 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
-import SubscriptionOrder from '@/models/SubscriptionOrder';
-import PlatformInvoice from '@/models/PlatformInvoice';
+import { isHexId } from '@/lib/db/ids';
+import { getBillingTenant, unfinishedOrders, type BillingTenant } from '@/lib/data/subscriptions';
+import { tenantInvoicesByOrder } from '@/lib/data/platform-invoices';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { formatInTz } from '@/lib/tz';
 import { checkSubscriptionStatus } from '@/lib/subscription';
@@ -142,70 +140,28 @@ export interface SubscriptionPageData {
 
 const SUPPORT: Record<string, string> = { basic: 'Email', priority: 'Priority', '24/7': 'Around the clock' };
 
-interface TenantDoc {
-  name?: string;
-  displayName?: string;
-  email?: string;
-  address?: { street?: string; city?: string; state?: string; zipCode?: string; country?: string };
-  billingProfile?: { registeredName?: string; tin?: string; address?: string; email?: string };
-  createdAt?: Date;
-  subscription?: {
-    plan?: string;
-    status?: 'active' | 'cancelled' | 'expired';
-    billingCycle?: BillingCycle;
-    expiresAt?: Date;
-    paypalOrderId?: string;
-    lastOrderId?: string;
-    paymentHistory?: {
-      _id?: Types.ObjectId;
-      transactionId: string;
-      orderId: string;
-      amount: number;
-      currency: string;
-      plan: string;
-      billingCycle?: BillingCycle;
-      months?: number;
-      sponsorshipId?: Types.ObjectId;
-      status?: 'completed' | 'refunded' | 'failed';
-      paidAt?: Date;
-    }[];
-  };
-}
-
 export async function loadSubscriptionPage(session: { tenantId?: string | null }): Promise<SubscriptionPageData> {
-  await connectDB();
-  if (!session.tenantId || !Types.ObjectId.isValid(session.tenantId)) {
+  if (!session.tenantId || !isHexId(session.tenantId.toLowerCase())) {
     throw new Error('This account is not linked to a clinic');
   }
-  const tenantId = new Types.ObjectId(session.tenantId);
+  const tenantId = session.tenantId.toLowerCase();
   const now = new Date();
 
-  const [tz, tenant, status, usage, orders, invoices, sponsorship] = await Promise.all([
+  const [tz, tenant, status, usage, orders, invoiceByOrder, sponsorship] = await Promise.all([
     getTenantTimezone(tenantId),
-    Tenant.findById(tenantId).select('name displayName email address billingProfile createdAt subscription').lean<TenantDoc | null>(),
+    getBillingTenant(tenantId, { withPayments: true }),
     checkSubscriptionStatus(tenantId),
     getSubscriptionUsage(tenantId).catch((error) => {
       console.error('Subscription page: usage unavailable', error);
       return null;
     }),
-    SubscriptionOrder.find({
-      tenantId,
-      // A rep's sponsorship checkout is the rep's to finish, not the clinic's.
-      sponsorshipId: { $exists: false },
-      $or: [{ status: 'processing' }, { status: 'pending', createdAt: { $gte: new Date(now.getTime() - PENDING_LIFETIME_MS) } }],
-    })
-      .sort({ createdAt: -1 })
-      .limit(5)
-      .lean<{ orderId: string; plan: string; billingCycle: BillingCycle; amount: number; currency: string; status: 'pending' | 'processing'; createdAt: Date }[]>(),
-    PlatformInvoice.find({ tenantId })
-      .select('orderId serialNo status')
-      .lean<{ _id: Types.ObjectId; orderId: string; serialNo?: string; status: string }[]>(),
-    loadClinicSponsorship(String(tenantId)).catch((error) => {
+    unfinishedOrders(tenantId, new Date(now.getTime() - PENDING_LIFETIME_MS), 5),
+    tenantInvoicesByOrder(tenantId),
+    loadClinicSponsorship(tenantId).catch((error) => {
       console.error('Subscription page: sponsorship unavailable', error);
       return null;
     }),
   ]);
-  const invoiceByOrder = new Map(invoices.map((inv) => [inv.orderId, inv]));
 
   const sub = tenant?.subscription;
   const day = (d: Date | string) => formatInTz(d, 'MMM d, yyyy', tz);
@@ -280,7 +236,7 @@ export async function loadSubscriptionPage(session: { tenantId?: string | null }
     usage: usage ? buildUsageRows(usage) : null,
     offers,
     payments: history.map((p, i) => ({
-      id: p._id?.toString() ?? `${p.orderId}-${i}`,
+      id: p._id ?? `${p.orderId}-${i}`,
       paidOn: p.paidAt ? day(p.paidAt) : '—',
       plan: planLabel(p.plan),
       cycle: p.billingCycle === 'yearly' ? 'yearly' : 'monthly',
@@ -301,7 +257,7 @@ export async function loadSubscriptionPage(session: { tenantId?: string | null }
         cycle: o.billingCycle,
         amount: o.amount,
         currency: o.currency || 'PHP',
-        status: o.status,
+        status: o.status as 'pending' | 'processing',
       })),
     gatewayReady: await isPayMongoConfigured(),
     gatewayName: 'PayMongo',
@@ -310,16 +266,16 @@ export async function loadSubscriptionPage(session: { tenantId?: string | null }
 }
 
 function invoiceFields(
-  inv: { _id: Types.ObjectId; serialNo?: string; status: string } | undefined,
+  inv: { _id: string; serialNo?: string; status: string } | undefined,
   paymentStatus: string
 ): Pick<PaymentRow, 'invoice' | 'invoicePending'> {
   if (inv?.serialNo && (inv.status === 'issued' || inv.status === 'cancelled')) {
-    return { invoice: { id: String(inv._id), serialNo: inv.serialNo, status: inv.status }, invoicePending: false };
+    return { invoice: { id: inv._id, serialNo: inv.serialNo, status: inv.status }, invoicePending: false };
   }
   return { invoice: null, invoicePending: paymentStatus === 'completed' && inv?.status !== 'cancelled' };
 }
 
-function billingProfileOf(tenant: TenantDoc | null): BillingProfileView {
+function billingProfileOf(tenant: BillingTenant | null): BillingProfileView {
   const p = tenant?.billingProfile ?? {};
   const a = tenant?.address ?? {};
   return {

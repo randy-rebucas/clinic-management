@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse, after } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import LabResult from '@/models/LabResult';
+import { applyPartnerResult, labsForWebhook } from '@/lib/data/lab-results';
+import { stripNul } from '@/lib/api/validate';
 import { handleLabResultWebhook, labsWithOwnWebhookSecret, labWebhookSecret, verifyWebhookSignature } from '@/lib/lab-integration';
 
 // Webhook endpoint for receiving lab results from third-party labs
@@ -34,7 +34,7 @@ export async function POST(request: NextRequest) {
 
     let body: any;
     try {
-      body = JSON.parse(rawBody);
+      body = stripNul(JSON.parse(rawBody));
     } catch {
       return NextResponse.json({ success: false, error: 'Invalid JSON body' }, { status: 400 });
     }
@@ -59,26 +59,16 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: false, error: 'Invalid webhook payload' }, { status: 400 });
     }
 
-    await connectDB();
-
     // Only requests this system actually sent; when the lab echoes our request code,
     // it must match too. An id shared by several clinics' requests is rejected.
-    const filter: Record<string, unknown> = {
-      'thirdPartyLab.externalRequestId': resultPayload.externalRequestId,
-      'thirdPartyLab.status': { $in: ['sent', 'received'] },
-    };
-    if (ownSecret) {
-      filter['thirdPartyLab.labCode'] = labCode;
-    } else {
-      // The shared secret only reaches labs that don't have their own; leaving out X-Lab-Code
-      // must not let one lab write into another lab's requests.
-      const ownSecretLabs = labsWithOwnWebhookSecret();
-      if (ownSecretLabs.length) filter['thirdPartyLab.labCode'] = { $nin: ownSecretLabs };
-    }
-    if (typeof body.requestCode === 'string' && body.requestCode) {
-      filter.requestCode = body.requestCode;
-    }
-    const matches = await LabResult.find(filter).limit(2);
+    // The shared secret only reaches labs that don't have their own; leaving out X-Lab-Code
+    // must not let one lab write into another lab's requests.
+    const matches = await labsForWebhook({
+      externalRequestId: resultPayload.externalRequestId,
+      labCode: ownSecret ? labCode! : undefined,
+      notLabCodes: ownSecret ? undefined : labsWithOwnWebhookSecret(),
+      requestCode: typeof body.requestCode === 'string' && body.requestCode ? body.requestCode : undefined,
+    });
     if (matches.length > 1) {
       return NextResponse.json(
         { success: false, error: 'Ambiguous request id; include requestCode' },
@@ -97,33 +87,23 @@ export async function POST(request: NextRequest) {
     // A result already applied (a retry or a replay) changes nothing; a correction comes with a
     // new result id.
     const resultId = resultPayload.externalResultId ? String(resultPayload.externalResultId) : null;
-    if (resultId && labResult.thirdPartyLab?.externalResultId === resultId) {
+    if (resultId && labResult.thirdPartyExternalResultId === resultId) {
       return NextResponse.json({ success: true, data: { requestCode: labResult.requestCode, status: 'received', duplicate: true } });
     }
 
-    // Update lab result with received data
-    labResult.results = resultPayload.results;
-    labResult.resultDate = new Date(resultPayload.resultDate);
-    labResult.referenceRanges = resultPayload.referenceRanges;
-    labResult.abnormalFlags = resultPayload.abnormalFlags;
-    labResult.interpretation = resultPayload.interpretation;
-    labResult.status = 'completed';
     // Results from outside go to the ordering clinician before the patient hears; a correction to a
     // reviewed result needs a fresh review.
-    labResult.awaitingReview = true;
-    labResult.reviewedBy = undefined;
-    labResult.reviewedAt = undefined;
-
-    if (labResult.thirdPartyLab) {
-      labResult.thirdPartyLab.externalResultId = resultId ?? undefined;
-      labResult.thirdPartyLab.status = 'received';
-      labResult.thirdPartyLab.receivedAt = new Date();
-    }
-
-    await labResult.save();
+    await applyPartnerResult(labResult.id, {
+      results: resultPayload.results,
+      resultDate: new Date(resultPayload.resultDate),
+      referenceRanges: resultPayload.referenceRanges,
+      abnormalFlags: resultPayload.abnormalFlags,
+      interpretation: resultPayload.interpretation,
+      externalResultId: resultId,
+    });
 
     if (labResult.tenantId) {
-      const held = { _id: labResult._id, orderedBy: labResult.orderedBy, request: labResult.request };
+      const held = { _id: labResult.id, orderedBy: labResult.orderedById, request: { testType: labResult.requestTestType ?? undefined } };
       const tenantId = labResult.tenantId;
       after(async () => {
         try {

@@ -1,25 +1,19 @@
 // Staff Performance Reports Automation
 // Tracks and reports staff performance metrics
 
-import connectDB from '@/lib/mongodb';
-import Doctor from '@/models/Doctor';
-import User from '@/models/User';
-import Appointment from '@/models/Appointment';
-import Visit from '@/models/Visit';
-import Invoice from '@/models/Invoice';
-import Prescription from '@/models/Prescription';
+import { staffPerformanceFigures } from '@/lib/data/automations';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { previousWeekRangeInTz, previousMonthRangeInTz, formatInTz } from '@/lib/tz';
-import { Types } from 'mongoose';
 import { forEachTenant, automationEnabled, getTenantTimezone, getTenantStaff, displayDate } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface StaffPerformanceReportOptions {
   period: 'weekly' | 'monthly';
-  tenantId?: string | Types.ObjectId;
+  tenantId?: string | IdLike;
   sendEmail?: boolean;
   recipients?: string[];
-  doctorId?: string | Types.ObjectId; // Optional: specific doctor
+  doctorId?: string | IdLike; // Optional: specific doctor
 }
 
 const MAX_DOCTORS = 200;
@@ -36,14 +30,12 @@ export async function generateStaffPerformanceReport(
   error?: string;
 }> {
   try {
-    await connectDB();
-
     if (!options.tenantId) {
       return { success: false, error: 'Tenant is required' };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
+    const tenantId = String(options.tenantId).toLowerCase();
 
-    const settings = await getSettings(tenantId.toString());
+    const settings = await getSettings(tenantId);
     if (!automationEnabled(settings, 'autoStaffPerformanceReports')) {
       return { success: true };
     }
@@ -53,52 +45,30 @@ export async function generateStaffPerformanceReport(
     const range = period === 'weekly' ? previousWeekRangeInTz(new Date(), tz) : previousMonthRangeInTz(new Date(), tz);
     const startDate = range.start;
     const endDate = range.end;
-    const inRange = { $gte: startDate, $lte: endDate };
-
-    const doctorQuery: Record<string, unknown> = { tenantId, status: 'active' };
-    if (options.doctorId && Types.ObjectId.isValid(String(options.doctorId))) {
-      doctorQuery._id = new Types.ObjectId(String(options.doctorId));
-    }
-
-    const doctors = await Doctor.find(doctorQuery).limit(MAX_DOCTORS).lean<any[]>();
+    const doctors = await staffPerformanceFigures(tenantId, startDate, endDate, {
+      doctorId: options.doctorId && /^[0-9a-f]{24}$/i.test(String(options.doctorId)) ? String(options.doctorId) : undefined,
+      limit: MAX_DOCTORS,
+    });
 
     const performanceData = [];
 
     for (const doctor of doctors) {
       // Visits and prescriptions reference the doctor's User account, appointments the Doctor record.
-      const user = await User.findOne({ tenantId, doctorProfile: doctor._id }).select('_id').lean<any>();
-      const ids = [doctor._id, ...(user ? [user._id] : [])];
-
-      const appointmentStats = await Appointment.aggregate([
-        { $match: { tenantId, appointmentDate: inRange, $or: [{ doctor: { $in: ids } }, { provider: { $in: ids } }] } },
-        { $group: { _id: '$status', count: { $sum: 1 } } },
-      ]);
-      const count = (s: string) => appointmentStats.find((a: any) => a._id === s)?.count || 0;
-      const totalAppointments = appointmentStats.reduce((sum: number, a: any) => sum + a.count, 0);
+      const count = (s: string) => doctor.appointmentsByStatus[s] || 0;
+      const totalAppointments = Object.values(doctor.appointmentsByStatus).reduce((sum, n) => sum + n, 0);
       const completedAppointments = count('completed');
       const cancelledAppointments = count('cancelled');
       const noShowAppointments = count('no-show');
-
-      const visits = user
-        ? await Visit.find({ tenantId, provider: user._id, date: inRange }).select('_id status').lean<any[]>()
-        : [];
-      const completedVisits = visits.filter((v) => v.status === 'closed').length;
-
-      const invoices = visits.length
-        ? await Invoice.find({ tenantId, visit: { $in: visits.map((v) => v._id) } }).select('total totalPaid').lean<any[]>()
-        : [];
-      const totalRevenue = invoices.reduce((sum: number, inv: any) => sum + (inv.totalPaid || 0), 0);
-      const totalBilled = invoices.reduce((sum: number, inv: any) => sum + (inv.total || 0), 0);
-
-      const prescriptionCount = user
-        ? await Prescription.countDocuments({ tenantId, prescribedBy: user._id, issuedAt: inRange })
-        : 0;
+      const completedVisits = doctor.closedVisits;
+      const totalRevenue = doctor.paid;
+      const totalBilled = doctor.billed;
+      const prescriptionCount = doctor.prescriptions;
 
       const rate = (n: number) => (totalAppointments > 0 ? ((n / totalAppointments) * 100).toFixed(1) : '0');
       const avgRevenuePerVisit = completedVisits > 0 ? (totalRevenue / completedVisits).toFixed(2) : '0';
 
       performanceData.push({
-        doctorId: doctor._id,
+        doctorId: doctor.doctorId,
         doctorName: `${doctor.firstName} ${doctor.lastName}`,
         specialization: doctor.specialization || 'General',
         metrics: {
@@ -112,7 +82,7 @@ export async function generateStaffPerformanceReport(
             cancellationRate: `${rate(cancelledAppointments)}%`,
           },
           visits: {
-            total: visits.length,
+            total: doctor.visits,
             completed: completedVisits,
           },
           revenue: {
@@ -173,7 +143,7 @@ export async function generateStaffPerformanceReport(
 /**
  * Get report recipients (active admins of the tenant)
  */
-async function getReportRecipients(tenantId: Types.ObjectId): Promise<string[]> {
+async function getReportRecipients(tenantId: string): Promise<string[]> {
   try {
     const users = await getTenantStaff(tenantId, ['admin'], 'email');
     return users.map((user: any) => user.email).filter(Boolean);
@@ -276,11 +246,10 @@ type ProcessResult = {
   tenants?: Array<{ tenantId: string; success: boolean; error?: string }>;
 };
 
-async function processStaffPerformance(period: 'weekly' | 'monthly', tenantId?: string | Types.ObjectId): Promise<ProcessResult> {
+async function processStaffPerformance(period: 'weekly' | 'monthly', tenantId?: string | IdLike): Promise<ProcessResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, (t) =>
-      generateStaffPerformanceReport({ period, tenantId: t.tenantObjectId, sendEmail: true }),
+      generateStaffPerformanceReport({ period, tenantId: t.tenantId, sendEmail: true }),
       { setting: 'autoStaffPerformanceReports' }
     );
     return {
@@ -297,13 +266,13 @@ async function processStaffPerformance(period: 'weekly' | 'monthly', tenantId?: 
 /**
  * Process weekly staff performance reports. Without a tenantId every active tenant is processed.
  */
-export async function processWeeklyStaffPerformance(tenantId?: string | Types.ObjectId): Promise<ProcessResult> {
+export async function processWeeklyStaffPerformance(tenantId?: string | IdLike): Promise<ProcessResult> {
   return processStaffPerformance('weekly', tenantId);
 }
 
 /**
  * Process monthly staff performance reports. Without a tenantId every active tenant is processed.
  */
-export async function processMonthlyStaffPerformance(tenantId?: string | Types.ObjectId): Promise<ProcessResult> {
+export async function processMonthlyStaffPerformance(tenantId?: string | IdLike): Promise<ProcessResult> {
   return processStaffPerformance('monthly', tenantId);
 }

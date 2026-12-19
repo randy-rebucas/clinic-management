@@ -50,7 +50,54 @@ jobs:
         run: pnpm run build
         env:
           # Placeholder values so the build can evaluate server modules; never real secrets.
-          MONGODB_URI: mongodb://127.0.0.1:27017/ci-build
+          DATABASE_URL: postgres://ci:ci@127.0.0.1:5432/ci_build
           SESSION_SECRET: ci-only-session-secret-not-used-at-runtime-000
           CRON_SECRET: ci-only-cron-secret-not-used-at-runtime-00000000
           ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000'
+
+  integration:
+    # The Postgres data layer (lib/data/*) against a real database built from drizzle/ migrations.
+    runs-on: ubuntu-latest
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      TEST_DATABASE_URL: postgres://clinic:clinic@127.0.0.1:5432/clinic_test
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: clinic
+          POSTGRES_PASSWORD: clinic
+          POSTGRES_DB: clinic
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U clinic"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Migrations match the schema
+        run: |
+          pnpm exec drizzle-kit generate --name ci_drift_check
+          if [ -n "$(git status --porcelain drizzle)" ]; then
+            echo "lib/db/schema has changes with no migration: run pnpm db:generate and commit drizzle/."
+            git status --porcelain drizzle
+            exit 1
+          fi
+
+      - name: Integration tests
+        run: pnpm run test:int

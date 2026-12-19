@@ -1,15 +1,11 @@
 import { NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { getOwnRepRow } from '@/lib/data/reps';
 import { repReferralView } from '@/lib/rep-referral';
-import { requireRepSession, isRepSessionError, repProfileFilter, type RepSession } from '../_lib/rep-session';
+import { requireRepSession, isRepSessionError, type RepSession } from '../_lib/rep-session';
 
 async function profileOf(rep: RepSession) {
-  await connectDB();
-  return MedicalRepresentative.findOne(repProfileFilter(rep))
-    .select('_id status isActivated')
-    .lean<{ _id: Types.ObjectId; status?: string; isActivated?: boolean } | null>();
+  const row = await getOwnRepRow(rep.owner);
+  return row ? { _id: row.id, status: row.status, isActivated: row.isActivated } : null;
 }
 
 const inactive = () =>

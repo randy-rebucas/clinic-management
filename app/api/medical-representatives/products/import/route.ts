@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Product from '@/models/Product';
+import { insertRepProducts, repProductKeys } from '@/lib/data/rep-field';
 import { requireRepSession, isRepSessionError } from '../../_lib/rep-session';
 import { MAX_IMPORT_ROWS, productKey, readProductInput, type RepProductInput } from '../../_lib/rep-product-input';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * POST /api/medical-representatives/products/import
@@ -20,7 +20,7 @@ export async function POST(request: NextRequest) {
 
     let body: Record<string, unknown>;
     try {
-      body = await request.json();
+      body = await readJson(request);
     } catch {
       return NextResponse.json({ success: false, error: 'Invalid request body' }, { status: 400 });
     }
@@ -47,9 +47,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    await connectDB();
-
-    const existing = await Product.find(rep.ownerFilter).select('name strength').lean<{ name: string; strength?: string }[]>();
+    const existing = await repProductKeys(rep.owner);
     const seen = new Set(existing.map(productKey));
     const toCreate: RepProductInput[] = [];
     const skipped: { row: number; name: string }[] = [];
@@ -64,7 +62,7 @@ export async function POST(request: NextRequest) {
     }
 
     if (toCreate.length) {
-      await Product.insertMany(toCreate.map((value) => ({ ...rep.ownerFilter, ...value, specifications: [] })));
+      await insertRepProducts(rep.owner, toCreate);
     }
 
     return NextResponse.json({

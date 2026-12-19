@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { z } from 'zod';
-import { Types } from 'mongoose';
 import logger from '@/lib/logger';
 import { applyAuthRateLimits, applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { FAMILY_RELATIONSHIPS } from '@/lib/patient-family';
@@ -16,6 +15,7 @@ import {
   SELF_QR_TTL_SECONDS,
   ticketExpiredResponse,
 } from '../../auth/self-qr';
+import { readJson } from '@/lib/api/validate';
 
 const IssueSchema = z
   .object({
@@ -55,7 +55,7 @@ const NO_MATCH =
 export async function POST(request: NextRequest) {
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request format' }, { status: 400 });
   }
@@ -96,8 +96,8 @@ export async function POST(request: NextRequest) {
     } else {
       if (!tenantId) return NextResponse.json({ success: false, error: 'Please ask the front desk for an invite.' }, { status: 409 });
       const { code, expiresAt } = await issueInvite({
-        tenantId: new Types.ObjectId(tenantId),
-        patientId: record._id,
+        tenantId: String(tenantId),
+        patientId: String(record._id),
         mode: relation === 'self' ? 'self' : 'guardian',
         phone: ticket.phone,
         channel: 'print',

@@ -1,19 +1,16 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/User', () => ({ default: {} }));
 vi.mock('@/lib/tenant', () => ({ getTenantContext: vi.fn().mockResolvedValue({ subdomain: null, tenantId: null }) }));
 vi.mock('next/headers', () => ({ cookies: vi.fn(), headers: vi.fn() }));
 
 const spent = new Set<string>();
-vi.mock('@/models/PlatformNonce', () => ({
-  default: {
-    create: vi.fn(async ({ jti }: { jti: string }) => {
-      if (spent.has(jti)) throw Object.assign(new Error('dup'), { code: 11000 });
-      spent.add(jti);
-    }),
-  },
+vi.mock('@/lib/data/platform-settings', () => ({
+  spendPlatformNonce: vi.fn(async (jti: string) => {
+    if (spent.has(jti)) return false;
+    spent.add(jti);
+    return true;
+  }),
 }));
 
 import { SignJWT, decodeJwt } from 'jose';

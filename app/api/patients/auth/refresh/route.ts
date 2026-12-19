@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
+import { getSignInPatient } from '@/lib/data/patient-auth';
 import logger from '@/lib/logger';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 import { emcrAccountPasswordChange, emcrAccountRefreshState, issuePatientToken, PATIENT_TOKEN_TTL_SECONDS } from '@/app/lib/dal';
@@ -52,13 +51,12 @@ export async function POST(request: NextRequest) {
     const { subjectId, sessionVersion, family, tid, acc, rel, av } = consumed.value;
     let { pwc } = consumed.value;
 
-    await connectDB();
-    const patient = await Patient.findById(subjectId).select('active patientCode email sessionVersion');
-    if (!patient || (patient.sessionVersion ?? 0) !== sessionVersion) {
+    const patient = await getSignInPatient(subjectId);
+    if (!patient || patient.sessionVersion !== sessionVersion) {
       await revokeRefreshFamily(family);
       return invalid('REFRESH_INVALID');
     }
-    if (patient.active === false) {
+    if (!patient.active) {
       // The token is already spent; the patient signs in again once the clinic reactivates them.
       await revokeRefreshFamily(family);
       return NextResponse.json(

@@ -1,16 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Invoice from '@/models/Invoice';
-import Patient from '@/models/Patient';
-import Visit from '@/models/Visit';
-import Doctor from '@/models/Doctor';
+import { visitExists } from '@/lib/data/visits';
+import { getDoctorRow } from '@/lib/data/doctors';
+import { clinicPatientExists } from '@/lib/data/patients';
+import {
+  AFTER_WRITE,
+  createInvoice,
+  invoiceDocs,
+  listInvoicePage,
+  listInvoices,
+  populateInvoices,
+  type InvoiceListQuery,
+  type InvoicePhilhealthInput,
+} from '@/lib/data/invoices';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { getSettings } from '@/lib/settings';
-import { Types } from 'mongoose';
-import { requireTenantSession, isTenantSessionError, tenantFilter, patientTenantFilter, isValidId } from '@/lib/api/tenant-session';
-import { parseBody, isValidationError, zObjectId, asString, escapeRegex } from '@/lib/api/validate';
-import { nextSequence, formatCode, maxCodeSeed } from '@/lib/counters';
-import { INVOICE_STATUSES, OPEN_STATUSES, agingRange, isAgingKey } from '@/lib/invoices';
+import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
+import { parseBody, isValidationError, zObjectId, asString } from '@/lib/api/validate';
+import { INVOICE_STATUSES, OPEN_STATUSES, agingRange, isAgingKey, type InvoiceStatus } from '@/lib/invoices';
 import { invoiceEditableSchema, computeInvoiceTotals, statutoryDiscountProblem, taxProfileOf } from './_lib/totals';
 import { resolveInsurance } from './_lib/insurance';
 import { resolvePhilhealth, capBenefit, grossOf } from './_lib/philhealth';
@@ -30,8 +36,6 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
     const searchParams = request.nextUrl.searchParams;
     const patientId = asString(searchParams.get('patientId'));
     const visitId = asString(searchParams.get('visitId'));
@@ -42,58 +46,33 @@ export async function GET(request: NextRequest) {
     const page = Math.max(parseInt(pageParam || '1', 10) || 1, 1);
     const limit = Math.min(Math.max(parseInt(searchParams.get('limit') || '', 10) || 20, 1), 100);
 
-    const query: Record<string, unknown> = tenantFilter(tenantId);
+    const q: InvoiceListQuery = {};
     if (patientId) {
       if (!isValidId(patientId)) return NextResponse.json({ success: true, data: [] });
-      query.patient = new Types.ObjectId(patientId);
+      q.patientId = patientId;
     }
     if (visitId) {
       if (!isValidId(visitId)) return NextResponse.json({ success: true, data: [] });
-      query.visit = new Types.ObjectId(visitId);
+      q.visitId = visitId;
     }
     // "open" = a balance still to collect (unpaid or part paid); otherwise one known status.
     if (status === 'open') {
-      query.status = { $in: OPEN_STATUSES };
+      q.statuses = OPEN_STATUSES;
     } else if (status && (INVOICE_STATUSES as string[]).includes(status)) {
-      query.status = status;
+      q.statuses = [status as InvoiceStatus];
     }
     // Aging buckets only make sense for balances still open.
     if (isAgingKey(aging)) {
-      if (!query.status) query.status = { $in: OPEN_STATUSES };
-      query.createdAt = agingRange(aging);
+      if (!q.statuses) q.statuses = OPEN_STATUSES;
+      const range = agingRange(aging);
+      q.createdUpTo = range.$lte;
+      q.createdAfter = range.$gt;
     }
-    if (search) {
-      // Invoice number, or the name / code / phone of a patient of this clinic.
-      const rx = new RegExp(escapeRegex(search), 'i');
-      const words = search.split(/\s+/).filter(Boolean).map((w) => new RegExp(escapeRegex(w), 'i'));
-      const patientIds = await Patient.find(
-        patientTenantFilter(tenantId, {
-          $or: [
-            { patientCode: rx },
-            { phone: rx },
-            words.length > 1 ? { $and: words.map((w) => ({ $or: [{ firstName: w }, { lastName: w }] })) } : { $or: [{ firstName: rx }, { lastName: rx }] },
-          ],
-        })
-      )
-        .select('_id')
-        .limit(500)
-        .lean();
-      query.$or = [{ invoiceNumber: rx }, { patient: { $in: patientIds.map((p) => p._id) } }];
-    }
+    if (search) q.search = search;
 
     // Paged when `page` is passed (the invoices list): list fields only, newest first.
     if (pageParam) {
-      const [rows, total] = await Promise.all([
-        Invoice.find(query)
-          .select('invoiceNumber patient visit total totalPaid outstandingBalance status createdAt')
-          .populate({ path: 'patient', select: 'firstName lastName patientCode', match: patientTenantFilter(tenantId) })
-          .populate({ path: 'visit', select: 'visitCode', match: tenantFilter(tenantId) })
-          .sort({ createdAt: -1, _id: -1 })
-          .skip((page - 1) * limit)
-          .limit(limit)
-          .lean(),
-        Invoice.countDocuments(query),
-      ]);
+      const { rows, total } = await listInvoicePage(tenantId, q, { limit, offset: (page - 1) * limit });
       return NextResponse.json({
         success: true,
         data: rows,
@@ -101,18 +80,15 @@ export async function GET(request: NextRequest) {
       });
     }
 
-    const invoices = await Invoice.find(query)
-      .populate({
-        path: 'patient',
-        select: 'firstName lastName patientCode email phone',
-        match: patientTenantFilter(tenantId),
-      })
-      .populate('visit', 'visitCode date')
-      .populate('professionalFeeDoctor', 'firstName lastName')
-      .populate('createdBy', 'name email')
-      .sort({ createdAt: -1 })
-      .limit(MAX_RESULTS)
-      .lean();
+    const invoices = await listInvoices(tenantId, q, {
+      limit: MAX_RESULTS,
+      populate: {
+        patientFields: ['firstName', 'lastName', 'patientCode', 'email', 'phone'],
+        visitFields: ['visitCode', 'date'],
+        doctorFields: ['firstName', 'lastName'],
+        creatorFields: ['name', 'email'],
+      },
+    });
 
     return NextResponse.json({ success: true, data: invoices });
   } catch (error: any) {
@@ -131,7 +107,7 @@ const createInvoiceSchema = invoiceEditableSchema.extend({
 export async function POST(request: NextRequest) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   // Check permission to write/create invoices
   const permissionCheck = await requirePermission(session, 'invoices', 'write');
@@ -140,13 +116,11 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
     const parsed = await parseBody(request, createInvoiceSchema);
     if (isValidationError(parsed)) return parsed;
     const body = parsed.data;
 
-    // Patient model uses tenantIds (array) since patients can belong to multiple clinics
-    const patient = await Patient.exists(patientTenantFilter(tenantId, { _id: new Types.ObjectId(body.patient) }));
+    const patient = await clinicPatientExists(tenantId, body.patient);
     if (!patient) {
       return NextResponse.json(
         { success: false, error: 'Invalid patient selected. Please select a patient from this clinic.' },
@@ -156,14 +130,11 @@ export async function POST(request: NextRequest) {
     // The visit must be this patient's, so an invoice never links someone else's visit.
     if (
       body.visit &&
-      !(await Visit.exists(tenantFilter(tenantId, { _id: new Types.ObjectId(body.visit), patient: new Types.ObjectId(body.patient) })))
+      !(await visitExists(tenantId, body.visit, { patientId: body.patient }))
     ) {
       return NextResponse.json({ success: false, error: 'That visit is not one of this patient’s visits.' }, { status: 400 });
     }
-    if (
-      body.professionalFeeDoctor &&
-      !(await Doctor.exists(tenantFilter(tenantId, { _id: new Types.ObjectId(body.professionalFeeDoctor) })))
-    ) {
+    if (body.professionalFeeDoctor && !(await getDoctorRow(tenantId, body.professionalFeeDoctor))) {
       return NextResponse.json({ success: false, error: 'Invalid doctor selected' }, { status: 400 });
     }
 
@@ -191,17 +162,9 @@ export async function POST(request: NextRequest) {
       payerDeduction: philhealth?.ok ? philhealth.benefit : 0,
     });
 
-    const seq = await nextSequence(
-      tenantId,
-      'invoice',
-      maxCodeSeed(Invoice, 'invoiceNumber', tenantFilter(tenantId, { invoiceNumber: { $exists: true, $ne: null } }))
-    );
-
-    const invoice = await Invoice.create({
-      tenantId: tenantObjectId,
+    const row = await createInvoice(tenantId, invoicePrefix, {
       patient: body.patient,
       visit: body.visit || undefined,
-      invoiceNumber: formatCode(invoicePrefix, seq),
       items: totals.items,
       subtotal: totals.subtotal,
       professionalFee: totals.professionalFee,
@@ -212,33 +175,20 @@ export async function POST(request: NextRequest) {
       tax: totals.tax,
       total: totals.total,
       ...(totals.breakdown ? { taxBreakdown: totals.breakdown } : {}),
-      insurance: insurance.value,
-      ...(philhealth?.ok ? { philhealth: capBenefit(philhealth.value, totals.total) } : {}),
-      payments: [],
+      ...(insurance.value ? { insurance: insurance.value } : {}),
+      ...(philhealth?.ok ? { philhealth: capBenefit(philhealth.value, totals.total) as InvoicePhilhealthInput } : {}),
       totalPaid: 0,
       outstandingBalance: totals.total,
       status: totals.total > 0 ? 'unpaid' : 'paid',
       createdBy: session.userId,
     });
+    const [invoice] = await invoiceDocs([row]);
     if (invoice.status === 'paid') announceInvoicePaid(invoice); // a ₱0 bill is paid as it's made
-
-    await invoice.populate({
-      path: 'patient',
-      select: 'firstName lastName patientCode email phone',
-      match: patientTenantFilter(tenantId),
-    });
-    await invoice.populate('visit', 'visitCode date');
-    await invoice.populate('createdBy', 'name email');
+    await populateInvoices(tenantId, [invoice], AFTER_WRITE);
 
     return NextResponse.json({ success: true, data: invoice }, { status: 201 });
   } catch (error: any) {
     console.error('Error creating invoice:', error);
-    if (error.name === 'ValidationError') {
-      return NextResponse.json(
-        { success: false, error: 'Invalid invoice data' },
-        { status: 400 }
-      );
-    }
     return NextResponse.json(
       { success: false, error: 'Failed to create invoice' },
       { status: 500 }

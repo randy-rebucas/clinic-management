@@ -1,27 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { createAuditLog } from '@/lib/audit';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
-import BackupRecord from '@/models/BackupRecord';
+import { deleteBackup } from '@/lib/data/backups';
 import { sizeLabel } from '@/lib/backups';
 
 /** DELETE /api/backups/:id — clinic administrators only. Removes the copy stored in the app. */
 export async function DELETE(_request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
   if (!isAdmin(session)) return refuseAccess(session, 'Only clinic administrators can delete backups', 'backups', 'write');
 
   try {
     const { id } = await params;
     if (!isValidId(id)) return notFound('Backup');
-    await connectDB();
-
-    const removed = await BackupRecord.findOneAndDelete({ _id: id, tenantId: tenantObjectId })
-      .select('label sizeBytes createdAt')
-      .lean<{ _id: Types.ObjectId; label?: string; sizeBytes?: number; createdAt: Date } | null>();
+    const removed = await deleteBackup(id.toLowerCase(), tenantId);
     if (!removed) return notFound('Backup');
 
     await createAuditLog({
@@ -31,7 +25,7 @@ export async function DELETE(_request: NextRequest, { params }: { params: Promis
       tenantId,
       action: 'delete',
       resource: 'system',
-      resourceId: removed._id,
+      resourceId: removed.id,
       description: `Deleted a backup${removed.label ? ` (${removed.label})` : ''} from ${removed.createdAt.toISOString().slice(0, 10)}: ${sizeLabel(removed.sizeBytes ?? 0)}`,
     });
 

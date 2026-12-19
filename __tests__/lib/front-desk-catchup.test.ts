@@ -1,8 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { Types } from 'mongoose';
+import { newId } from '@/lib/db/ids';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 
 const state = vi.hoisted(() => ({
   visits: [] as unknown[],
@@ -11,26 +10,23 @@ const state = vi.hoisted(() => ({
   reminders: [] as unknown[],
   settings: {} as Record<string, unknown>,
 }));
-const chain = (value: () => unknown) => {
-  const q: Record<string, unknown> = {};
-  for (const m of ['select', 'populate', 'sort', 'limit']) q[m] = () => q;
-  q.lean = async () => value();
-  return q;
-};
-vi.mock('@/models/Visit', () => ({ default: { find: () => chain(() => state.visits) } }));
+vi.mock('@/lib/data/visits', () => ({ visitsInStatusBetween: async () => state.visits }));
 // The reminder look-ahead is the query that asks for invoices with no reminder sent yet.
-vi.mock('@/models/Invoice', () => ({
-  default: { find: (f: Record<string, unknown>) => chain(() => ('paymentRemindersSent.0' in f ? state.reminders : state.invoices)) },
+vi.mock('@/lib/data/invoices', () => ({
+  invoicesForVisits: async () => new Map((state.invoices as Record<string, any>[]).map((i) => [String(i.visit), i])),
+  invoiceDoc: (row: unknown) => row,
+  invoicesForReminders: async () =>
+    (state.reminders as Record<string, any>[]).map(({ patient, ...i }) => ({ ...i, firstName: patient?.firstName, lastName: patient?.lastName })),
 }));
 vi.mock('@/lib/automations/payment-reminders', () => ({ FIRST_REMINDER_DAYS: 7 }));
-vi.mock('@/models/Prescription', () => ({ default: { find: () => chain(() => state.prescriptions) } }));
+vi.mock('@/lib/data/prescriptions', () => ({ prescriptionsOfVisits: async () => state.prescriptions }));
 vi.mock('@/lib/settings', () => ({ getSettings: async () => state.settings }));
 
-const TENANT = new Types.ObjectId();
+const TENANT = newId();
 vi.mock('@/lib/automations/shared', async (orig) => ({
   ...(await orig<typeof import('@/lib/automations/shared')>()),
   forEachTenant: async (_id: unknown, fn: (t: unknown) => Promise<unknown>) => [
-    { tenantId: String(TENANT), success: true, result: await fn({ tenantId: String(TENANT), tenantObjectId: TENANT, name: 'C', timezone: 'Asia/Manila' }) },
+    { tenantId: String(TENANT), success: true, result: await fn({ tenantId: String(TENANT), name: 'C', timezone: 'Asia/Manila' }) },
   ],
 }));
 
@@ -42,7 +38,7 @@ vi.mock('@/lib/automations/invoice-generation', () => ({ generateInvoiceForVisit
 
 import { catchUpMessage, runFrontDeskCatchUp } from '@/lib/automations/front-desk-catchup';
 
-const visit = (code: string, firstName: string) => ({ _id: new Types.ObjectId(), visitCode: code, patient: { firstName, lastName: 'Cruz' } });
+const visit = (code: string, firstName: string) => ({ _id: newId(), visitCode: code, patient: { firstName, lastName: 'Cruz' } });
 
 beforeEach(() => {
   notifyFrontDesk.mockClear();

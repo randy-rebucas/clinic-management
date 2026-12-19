@@ -1,16 +1,15 @@
 import 'server-only';
-import { Types } from 'mongoose';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import Tenant from '@/models/Tenant';
+import { clinicDisplayNames } from '@/lib/data/tenants';
+import { repNotifyTarget } from '@/lib/data/reps';
 import { notifyStaff } from '@/lib/notify';
 import { notifyRep } from '@/lib/rep-notify';
 
 const CLINIC_AUDIENCE_ROLES = ['admin', 'owner'];
 
 /** The name reps see for a clinic. */
-export async function clinicDisplayName(tenantId: string | Types.ObjectId): Promise<string> {
-  const t = await Tenant.findById(tenantId).select('name displayName').lean<{ name?: string; displayName?: string } | null>();
-  return t?.displayName || t?.name || 'A clinic';
+export async function clinicDisplayName(tenantId: string | { toString(): string }): Promise<string> {
+  const id = String(tenantId).toLowerCase();
+  return (await clinicDisplayNames([id])).get(id) || 'A clinic';
 }
 
 /**
@@ -26,16 +25,16 @@ async function pushRep(rep: { userId?: unknown; notificationsEnabled?: boolean }
 }
 
 /** A clinic added an existing rep to its representatives: tell the rep it's in their Clinics now. */
-export async function notifyRepAddedByClinic(repId: unknown, tenantId: string | Types.ObjectId) {
-  const rep = await MedicalRepresentative.findById(repId).select('userId notificationsEnabled').lean<{ userId?: unknown; notificationsEnabled?: boolean } | null>();
+export async function notifyRepAddedByClinic(repId: unknown, tenantId: string | { toString(): string }) {
+  const rep = await repNotifyTarget(repId);
   if (!rep) return;
   const clinic = await clinicDisplayName(tenantId);
   await pushRep(rep, 'New clinic', `${clinic} added you to its representatives. You can book visits there now.`, `medrep-clinic-${String(tenantId)}`, String(tenantId));
 }
 
 /** Tell a rep the clinic's answer to their access request. */
-export async function notifyRepOfAccessAnswer(repId: unknown, tenantId: string | Types.ObjectId, approved: boolean, note?: string) {
-  const rep = await MedicalRepresentative.findById(repId).select('userId notificationsEnabled').lean<{ userId?: unknown; notificationsEnabled?: boolean } | null>();
+export async function notifyRepOfAccessAnswer(repId: unknown, tenantId: string | { toString(): string }, approved: boolean, note?: string) {
+  const rep = await repNotifyTarget(repId);
   if (!rep) return;
   const clinic = await clinicDisplayName(tenantId);
   const body = approved ? `${clinic} accepted you. You can book visits there now.` : `${clinic} didn't accept your request.`;
@@ -44,7 +43,7 @@ export async function notifyRepOfAccessAnswer(repId: unknown, tenantId: string |
 
 /** Tell the clinic's admins a rep asked to be added. */
 export async function notifyClinicOfAccessRequest(
-  tenantId: string | Types.ObjectId,
+  tenantId: string | { toString(): string },
   requestId: unknown,
   rep: { name: string; company?: string },
   message?: string
@@ -68,7 +67,7 @@ export async function notifyClinicOfAccessRequest(
 }
 
 /** Tell the clinic's admins a rep took themselves off its representatives. */
-export async function notifyClinicRepLeft(tenantId: string | Types.ObjectId, rep: { name: string; company?: string }) {
+export async function notifyClinicRepLeft(tenantId: string | { toString(): string }, rep: { name: string; company?: string }) {
   const who = rep.company ? `${rep.name} (${rep.company})` : rep.name;
   try {
     await notifyStaff({

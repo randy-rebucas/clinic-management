@@ -1,6 +1,31 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
+function hasNul(value: unknown): boolean {
+  if (typeof value === 'string') return value.includes('\u0000');
+  if (Array.isArray(value)) return value.some(hasNul);
+  if (!value || typeof value !== 'object') return false;
+  return Object.entries(value).some(([k, v]) => k.includes('\u0000') || hasNul(v));
+}
+
+function withoutNul(value: unknown): unknown {
+  if (typeof value === 'string') return value.replaceAll('\u0000', '');
+  if (Array.isArray(value)) return value.map(withoutNul);
+  if (!value || typeof value !== 'object') return value;
+  // fromEntries defines own properties, so a "__proto__" key stays a plain key.
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k.replaceAll('\u0000', ''), withoutNul(v)]));
+}
+
+/** Parsed JSON with NUL characters taken out of its strings and keys: Postgres text and jsonb refuse them. */
+export function stripNul<T>(value: T): T {
+  return hasNul(value) ? (withoutNul(value) as T) : value;
+}
+
+/** `request.json()` without NUL characters. Read JSON bodies with this (or parseBody), not `request.json()`. */
+export async function readJson(request: { json(): Promise<any> }): Promise<any> {
+  return stripNul(await request.json());
+}
+
 /**
  * Parse and validate a JSON request body against a zod schema.
  * Unknown keys are stripped (zod's default), which prevents mass assignment of
@@ -14,7 +39,7 @@ export async function parseBody<T extends z.ZodType>(
 ): Promise<{ data: z.infer<T> } | NextResponse> {
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid JSON body' }, { status: 400 });
   }
@@ -93,5 +118,5 @@ export function jsonObject<T extends object = Record<string, unknown>>(value: un
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new TypeError('Request body must be a JSON object');
   }
-  return value as T;
+  return stripNul(value) as T;
 }

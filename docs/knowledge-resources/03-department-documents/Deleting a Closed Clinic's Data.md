@@ -40,8 +40,8 @@ The procedure does not apply when:
 | Date the request was received | Recorded in Asia/Manila time; the deletion deadline in "Time targets" runs from this date |
 | The clinic's ID or subdomain | From Platform → Clinics |
 | Proof the requester is a clinic administrator | Platform → Clinics → the clinic lists its administrators |
-| Production access | The production settings file used by `pnpm prod`; MongoDB Atlas access to the production cluster |
-| Cloudinary configured | The tool removes uploaded files only when Cloudinary is configured |
+| Production access | The production settings file used by `pnpm prod` (its `DATABASE_URL` points at the production PostgreSQL database) |
+| Cloudinary configured | The tool removes uploaded files only when Cloudinary is configured, and, against a database on this machine (a dev copy or scratch test), only with `--with-files`: a local copy still names the real clinics, so removing "its" files would delete production uploads |
 
 ## Procedure: check the request
 
@@ -53,17 +53,17 @@ The procedure does not apply when:
 
 ## Procedure: run the deletion
 
-6. **Start the tool against production.** The engineer runs `pnpm prod tenant:delete`. `pnpm prod` shows the production cluster and asks for confirmation (y/N). Running `pnpm tenant:delete` without `prod` uses the local development database instead.
-7. **Read the plan.** The tool lists the records it will keep ("Kept for record retention": PlatformInvoice, SubscriptionOrder, VoucherBatch, ActivationCode). If the tool stops with "These models point at Tenant in a way this script does not know how to delete", then the engineer stops, has the new data type classified in scripts/delete-tenant.ts through the normal release process (see "Engineering Standards and Release Procedure"), and starts again at step 6.
+6. **Start the tool against production.** The engineer runs `pnpm prod tenant:delete`. `pnpm prod` shows the production database and asks for confirmation (y/N). Running `pnpm tenant:delete` without `prod` uses the local development database instead.
+7. **Read the plan.** The tool shows the database it is connected to and the records it will keep ("Kept for record retention": platform_invoices, subscription_orders, voucher_batches, activation_codes). It works out everything else to delete from the database's own foreign keys, so a new table needs no change to the tool. If the tool stops with "Retained records would have to be deleted", then nothing was changed: the engineer stops, has the conflict resolved in scripts/delete-tenant.ts through the normal release process (see "Engineering Standards and Release Procedure"), and starts again at step 6.
 8. **Identify the clinic.** The engineer enters the clinic ID or subdomain. The tool shows the clinic's name, subdomain, status and creation date. If any of these do not match the request, then the engineer types anything other than the subdomain at the next prompt, which cancels the run, and the procedure stops.
-9. **Check the data summary.** The tool lists, per collection, how many records will be deleted and how many shared records will be detached.
-10. **Confirm twice.** The engineer types the clinic's subdomain, then "yes". The tool then deletes the clinic's files from Cloudinary, deletes every record the clinic owns, and detaches the clinic from shared patient and medical representative records (a record no other clinic uses is deleted).
+9. **Check the data summary.** The tool lists, per table, how many rows will be deleted and how many shared patient and medical representative records will be detached. It warns when rows of other clinics would go too, because they must point at this clinic's records, and when retained records point at the clinic, in which case the clinic record itself is kept and set inactive instead of deleted.
+10. **Confirm twice.** The engineer types the clinic's subdomain, then "yes". In one database transaction the tool deletes every record the clinic owns, detaches the clinic from shared patient and medical representative records (a record no other clinic uses is deleted; a representative with their own eMedRoute login is only detached), and clears patient and eMCR passwords and login QR codes the clinic set up. Only after the transaction commits does it delete the clinic's files from Cloudinary.
 ## Procedure: check and confirm
 
-11. **Check what is left.** The tool verifies that no record still refers to the clinic. If it reports documents that still exist, then the engineer answers "no", investigates, and restarts at step 6 once fixed [TO CONFIRM: escalation].
+11. **Check what is left.** The tool verifies that no record still refers to the clinic. If it reports rows that still exist, then the engineer answers "no" (the whole deletion is rolled back), investigates, and restarts at step 6 once fixed [TO CONFIRM: escalation].
 12. **Check files.** If the tool lists Cloudinary files "Not deleted", then the engineer removes them by hand in Cloudinary.
 13. **Remove audit-log archive files.** The tool deletes the clinic's audit log and its archive index from the database, but not the archive files in Vercel Blob storage. The engineer removes the clinic's folder of audit-log archive files [TO CONFIRM: whether these files are deleted or kept, and how (contradictions 54 and 55)].
-14. **Save the summary.** The engineer saves the deletion summary (documents deleted, shared records detached, "Tenant Deleted: Yes") with the request record.
+14. **Save the summary.** The engineer saves the deletion summary (rows deleted, references cleared, shared records detached, and "Tenant Deleted": "Yes", or "No (kept inactive for retained records)" when retained billing records exist) with the request record.
 15. **Confirm to the clinic.** The support team tells the clinic administrator in writing that the data was deleted, and which records were kept by law.
 
 ## Approvals required

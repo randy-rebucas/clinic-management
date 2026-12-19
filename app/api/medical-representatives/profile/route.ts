@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireRepSession, isRepSessionError, repOwnProfile } from '../_lib/rep-session';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
+import { getOwnRepDoc, getOwnRepRow, updateRep, type RepChanges } from '@/lib/data/reps';
 import { normalizePhone } from '@/lib/phone';
+import { readJson } from '@/lib/api/validate';
 
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -18,7 +18,7 @@ export async function PUT(request: NextRequest) {
 
     let body: Record<string, unknown>;
     try {
-      body = await request.json();
+      body = await readJson(request);
     } catch {
       return NextResponse.json({ success: false, error: 'Invalid request body' }, { status: 400 });
     }
@@ -62,11 +62,7 @@ export async function PUT(request: NextRequest) {
       );
     }
 
-    await connectDB();
-
-    const repFilter: Record<string, unknown> = { userId: rep.userObjectId };
-    if (rep.ownerFilter.tenantId) repFilter.tenantIds = rep.ownerFilter.tenantId;
-    const medicalRep = await MedicalRepresentative.findOne(repFilter);
+    const medicalRep = await getOwnRepRow(rep.owner);
 
     if (!medicalRep) {
       return NextResponse.json({ success: false, error: 'Medical representative not found' }, { status: 404 });
@@ -75,25 +71,28 @@ export async function PUT(request: NextRequest) {
     // Update allowed fields only
     const stringField = (val: unknown) => (typeof val === 'string' && val.trim() ? val.trim() : undefined);
 
-    if (stringField(body.firstName)) medicalRep.firstName = stringField(body.firstName)!;
-    if (stringField(body.lastName)) medicalRep.lastName = stringField(body.lastName)!;
+    const changes: RepChanges = {
+      firstName: stringField(body.firstName),
+      lastName: stringField(body.lastName),
+      company: stringField(body.company),
+    };
     const phone = stringField(body.phone);
     if (phone && phone !== medicalRep.phone) {
       if (phone.length > 30 || !normalizePhone(phone)) {
         return NextResponse.json({ success: false, error: 'Enter a valid mobile number.', code: 'INVALID_PHONE' }, { status: 400 });
       }
-      // Saving a new number clears phoneVerifiedAt (model pre-save): no sign-in by text until proven.
-      medicalRep.phone = phone;
+      // Saving a new number clears phoneVerifiedAt (updateRep): no sign-in by text until proven.
+      changes.phone = phone;
     }
-    if (stringField(body.company)) medicalRep.company = stringField(body.company)!;
-    if (body.bio !== undefined) medicalRep.bio = stringField(body.bio) ?? '';
-    if (body.territory !== undefined) medicalRep.territory = stringField(body.territory) ?? '';
-    if (body.title !== undefined) medicalRep.title = stringField(body.title) ?? '';
-    if (body.profileImage !== undefined) medicalRep.profileImage = body.profileImage as string | null;
+    if (body.bio !== undefined) changes.bio = stringField(body.bio) ?? '';
+    if (body.territory !== undefined) changes.territory = stringField(body.territory) ?? '';
+    if (body.title !== undefined) changes.title = stringField(body.title) ?? '';
+    if (body.profileImage !== undefined) changes.profileImage = body.profileImage as string | null;
 
-    await medicalRep.save();
+    await updateRep(medicalRep.id, changes);
 
-    const result = repOwnProfile(medicalRep);
+    const doc = await getOwnRepDoc(rep.owner);
+    const result = doc ? repOwnProfile(doc) : null;
 
     return NextResponse.json({
       success: true,

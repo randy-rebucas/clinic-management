@@ -1,23 +1,29 @@
 import 'server-only';
 import { randomBytes } from 'crypto';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import VoucherPurchase from '@/models/VoucherPurchase';
-import ActivationCode from '@/models/ActivationCode';
 import { decryptData, encryptData } from '@/lib/encryption';
 import { getPlatformFees } from '@/lib/platform-config';
 import { createCheckoutSession, isPayMongoConfigured, paidTotal, retrieveCheckoutSession, type CheckoutSession } from '@/lib/paymongo';
 import { escapeHtml, isEmailConfigured, sendEmail } from '@/lib/email';
 import { ACTIVATION_DAYS, formatActivationCode, generateActivationCode, hashActivationCode } from '@/lib/emcr/activation';
+import {
+  activationCodeStatus,
+  applyPaidVoucherPurchase,
+  createVoucherPurchase,
+  getVoucherPurchase,
+  getVoucherPurchaseByToken,
+  markVoucherEmailed,
+  setVoucherCheckout,
+} from '@/lib/data/voucher-purchases';
 
 /**
  * eMCR activation bought online at /voucher, paid through the platform's PayMongo account at the
  * voucher face value (Platform → Configuration → fees). The code is drawn when checkout starts
  * and kept encrypted on the purchase; it becomes redeemable only when the payment is applied,
- * which writes its ActivationCode row. The return page (/voucher/<token>) and an email show it.
+ * which writes its activation_codes row. The return page (/voucher/<token>) and an email show it.
  *
- * Applying is idempotent: the code's hash is unique, so a webhook and the return page applying
- * the same payment at once write one row, and the purchase flips to paid once.
+ * Applying is idempotent: lib/data/voucher-purchases holds the purchase row while it writes the
+ * code, so a webhook and the return page applying the same payment at once write one code and
+ * flip the purchase once.
  */
 
 export type StartResult =
@@ -26,18 +32,16 @@ export type StartResult =
 
 export async function startVoucherPurchase(email: string, origin: string): Promise<StartResult> {
   if (!(await isPayMongoConfigured())) return { ok: false, status: 503, error: 'Online payment isn’t available right now. Please buy a voucher at your clinic.' };
-  await connectDB();
   const { voucherFaceValue } = await getPlatformFees();
   // PayMongo's smallest charge is ₱20.
   if (!(voucherFaceValue >= 20)) return { ok: false, status: 503, error: 'Online vouchers aren’t on sale right now. Please buy one at your clinic.' };
 
   const token = randomBytes(24).toString('base64url');
-  const purchase = await VoucherPurchase.create({
+  const purchase = await createVoucherPurchase({
     token,
     email,
     amount: voucherFaceValue,
     days: ACTIVATION_DAYS,
-    status: 'pending',
     codeEncrypted: encryptData(generateActivationCode()),
   });
 
@@ -46,13 +50,13 @@ export async function startVoucherPurchase(email: string, origin: string): Promi
     name: 'eMCR activation voucher (1 year)',
     amount: voucherFaceValue,
     description: 'One year of the eMCR patient app. Your activation code appears after payment and is emailed to you.',
-    referenceNumber: `EMCR-${String(purchase._id).slice(-8).toUpperCase()}`,
+    referenceNumber: `EMCR-${purchase.id.slice(-8).toUpperCase()}`,
     successUrl: `${base}/voucher/${token}`,
     cancelUrl: `${base}/voucher?cancelled=1`,
-    metadata: { purpose: 'emcr-voucher', purchaseId: String(purchase._id), amount: String(voucherFaceValue) },
+    metadata: { purpose: 'emcr-voucher', purchaseId: purchase.id, amount: String(voucherFaceValue) },
     email,
   });
-  await VoucherPurchase.updateOne({ _id: purchase._id }, { $set: { checkoutSessionId: session.id } });
+  await setVoucherCheckout(purchase.id, session.id);
   return { ok: true, checkoutUrl: session.checkoutUrl };
 }
 
@@ -65,52 +69,44 @@ export async function applyVoucherPurchasePayment(
   paymentId: string,
   checkoutSessionId: string
 ): Promise<ApplyVoucherResult> {
-  if (!m.purchaseId || !Types.ObjectId.isValid(m.purchaseId)) return { ok: false, retry: false, error: 'Voucher checkout without its purchase' };
-  await connectDB();
-  const purchase = await VoucherPurchase.findById(m.purchaseId).select('+codeEncrypted').lean<any>();
-  if (!purchase) return { ok: false, retry: false, error: `Voucher purchase ${m.purchaseId} not found (paid ${paid}, payment ${paymentId})` };
-  if (purchase.status === 'paid') return { ok: true, applied: false };
-  if (purchase.checkoutSessionId && purchase.checkoutSessionId !== checkoutSessionId) {
-    return { ok: false, retry: false, error: `Voucher purchase ${m.purchaseId} paid through another checkout ${checkoutSessionId}` };
+  const purchaseId = m.purchaseId;
+  const purchase = purchaseId ? await getVoucherPurchase(purchaseId) : null;
+  if (!purchaseId || !purchase) {
+    return purchaseId && /^[a-f\d]{24}$/i.test(purchaseId)
+      ? { ok: false, retry: false, error: `Voucher purchase ${purchaseId} not found (paid ${paid}, payment ${paymentId})` }
+      : { ok: false, retry: false, error: 'Voucher checkout without its purchase' };
   }
-  if (paid + 0.005 < purchase.amount) return { ok: false, retry: false, error: `Voucher paid ${paid}, price is ${purchase.amount}` };
+  if (purchase.status === 'paid') return { ok: true, applied: false };
 
   const code = decryptData(purchase.codeEncrypted);
-  const codeHash = hashActivationCode(code);
-  let codeId: Types.ObjectId;
-  try {
-    const row = await ActivationCode.create({
-      codeHash,
-      codeEncrypted: purchase.codeEncrypted,
-      last4: code.slice(-4),
-      purchaseId: purchase._id,
-      status: 'unsold',
-    });
-    codeId = row._id as Types.ObjectId;
-  } catch (error: any) {
-    if (error?.code !== 11000) throw error;
-    // Another delivery wrote it first.
-    const existing = await ActivationCode.findOne({ codeHash }).select('_id purchaseId').lean<{ _id: Types.ObjectId; purchaseId?: Types.ObjectId } | null>();
-    if (!existing || String(existing.purchaseId) !== String(purchase._id)) {
-      return { ok: false, retry: false, error: `Voucher purchase ${m.purchaseId}: its code collides with another code` };
-    }
-    codeId = existing._id;
+  const r = await applyPaidVoucherPurchase(purchase.id, {
+    paid,
+    paymentId,
+    checkoutSessionId,
+    codeHash: hashActivationCode(code),
+    last4: code.slice(-4),
+  });
+  if (!r.ok) {
+    const error =
+      r.error === 'other_checkout'
+        ? `Voucher purchase ${purchaseId} paid through another checkout ${checkoutSessionId}`
+        : r.error === 'underpaid'
+          ? `Voucher paid ${paid}, price is ${purchase.amount}`
+          : r.error === 'code_collision'
+            ? `Voucher purchase ${purchaseId}: its code collides with another code`
+            : `Voucher purchase ${purchaseId} not found (paid ${paid}, payment ${paymentId})`;
+    return { ok: false, retry: false, error };
   }
-
-  const res = await VoucherPurchase.updateOne(
-    { _id: purchase._id, status: 'pending' },
-    { $set: { status: 'paid', paidAt: new Date(), paidAmount: paid, paymentId, activationCodeId: codeId } }
-  );
-  if (res.modifiedCount > 0) {
-    await emailVoucherCode(purchase._id, purchase.email, code, purchase.token).catch((error) =>
+  if (r.applied) {
+    await emailVoucherCode(purchase.id, purchase.email, code, purchase.token).catch((error) =>
       console.error('eMCR voucher email failed:', error)
     );
   }
-  return { ok: true, applied: res.modifiedCount > 0 };
+  return { ok: true, applied: r.applied };
 }
 
 /** Email the code to the buyer (or `email`). False when email isn't set up or the send failed. */
-export async function emailVoucherCode(purchaseId: Types.ObjectId, email: string, code: string, token: string): Promise<boolean> {
+export async function emailVoucherCode(purchaseId: string, email: string, code: string, token: string): Promise<boolean> {
   if (!isEmailConfigured()) return false;
   const pretty = formatActivationCode(code);
   const base = (process.env.NEXT_PUBLIC_APP_URL || 'https://www.myclinicsoft.solutions').replace(/\/$/, '');
@@ -137,7 +133,7 @@ export async function emailVoucherCode(purchaseId: Types.ObjectId, email: string
       You can also <a href="${escapeHtml(link)}">open your voucher</a> and scan its QR code with the app.</p>
       <p style="color: #555;">The code gives one year of eMCR for you and the family members you manage. It can be used once, so keep it private.</p>`,
   });
-  if (r.success) await VoucherPurchase.updateOne({ _id: purchaseId }, { $set: { emailedAt: new Date() } });
+  if (r.success) await markVoucherEmailed(purchaseId);
   return r.success;
 }
 
@@ -151,7 +147,7 @@ export type PaymentCheck =
  * Ask PayMongo about a purchase still pending and apply the payment when there is one. Used by
  * the return page and by the platform's "Check payment" (a webhook that never arrived).
  */
-export async function checkPendingPayment(purchase: { _id: Types.ObjectId; status: string; checkoutSessionId?: string }): Promise<PaymentCheck> {
+export async function checkPendingPayment(purchase: { id: string; status: string; checkoutSessionId?: string | null }): Promise<PaymentCheck> {
   if (purchase.status === 'paid') return { state: 'paid' };
   if (!purchase.checkoutSessionId) return { state: 'no_checkout' };
   try {
@@ -161,7 +157,7 @@ export async function checkPendingPayment(purchase: { _id: Types.ObjectId; statu
     const paymentId = session.payments.find((p) => p.status === 'paid')?.id ?? session.id;
     const r = await applyVoucherPurchasePayment(session.metadata, paid, paymentId, session.id);
     if (!r.ok) {
-      console.error(`eMCR voucher ${purchase._id} not applied: ${r.error}`);
+      console.error(`eMCR voucher ${purchase.id} not applied: ${r.error}`);
       return { state: 'failed', error: r.error };
     }
     return { state: 'paid' };
@@ -182,23 +178,19 @@ export type VoucherView =
  */
 export async function readVoucherPurchase(token: string): Promise<VoucherView> {
   if (!/^[A-Za-z0-9_-]{20,64}$/.test(token)) return { state: 'missing' };
-  await connectDB();
-  let purchase = await VoucherPurchase.findOne({ token }).select('+codeEncrypted').lean<any>();
+  let purchase = await getVoucherPurchaseByToken(token);
   if (!purchase) return { state: 'missing' };
 
   if (purchase.status === 'pending') {
     const check = await checkPendingPayment(purchase);
-    if (check.state === 'paid') purchase = await VoucherPurchase.findOne({ token }).select('+codeEncrypted').lean<any>();
+    if (check.state === 'paid') purchase = await getVoucherPurchaseByToken(token);
   }
   if (!purchase || purchase.status !== 'paid') return { state: 'pending' };
 
-  const row = purchase.activationCodeId
-    ? await ActivationCode.findById(purchase.activationCodeId).select('status').lean<{ status: string } | null>()
-    : null;
   return {
     state: 'paid',
     code: formatActivationCode(decryptData(purchase.codeEncrypted)),
-    redeemed: row?.status === 'redeemed',
+    redeemed: (await activationCodeStatus(purchase.activationCodeId)) === 'redeemed',
     email: purchase.email,
     days: purchase.days,
   };

@@ -3,16 +3,14 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 vi.mock('next/server', async (orig) => ({ ...(await orig<typeof import('next/server')>()), after: (fn: () => unknown) => fn() }));
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/email', () => ({ sendEmail: vi.fn().mockResolvedValue({ success: true }), escapeHtml: (s: string) => s }));
 vi.mock('@/lib/platform-auth', () => ({ platformAdminEmails: () => ['ops@myclinicsoft.test'] }));
 vi.mock('@/lib/platform-console', () => ({ supportReference: (id: string) => `SR-${id.slice(-6)}` }));
 vi.mock('@/lib/notify', () => ({ notifyStaff: vi.fn().mockResolvedValue({ recipients: 1, batchId: 'b' }) }));
 vi.mock('@/lib/push-notifications', () => ({ sendPushToUserDevices: vi.fn() }));
-vi.mock('@/models/MedicalRepresentative', () => ({ default: { findOne: () => ({ select: () => ({ lean: async () => null }) }) } }));
-vi.mock('@/models/SupportRequest', () => ({ default: { findOne: vi.fn(), updateOne: vi.fn() } }));
+vi.mock('@/lib/data/support', () => ({ appendSupportReply: vi.fn() }));
 
-import SupportRequest from '@/models/SupportRequest';
+import { appendSupportReply } from '@/lib/data/support';
 import { notifyStaff } from '@/lib/notify';
 import { addSupportReply } from '@/lib/support';
 
@@ -21,7 +19,10 @@ const TENANT = '507f1f77bcf86cd799439011';
 const USER = '507f1f77bcf86cd799439044';
 
 function ticket(t: Record<string, unknown>) {
-  vi.mocked(SupportRequest.findOne).mockReturnValue({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(t) }) } as any);
+  vi.mocked(appendSupportReply).mockImplementation(async (opts) => ({
+    ticket: { id: ID, tenantId: null, userId: null, source: null, ...t } as any,
+    status: opts.nextStatus(t.status as any),
+  }));
 }
 
 describe('support replies notify the requester in the app', () => {

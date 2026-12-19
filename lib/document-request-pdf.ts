@@ -1,8 +1,6 @@
 import 'server-only';
 import type { NextRequest } from 'next/server';
-import { Types } from 'mongoose';
-import Visit from '@/models/Visit';
-import Patient from '@/models/Patient';
+import { getClinicPatient } from '@/lib/data/patients';
 import { getSettings } from '@/lib/settings';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 import { issueSeal, type IssuedSeal } from '@/lib/document-seal';
@@ -11,9 +9,9 @@ import { pdfFilename } from '@/lib/pdf';
 import { PURPOSE_LABELS } from '@/lib/document-requests';
 import { loadMedicalRecords } from '@/lib/medical-records';
 import { medicalRecordsHtml } from '@/lib/medical-records-document';
-import { generateMedicalCertificateHTML, populateVisitForCertificate } from '@/lib/medical-certificate';
+import { generateMedicalCertificateHTML, loadVisitForCertificate } from '@/lib/medical-certificate';
 import { clinicalAbstractHtml, missingAbstractFields } from '@/lib/clinical-abstract';
-import type { DocumentRequestPurpose } from '@/models/DocumentRequest';
+import type { DocumentRequestPurpose } from '@/lib/domain/DocumentRequest';
 
 /**
  * The document a request asks for, as HTML: for the staff preview (`sealed: false`) and the
@@ -32,10 +30,7 @@ export async function renderRequestedDocument(
   const [settings, tz] = await Promise.all([getSettings(tenantId), getTenantTimezone(tenantId)]);
 
   if (r.kind === 'medical_certificate') {
-    const visit = await populateVisitForCertificate(
-      Visit.findOne({ _id: r.visit, tenantId: new Types.ObjectId(tenantId), patient: r.patient }),
-      new Types.ObjectId(tenantId)
-    );
+    const visit = r.visit ? await loadVisitForCertificate(tenantId, String(r.visit), String(r.patient?._id ?? r.patient)) : null;
     if (!visit || !visit.patient || visit.status === 'cancelled' || visit.status === 'draft') return null;
     const [signer, seal] = await Promise.all([
       loadSigner({ tenantId, userId: visit.provider?._id }),
@@ -49,12 +44,13 @@ export async function renderRequestedDocument(
 
   if (r.kind === 'clinical_abstract') {
     if (missingAbstractFields(r.abstract).length) return null;
-    const patient = await Patient.findOne({ _id: r.patient, tenantIds: new Types.ObjectId(tenantId) })
-      .select('firstName middleName lastName suffix dateOfBirth sex patientCode')
-      .lean();
-    if (!patient) return null;
+    const record = await getClinicPatient(tenantId, String(r.patient?._id ?? r.patient));
+    if (!record) return null;
+    const patient = Object.fromEntries(
+      ['_id', 'firstName', 'middleName', 'lastName', 'suffix', 'dateOfBirth', 'sex', 'patientCode'].filter((f) => record[f] !== undefined).map((f) => [f, record[f]])
+    );
     const [signer, seal] = await Promise.all([
-      loadSigner({ tenantId, userId: r.abstractAuthor }),
+      loadSigner({ tenantId, userId: r.abstractAuthor?._id ?? r.abstractAuthor }),
       sealed
         ? issueSeal({ request, documentType: 'clinical_abstract', document: r, tenantId, copyType: 'patient', reuse: true })
         : Promise.resolve(null),

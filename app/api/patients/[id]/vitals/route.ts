@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Visit from '@/models/Visit';
-import Patient from '@/models/Patient';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, notFound, patientTenantFilter, tenantFilter } from '@/lib/api/tenant-session';
-import { Types } from 'mongoose';
+import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
+import { patientAtClinic } from '@/lib/data/appointments';
+import { patientVisits } from '@/lib/data/visits';
 
 /**
  * GET /api/patients/[id]/vitals
@@ -23,8 +21,6 @@ export async function GET(
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
-
     const { id } = await params;
     if (!isValidId(id)) return notFound('Patient');
 
@@ -33,17 +29,9 @@ export async function GET(
       Math.max(1, parseInt(request.nextUrl.searchParams.get('limit') ?? '20', 10) || 20)
     );
 
-    const patient = await Patient.exists(patientTenantFilter(tenantId, { _id: id }));
-    if (!patient) return notFound('Patient');
+    if (!(await patientAtClinic(tenantId, id))) return notFound('Patient');
 
-    const visits = await Visit.find(tenantFilter(tenantId, {
-      patient: new Types.ObjectId(id),
-      vitals: { $exists: true },
-    }))
-      .select('date vitals visitType visitCode')
-      .sort({ date: -1 })
-      .limit(limit)
-      .lean();
+    const visits = await patientVisits(tenantId, id, { withVitals: true, limit });
 
     // Only return visits that actually have at least one vital recorded
     const vitalsHistory = visits

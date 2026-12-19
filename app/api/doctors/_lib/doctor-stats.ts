@@ -1,12 +1,10 @@
-import { Types } from 'mongoose';
-import Appointment from '@/models/Appointment';
-import Visit from '@/models/Visit';
-import Prescription from '@/models/Prescription';
-import Invoice from '@/models/Invoice';
-import User from '@/models/User';
-import { tenantFilter } from '@/lib/api/tenant-session';
+import { doctorActivity } from '@/lib/data/doctor-stats';
+import { invoiceTotalsByProvider } from '@/lib/data/invoices';
+import { doctorLogins } from '@/lib/data/doctors';
 
-export type DateWindow = { start?: Date | null; end?: Date | null };
+export type { DateWindow } from '@/lib/data/doctor-stats';
+import type { DateWindow } from '@/lib/data/doctor-stats';
+import { type IdLike } from '@/lib/db/ids';
 
 export type DoctorStats = {
   appointmentsByStatus: Record<string, number>;
@@ -36,13 +34,6 @@ function emptyStats(): DoctorStats {
   };
 }
 
-function rangeCond(window: DateWindow): Record<string, Date> | null {
-  const cond: Record<string, Date> = {};
-  if (window.start) cond.$gte = window.start;
-  if (window.end) cond.$lte = window.end;
-  return Object.keys(cond).length ? cond : null;
-}
-
 /**
  * Per-doctor productivity counts for one clinic, computed with one aggregation per
  * collection. Visits and prescriptions reference the doctor's User account, so both the
@@ -50,69 +41,30 @@ function rangeCond(window: DateWindow): Record<string, Date> | null {
  */
 export async function computeDoctorStats(
   tenantId: string,
-  doctorIds: Types.ObjectId[],
+  ids: (string | IdLike)[],
   window: DateWindow = {}
 ): Promise<Map<string, DoctorStats>> {
   const stats = new Map<string, DoctorStats>();
-  doctorIds.forEach((id) => stats.set(String(id), emptyStats()));
-  if (doctorIds.length === 0) return stats;
+  ids.forEach((id) => stats.set(String(id), emptyStats()));
+  if (ids.length === 0) return stats;
 
-  const tenantObjectId = new Types.ObjectId(tenantId);
-  const users = await User.find(tenantFilter(tenantId, { doctorProfile: { $in: doctorIds } }))
-    .select('_id doctorProfile')
-    .lean() as any[];
+  const doctorIds = ids.map((id) => String(id).toLowerCase());
+  const logins = await doctorLogins(tenantId, doctorIds);
 
   const ownerOf = new Map<string, string>();
-  doctorIds.forEach((id) => ownerOf.set(String(id), String(id)));
-  users.forEach((u) => ownerOf.set(String(u._id), String(u.doctorProfile)));
-  const actorIds = [...doctorIds, ...users.map((u) => u._id as Types.ObjectId)];
+  doctorIds.forEach((id) => ownerOf.set(id, id));
+  logins.forEach((doctorId, userId) => ownerOf.set(userId, doctorId));
+  const actorIds = [...doctorIds, ...logins.keys()];
 
-  const range = rangeCond(window);
-  const appointmentMatch: Record<string, unknown> = { tenantId: tenantObjectId, doctor: { $in: doctorIds } };
-  const visitMatch: Record<string, unknown> = { tenantId: tenantObjectId, provider: { $in: actorIds } };
-  const prescriptionMatch: Record<string, unknown> = { tenantId: tenantObjectId, prescribedBy: { $in: actorIds } };
-  const invoiceMatch: Record<string, unknown> = { tenantId: tenantObjectId, visit: { $ne: null } };
-  if (range) {
-    appointmentMatch.appointmentDate = range;
-    visitMatch.date = range;
-    prescriptionMatch.issuedAt = range;
-    invoiceMatch.createdAt = range;
-  }
-
-  const visitLinkMatch: Record<string, unknown> = {
-    'v.tenantId': tenantObjectId,
-    'v.provider': { $in: actorIds },
-  };
-  if (range) visitLinkMatch['v.date'] = range;
-
-  const [appointmentRows, visitRows, prescriptionRows, invoiceRows] = await Promise.all([
-    Appointment.aggregate([
-      { $match: appointmentMatch },
-      { $group: { _id: { owner: '$doctor', status: '$status' }, count: { $sum: 1 } } },
-    ]),
-    Visit.aggregate([
-      { $match: visitMatch },
-      { $group: { _id: { owner: '$provider', status: '$status', type: '$visitType' }, count: { $sum: 1 } } },
-    ]),
-    Prescription.aggregate([
-      { $match: prescriptionMatch },
-      { $group: { _id: { owner: '$prescribedBy', status: '$status' }, count: { $sum: 1 } } },
-    ]),
-    Invoice.aggregate([
-      { $match: invoiceMatch },
-      { $lookup: { from: Visit.collection.name, localField: 'visit', foreignField: '_id', as: 'v' } },
-      { $unwind: '$v' },
-      { $match: visitLinkMatch },
-      {
-        $group: {
-          _id: '$v.provider',
-          paid: { $sum: { $ifNull: ['$totalPaid', 0] } },
-          billed: { $sum: { $ifNull: ['$total', 0] } },
-          outstanding: { $sum: { $ifNull: ['$outstandingBalance', 0] } },
-        },
-      },
-    ]),
+  // Invoice totals of the visits each doctor login saw (the visit's provider).
+  const [activity, invoiceTotals] = await Promise.all([
+    doctorActivity(tenantId, doctorIds, actorIds, window),
+    invoiceTotalsByProvider(tenantId, actorIds, window),
   ]);
+  const appointmentRows = activity.appointments.map((r) => ({ _id: { owner: r.owner, status: r.status }, count: r.count }));
+  const visitRows = activity.visits.map((r) => ({ _id: { owner: r.owner, status: r.status, type: r.type }, count: r.count }));
+  const prescriptionRows = activity.prescriptions.map((r) => ({ _id: { owner: r.owner, status: r.status }, count: r.count }));
+  const invoiceRows = [...invoiceTotals].map(([provider, t]) => ({ _id: provider, ...t }));
 
   const statsFor = (actor: unknown) => {
     const owner = ownerOf.get(String(actor));

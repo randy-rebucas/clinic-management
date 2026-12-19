@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import MedicalRepresentative from '@/models/MedicalRepresentative';
-import RepAccessRequest, { REP_ACCESS_STATUSES } from '@/models/RepAccessRequest';
+import { REP_ACCESS_STATUSES } from '@/lib/db/schema/reps';
+import { listAccessRequests } from '@/lib/data/reps';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
-import { VISIT_REP_FIELDS } from '@/lib/rep-visits';
 
 /**
  * GET /api/rep-access-requests
@@ -26,26 +24,15 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ success: false, error: 'Invalid status value.' }, { status: 400 });
     }
 
-    await connectDB();
-    void MedicalRepresentative;
-    const base = { tenantId: ctx.tenantObjectId };
-    const query = { ...base, status };
-    const [requests, total, counts] = await Promise.all([
-      RepAccessRequest.find(query)
-        .select('-userId')
-        .populate('medicalRepresentativeId', VISIT_REP_FIELDS)
-        .sort({ createdAt: status === 'pending' ? 1 : -1 })
-        .skip((page - 1) * limit)
-        .limit(limit)
-        .lean(),
-      RepAccessRequest.countDocuments(query),
-      RepAccessRequest.aggregate<{ _id: string; n: number }>([{ $match: base }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
-    ]);
+    const { requests, total, counts } = await listAccessRequests(ctx.tenantId, status as (typeof REP_ACCESS_STATUSES)[number], {
+      skip: (page - 1) * limit,
+      limit,
+    });
 
     return NextResponse.json({
       success: true,
       data: requests,
-      counts: Object.fromEntries(REP_ACCESS_STATUSES.map((s) => [s, counts.find((c) => c._id === s)?.n ?? 0])),
+      counts: Object.fromEntries(REP_ACCESS_STATUSES.map((s) => [s, counts[s] ?? 0])),
       pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
     });
   } catch (error) {

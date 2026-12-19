@@ -1,11 +1,9 @@
 // Expiry Date Monitoring Automation
 // Alerts before medicines expire
 
-import connectDB from '@/lib/mongodb';
-import Inventory from '@/models/Inventory';
+import { getInventoryRow, itemDoc, itemsExpiringBetween, setExpiryAlerts } from '@/lib/data/inventory';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
-import { Types } from 'mongoose';
 import {
   forEachTenant,
   automationEnabled,
@@ -20,10 +18,11 @@ import {
   BATCH_LIMIT,
   type AutomationTenant,
 } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface ExpiryAlertOptions {
-  inventoryId?: string | Types.ObjectId;
-  tenantId?: string | Types.ObjectId;
+  inventoryId?: string | IdLike;
+  tenantId?: string | IdLike;
   daysBeforeExpiry?: number;
   sendEmail?: boolean;
   sendNotification?: boolean;
@@ -40,19 +39,18 @@ export async function sendExpiryAlert(options: ExpiryAlertOptions): Promise<{
   error?: string;
 }> {
   try {
-    await connectDB();
-
     if (!options.tenantId || !options.inventoryId) {
       return { success: false, sent: false, error: 'Tenant and inventory item are required' };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
+    const tenantId = String(options.tenantId).toLowerCase();
 
     const settings = await getSettings(tenantId.toString());
     if (!automationEnabled(settings, 'autoExpiryMonitoring')) {
       return { success: true, sent: false };
     }
 
-    const inventory = await Inventory.findOne({ _id: options.inventoryId, tenantId });
+    const row = await getInventoryRow(tenantId.toString(), String(options.inventoryId));
+    const inventory = row ? itemDoc(row) : null;
     if (!inventory) {
       return { success: false, sent: false, error: 'Inventory item not found' };
     }
@@ -138,17 +136,9 @@ async function processTenant(tenant: AutomationTenant): Promise<ExpiryResult> {
   const now = new Date();
   const horizon = new Date(now.getTime() + 31 * 24 * 60 * 60 * 1000);
 
-  const items = await Inventory.find({
-    tenantId: tenant.tenantObjectId,
-    expiryDate: { $gte: new Date(now.getTime() - 24 * 60 * 60 * 1000), $lte: horizon },
-    status: { $ne: 'expired' },
-  })
-    .select('_id expiryDate expiryAlertsSent expiryAlertsFor')
-    .sort({ expiryDate: 1 })
-    .limit(BATCH_LIMIT)
-    .lean();
+  const items = (await itemsExpiringBetween(tenant.tenantId, new Date(now.getTime() - 24 * 60 * 60 * 1000), horizon, BATCH_LIMIT)).map(itemDoc);
 
-  for (const item of items as any[]) {
+  for (const item of items) {
     out.processed++;
     try {
       const daysUntilExpiry = daysUntilInTz(item.expiryDate, tenant.timezone, now);
@@ -161,7 +151,7 @@ async function processTenant(tenant: AutomationTenant): Promise<ExpiryResult> {
 
       const result = await sendExpiryAlert({
         inventoryId: item._id,
-        tenantId: tenant.tenantObjectId,
+        tenantId: tenant.tenantId,
         daysBeforeExpiry: due.level,
         sendEmail: true,
         sendNotification: true,
@@ -172,10 +162,7 @@ async function processTenant(tenant: AutomationTenant): Promise<ExpiryResult> {
       if (result.success && result.sent) {
         out.alertsSent++;
         const sentLevels = Array.from(new Set([...(sameExpiry ? item.expiryAlertsSent || [] : []), ...due.crossed]));
-        await Inventory.updateOne(
-          { _id: item._id, tenantId: tenant.tenantObjectId },
-          { $set: { expiryAlertsSent: sentLevels, expiryAlertsFor: item.expiryDate } }
-        );
+        await setExpiryAlerts(tenant.tenantId, item._id, sentLevels, item.expiryDate);
       } else if (!result.success) {
         out.errors++;
       }
@@ -192,9 +179,8 @@ async function processTenant(tenant: AutomationTenant): Promise<ExpiryResult> {
  * Process all inventory items and send expiry alerts.
  * Without a tenantId every active tenant is processed.
  */
-export async function processExpiryAlerts(tenantId?: string | Types.ObjectId): Promise<ExpiryResult> {
+export async function processExpiryAlerts(tenantId?: string | IdLike): Promise<ExpiryResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, processTenant, { setting: 'autoExpiryMonitoring' });
     const total: ExpiryResult = { success: runs.every((r) => r.success), processed: 0, alertsSent: 0, errors: 0, results: [] };
     for (const run of runs) {

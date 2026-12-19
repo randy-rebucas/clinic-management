@@ -1,13 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Hmo from '@/models/Hmo';
-import Invoice from '@/models/Invoice';
+import { hmoDoc, updateHmo } from '@/lib/data/payers';
+import { UNIQUE_VIOLATION, pgError } from '@/lib/db/errors';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { createAuditLog } from '@/lib/audit';
-import { HMO_FIELDS, hmoUpdateSchema } from '../schema';
+import { hmoUpdateSchema } from '../schema';
 
 /**
  * PUT: change an HMO. Renaming it renames its claims not yet paid, so reports keep grouping them
@@ -25,18 +23,9 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
   if (isValidationError(parsed)) return parsed;
 
   try {
-    await connectDB();
-    const query = { _id: new Types.ObjectId(id), tenantId: ctx.tenantObjectId };
-    const before = await Hmo.findOne(query).select('name').lean<{ name: string } | null>();
-    if (!before) return notFound('HMO');
-    const hmo = await Hmo.findOneAndUpdate(query, { $set: parsed.data }, { new: true, runValidators: true }).select(HMO_FIELDS).lean<{ name: string } | null>();
-    if (!hmo) return notFound('HMO');
-    if (hmo.name !== before.name) {
-      await Invoice.updateMany(
-        { tenantId: ctx.tenantObjectId, 'insurance.hmo': query._id, 'insurance.status': { $in: ['pending', 'approved'] } },
-        { $set: { 'insurance.provider': hmo.name } }
-      );
-    }
+    const row = await updateHmo(ctx.tenantId, id, parsed.data);
+    if (!row) return notFound('HMO');
+    const hmo = hmoDoc(row);
     await createAuditLog({
       userId: ctx.session.userId,
       userEmail: ctx.session.email,
@@ -49,7 +38,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     });
     return NextResponse.json({ success: true, data: hmo });
   } catch (error: any) {
-    if (error?.code === 11000) return NextResponse.json({ success: false, error: 'Another HMO already has that name.' }, { status: 409 });
+    if (pgError(error)?.code === UNIQUE_VIOLATION) return NextResponse.json({ success: false, error: 'Another HMO already has that name.' }, { status: 409 });
     console.error('Error updating HMO:', error);
     return NextResponse.json({ success: false, error: 'Failed to save the HMO' }, { status: 500 });
   }

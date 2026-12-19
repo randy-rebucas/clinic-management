@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Conversation from '@/models/Conversation';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
+import { clearConversationForMe } from '@/lib/data/chat';
 import { findMemberConversation, serializeConversations } from '../../_lib/conversations';
 
 export async function GET(
@@ -11,17 +9,16 @@ export async function GET(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Conversation');
 
-    const conversation = await findMemberConversation(tenantObjectId, session.userId, id);
+    const conversation = await findMemberConversation(tenantId, session.userId, id);
     if (!conversation) return notFound('Conversation');
 
-    const [summary] = await serializeConversations(tenantObjectId, session.userId, [conversation.toObject()]);
+    const [summary] = await serializeConversations(tenantId, session.userId, [conversation]);
     return NextResponse.json({ success: true, data: summary });
   } catch (error: any) {
     console.error('Error fetching conversation:', error);
@@ -39,26 +36,13 @@ export async function DELETE(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Conversation');
 
-    const now = new Date();
-    const result = await Conversation.updateOne(
-      { _id: id, tenantId: tenantObjectId, 'members.user': new Types.ObjectId(session.userId) },
-      {
-        $set: {
-          'members.$.clearedAt': now,
-          'members.$.hidden': true,
-          'members.$.unread': 0,
-          'members.$.lastReadAt': now,
-        },
-      }
-    );
-    if (result.matchedCount === 0) return notFound('Conversation');
+    if (!(await clearConversationForMe(tenantId, session.userId, id))) return notFound('Conversation');
 
     return NextResponse.json({ success: true });
   } catch (error: any) {

@@ -1,8 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
-vi.mock('@/models/Patient', () => ({ default: {} }));
 vi.mock('@/app/lib/dal', () => ({}));
 vi.mock('@/app/lib/refresh-tokens', () => ({}));
 

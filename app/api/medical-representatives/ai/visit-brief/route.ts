@@ -1,10 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { Types } from 'mongoose';
-import connectDB from '@/lib/mongodb';
-import Product from '@/models/Product';
-import RepDelivery from '@/models/RepDelivery';
-import MedicalRepresentativeVisit from '@/models/MedicalRepresentativeVisit';
+import { deliveriesToClinic, pastVisitsWithClinic, repProductNames, repVisitForBrief, saveVisitBrief } from '@/lib/data/rep-field';
 import { parseBody, isValidationError, zObjectId } from '@/lib/api/validate';
 import { briefRepVisit, repAiConfigured, type BriefHistory } from '@/lib/rep-ai';
 import { recordAiTokens, releaseAiAction, reserveAiAction } from '@/lib/rep-ai-usage';
@@ -21,7 +17,6 @@ const NOTES_CHARS = 600;
 
 const Input = z.object({ visitId: zObjectId, refresh: z.boolean().optional() });
 
-const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** A stored instant as its Manila day. */
 const manilaDay = (d: Date) => new Date(new Date(d).getTime() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
 const clip = (s: string | undefined, n: number) => (s && s.length > n ? `${s.slice(0, n)}…` : s);
@@ -51,10 +46,7 @@ export async function POST(request: NextRequest) {
 
   let reserved = false;
   try {
-    await connectDB();
-    const visit = await MedicalRepresentativeVisit.findOne({ ...rep.ownerFilter, _id: visitId })
-      .select('+aiBrief clinicId linkedClinicId clinicName purpose date time')
-      .lean<any>();
+    const visit = await repVisitForBrief(rep.owner, visitId);
     if (!visit) return NextResponse.json({ success: false, error: 'Visit not found' }, { status: 404 });
 
     const saved = visit.aiBrief;
@@ -63,23 +55,10 @@ export async function POST(request: NextRequest) {
     }
 
     // The same clinic: booked with it, linked to it, or an own log entry under the same name.
-    const tenant: Types.ObjectId | null = visit.clinicId ?? visit.linkedClinicId ?? null;
-    const sameClinic: Record<string, unknown>[] = [{ clinicName: { $regex: `^${escapeRegex(visit.clinicName.trim())}$`, $options: 'i' } }];
-    if (tenant) sameClinic.push({ clinicId: tenant }, { linkedClinicId: tenant });
-
+    const tenant: string | null = visit.clinicId ?? visit.linkedClinicId ?? null;
     const [past, deliveries] = await Promise.all([
-      MedicalRepresentativeVisit.find({ ...rep.ownerFilter, _id: { $ne: visit._id }, $or: sameClinic, date: { $lte: visit.date } })
-        .select('date status purpose notes clinicNote productIds')
-        .sort({ date: -1, time: -1 })
-        .limit(PAST_VISITS)
-        .lean<any[]>(),
-      tenant
-        ? RepDelivery.find({ ...rep.ownerFilter, clinicId: tenant })
-            .select('createdAt kind status lines.productName lines.quantity lines.unit clinicNote')
-            .sort({ createdAt: -1 })
-            .limit(DELIVERIES)
-            .lean<any[]>()
-        : Promise.resolve([] as any[]),
+      pastVisitsWithClinic(rep.owner, { _id: visit._id, clinicName: visit.clinicName, date: visit.date, tenant }, PAST_VISITS),
+      tenant ? deliveriesToClinic(rep.owner, tenant, DELIVERIES) : Promise.resolve([]),
     ]);
     if (!past.length && !deliveries.length) {
       return NextResponse.json({ success: true, data: { brief: null, reason: 'noHistory' } });
@@ -90,10 +69,10 @@ export async function POST(request: NextRequest) {
     if (limited) return limited;
     const allowance = await loadAllowance(rep);
     if (allowance instanceof NextResponse) return allowance;
-    if (!(await reserveAiAction(rep.userObjectId, allowance.limit, 'visitBrief'))) return allowanceUsedUp(allowance);
+    if (!(await reserveAiAction(rep.owner.userId, allowance.limit, 'visitBrief'))) return allowanceUsedUp(allowance);
     reserved = true;
 
-    const products = await Product.find({ ...rep.ownerFilter }).select('name strength status').limit(300).lean<any[]>();
+    const products = await repProductNames(rep.owner, { limit: 300 });
     const nameOf = new Map(products.map((p) => [String(p._id), `${p.name}${p.strength ? ` ${p.strength}` : ''}`]));
 
     const history: BriefHistory = {
@@ -103,16 +82,16 @@ export async function POST(request: NextRequest) {
         date: new Date(v.date).toISOString().slice(0, 10),
         status: STATUS_WORD[v.status] ?? v.status,
         purpose: v.purpose,
-        notes: clip(v.notes?.trim(), NOTES_CHARS),
-        clinicNote: clip(v.clinicNote?.trim(), 300),
-        products: (v.productIds ?? []).map((id: unknown) => nameOf.get(String(id))).filter(Boolean),
+        notes: clip(v.notes?.trim() || undefined, NOTES_CHARS),
+        clinicNote: clip(v.clinicNote?.trim() || undefined, 300),
+        products: v.productIds.map((id) => nameOf.get(id)).filter((name): name is string => !!name),
       })),
       deliveries: deliveries.map((d) => ({
         date: manilaDay(d.createdAt),
         kind: d.kind,
         status: d.status,
-        items: (d.lines ?? []).map((l: any) => `${l.productName} ×${l.quantity} ${l.unit}`).join(', '),
-        clinicNote: clip(d.clinicNote?.trim(), 300),
+        items: d.lines.map((l) => `${l.productName} ×${l.quantity} ${l.unit}`).join(', '),
+        clinicNote: clip(d.clinicNote?.trim() || undefined, 300),
       })),
       products: products.filter((p) => p.status === 'active').map((p) => nameOf.get(String(p._id))!).slice(0, 60),
     };
@@ -120,15 +99,15 @@ export async function POST(request: NextRequest) {
     const { brief, usage } = await briefRepVisit(history);
     const generatedAt = new Date();
     await Promise.all([
-      recordAiTokens(rep.userObjectId, usage),
-      MedicalRepresentativeVisit.updateOne({ _id: visit._id }, { $set: { aiBrief: { brief, generatedAt } } }),
+      recordAiTokens(rep.owner.userId, usage),
+      saveVisitBrief(visit._id, { brief, generatedAt: generatedAt.toISOString() }),
     ]);
     return NextResponse.json({
       success: true,
       data: { brief, generatedAt, cached: false, basedOn: { visits: past.length, deliveries: deliveries.length }, remaining: Math.max(0, allowance.remaining - 1) },
     });
   } catch (error) {
-    if (reserved) await releaseAiAction(rep.userObjectId, 'visitBrief');
+    if (reserved) await releaseAiAction(rep.owner.userId, 'visitBrief');
     return repAiErrorResponse(error, 'Rep AI visit brief');
   }
 }

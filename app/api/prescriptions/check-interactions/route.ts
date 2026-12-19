@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Prescription from '@/models/Prescription';
-import Patient from '@/models/Patient';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, isValidId, patientTenantFilter, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError, isValidId } from '@/lib/api/tenant-session';
+import { patientAtClinic } from '@/lib/data/appointments';
+import { currentMedications } from '@/lib/data/prescriptions';
 import { checkDrugInteractions, checkInteractionsWithPatientMedications } from '@/lib/drug-interactions';
+import { readJson } from '@/lib/api/validate';
 
 export async function POST(request: NextRequest) {
   const ctx = await requireTenantSession();
@@ -15,8 +15,7 @@ export async function POST(request: NextRequest) {
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
-    const body = await request.json().catch(() => null);
+    const body = await readJson(request).catch(() => null);
     const { medications, patientId, includePatientMedications } = body ?? {};
 
     if (!medications || !Array.isArray(medications) || medications.length > 100) {
@@ -28,9 +27,7 @@ export async function POST(request: NextRequest) {
 
     let interactions;
     if (includePatientMedications && patientId) {
-      const patient = isValidId(patientId)
-        ? await Patient.exists(patientTenantFilter(tenantId, { _id: patientId }))
-        : null;
+      const patient = typeof patientId === 'string' && isValidId(patientId) && (await patientAtClinic(tenantId, patientId));
       if (!patient) {
         return NextResponse.json(
           { success: false, error: 'Patient not found' },
@@ -38,19 +35,7 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      const activePrescriptions = await Prescription.find(tenantFilter(tenantId, {
-        patient: patient._id,
-        status: { $in: ['active', 'partially-dispensed'] },
-      }));
-
-      const currentMedications = activePrescriptions.flatMap((prescription) =>
-        prescription.medications.map((med: any) => ({
-          name: med.name,
-          genericName: med.genericName,
-        }))
-      );
-
-      interactions = checkInteractionsWithPatientMedications(medications, currentMedications);
+      interactions = checkInteractionsWithPatientMedications(medications, await currentMedications(tenantId, patientId));
     } else {
       interactions = checkDrugInteractions(medications);
     }

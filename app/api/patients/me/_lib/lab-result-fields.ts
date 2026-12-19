@@ -39,9 +39,30 @@ export function toPatientLabResult<T extends Record<string, unknown>>(labResult:
   return { ...labResult, results: null, abnormalFlags: null };
 }
 
+const HIDDEN = PATIENT_LAB_RESULT_HIDDEN.split(' ').map((f) => f.slice(1));
+
+/** A lab doc without the PATIENT_LAB_RESULT_HIDDEN fields (as Mongoose's exclusion select). */
+export function withoutHiddenLabFields(doc: Record<string, any>): Record<string, any> {
+  const out: Record<string, any> = { ...doc };
+  for (const path of HIDDEN) {
+    const [head, child] = path.split('.', 2);
+    if (!child) delete out[head];
+    else if (Array.isArray(out[head])) out[head] = out[head].map((item: Record<string, any>) => {
+      const { [child]: _drop, ...rest } = item;
+      return rest;
+    });
+    else if (out[head] && typeof out[head] === 'object') {
+      const { [child]: _drop, ...rest } = out[head];
+      out[head] = rest;
+    }
+  }
+  return out;
+}
+
 /**
  * Lab results a patient may see. Results completed by lab staff carry `awaitingReview: true`
- * until a clinician reviews them (the flag is `$unset` on review, `app/api/lab-results/[id]`),
- * so the patient learns of them only after review. Spread into every patient-facing query.
+ * until a clinician reviews them, so the patient learns of them only after review. The Postgres
+ * reads (lib/data/patient-app-records.ts) apply it; this Mongo form stays for the notifications
+ * route until it moves.
  */
 export const PATIENT_LAB_RESULT_VISIBLE = { awaitingReview: { $ne: true } } as const;

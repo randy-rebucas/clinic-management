@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Tenant from '@/models/Tenant';
+import { clinicDirectoryPage } from '@/lib/data/subscriptions';
 import { applyRateLimit, rateLimiters } from '@/lib/middleware/rate-limit';
 
 /**
@@ -22,54 +21,25 @@ export async function GET(request: NextRequest) {
   if (rateLimitResponse) return rateLimitResponse;
 
   try {
-    await connectDB();
-
     const { searchParams } = request.nextUrl;
     const search = searchParams.get('search')?.trim() ?? '';
     const city = searchParams.get('city')?.trim() ?? '';
-    const page = Math.max(1, parseInt(searchParams.get('page') ?? '1', 10));
-    const limit = Math.min(50, Math.max(1, parseInt(searchParams.get('limit') ?? '20', 10)));
-    const skip = (page - 1) * limit;
+    const page = Math.max(1, parseInt(searchParams.get('page') ?? '1', 10) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(searchParams.get('limit') ?? '20', 10) || 20));
 
-    const query: Record<string, any> = { status: 'active' };
-
-    if (search) {
-      const regex = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      query.$or = [
-        { name: regex },
-        { displayName: regex },
-        { subdomain: regex },
-      ];
-    }
-
-    if (city) {
-      query['address.city'] = new RegExp(
-        city.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
-        'i'
-      );
-    }
-
-    const [tenants, total] = await Promise.all([
-      Tenant.find(query)
-        .select('name displayName subdomain address settings.logo')
-        .sort({ name: 1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      Tenant.countDocuments(query),
-    ]);
+    const { rows: tenants, total } = await clinicDirectoryPage({ search, city, page, limit });
 
     return NextResponse.json({
       success: true,
-      data: tenants.map((t: any) => ({
-        id: String(t._id),
+      data: tenants.map((t) => ({
+        id: t.id,
         name: t.name,
         displayName: t.displayName || t.name,
         subdomain: t.subdomain,
         city: t.address?.city ?? null,
         state: t.address?.state ?? null,
         country: t.address?.country ?? null,
-        logo: t.settings?.logo ?? null,
+        logo: t.logo ?? null,
       })),
       pagination: {
         total,

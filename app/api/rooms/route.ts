@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Room from '@/models/Room';
+import { RoomNameTakenError, createRoom, listRooms, roomDoc, type RoomStatus } from '@/lib/data/rooms';
 import { requirePermission } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
@@ -21,22 +20,15 @@ export async function GET(request: NextRequest) {
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
-
     const searchParams = request.nextUrl.searchParams;
     const roomType = searchParams.get('roomType');
     const status = searchParams.get('status');
 
-    const query: Record<string, unknown> = { tenantId: ctx.tenantObjectId };
-    if (isRoomType(roomType)) query.roomType = roomType;
-    if (status === 'maintenance' || status === 'unavailable') query.status = status;
-    if (status === 'available' || searchParams.get('available') === 'true') query.status = { $in: ['available', 'occupied'] };
+    let statuses: RoomStatus[] | undefined;
+    if (status === 'maintenance' || status === 'unavailable') statuses = [status];
+    if (status === 'available' || searchParams.get('available') === 'true') statuses = ['available', 'occupied'];
 
-    const rooms = await Room.find(query)
-      .select('name roomNumber building floor roomType capacity equipment amenities status notes createdAt updatedAt')
-      .sort({ name: 1 })
-      .limit(500)
-      .lean();
+    const rooms = (await listRooms(ctx.tenantId, { roomType: isRoomType(roomType) ? roomType : undefined, statuses })).map(roomDoc);
 
     return NextResponse.json({ success: true, data: rooms });
   } catch (error) {
@@ -59,8 +51,7 @@ export async function POST(request: NextRequest) {
   for (const [key, value] of Object.entries(parsed.data)) if (value !== undefined && value !== '') input[key] = value;
 
   try {
-    await connectDB();
-    const room = await Room.create({ ...input, status: input.status ?? 'available', tenantId: ctx.tenantObjectId });
+    const room = roomDoc(await createRoom(ctx.tenantId, { ...(input as { name: string }), status: (input.status as RoomStatus) ?? 'available' }));
 
     await createAuditLog({
       userId: ctx.session.userId,
@@ -74,13 +65,10 @@ export async function POST(request: NextRequest) {
     });
 
     return NextResponse.json({ success: true, data: room, message: 'Room added' }, { status: 201 });
-  } catch (error: any) {
+  } catch (error) {
     console.error('Error creating room:', error);
-    if (error?.code === 11000) {
+    if (error instanceof RoomNameTakenError) {
       return NextResponse.json({ success: false, error: `There is already a room called ${String(input.name)}.` }, { status: 409 });
-    }
-    if (error?.name === 'ValidationError') {
-      return NextResponse.json({ success: false, error: 'Invalid room data' }, { status: 400 });
     }
     return NextResponse.json({ success: false, error: 'Failed to add the room' }, { status: 500 });
   }

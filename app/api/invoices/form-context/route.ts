@@ -1,9 +1,8 @@
 import { NextResponse } from 'next/server';
-import connectDB from '@/lib/mongodb';
-import Service from '@/models/Service';
-import Doctor from '@/models/Doctor';
+import { listServices } from '@/lib/data/services';
+import { listDoctorSummaries } from '@/lib/data/doctors';
 import { requirePermission } from '@/app/lib/auth-helpers';
-import { requireTenantSession, isTenantSessionError, tenantFilter } from '@/lib/api/tenant-session';
+import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 
 /**
  * GET /api/invoices/form-context
@@ -20,19 +19,16 @@ export async function GET() {
   if (permissionCheck) return permissionCheck;
 
   try {
-    await connectDB();
-    const [services, doctors] = await Promise.all([
-      Service.find(tenantFilter(tenantId, { active: true }))
-        .select('name code category unitPrice unit vatClass')
-        .sort({ category: 1, name: 1 })
-        .limit(2000)
-        .lean(),
-      Doctor.find(tenantFilter(tenantId, { status: { $ne: 'inactive' } }))
-        .select('firstName lastName')
-        .sort({ lastName: 1, firstName: 1 })
-        .limit(500)
-        .lean(),
+    const [list, roster] = await Promise.all([
+      listServices(tenantId, { limit: 2000 }),
+      listDoctorSummaries(tenantId, { statuses: ['active', 'on-leave'], limit: 500 }),
     ]);
+    const services = list.map((s) => {
+      const out: Record<string, unknown> = { _id: s._id };
+      for (const k of ['name', 'code', 'category', 'unitPrice', 'unit', 'vatClass'] as const) if (s[k] !== undefined) out[k] = s[k];
+      return out;
+    });
+    const doctors = roster.map((d) => ({ _id: d.id, firstName: d.firstName, lastName: d.lastName }));
     return NextResponse.json({ success: true, data: { services, doctors } });
   } catch (error) {
     console.error('Error loading invoice form context:', error);

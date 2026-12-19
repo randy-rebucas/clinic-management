@@ -1,13 +1,17 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import { Types, type Schema } from 'mongoose';
+import { getTableColumns, type Table } from 'drizzle-orm';
 
 vi.mock('server-only', () => ({}));
-vi.mock('@/lib/mongodb', () => ({ default: vi.fn() }));
 vi.mock('@/lib/logger', () => ({ default: { error: vi.fn(), info: vi.fn() } }));
 vi.mock('@/lib/audit', () => ({ recordPatientRefused: vi.fn(), createAuditLog: vi.fn() }));
 vi.mock('@/lib/emcr/activation', () => ({ requireActiveEmcr: vi.fn(async () => null) }));
-vi.mock('@/lib/queue-position', () => ({ queuePosition: vi.fn(async () => 3) }));
+vi.mock('@/lib/data/patient-auth', () => ({ getSignInPatient: vi.fn(), loginGroupRecords: vi.fn().mockResolvedValue([]) }));
+vi.mock('@/lib/data/patient-app-records', () => ({
+  patientPrescriptionPage: vi.fn(),
+  patientInvoicePage: vi.fn(),
+  patientOutstandingSummary: vi.fn(),
+}));
 vi.mock('@/app/lib/patient-auth', async () => {
   const { NextResponse } = await import('next/server');
   return {
@@ -17,53 +21,53 @@ vi.mock('@/app/lib/patient-auth', async () => {
 });
 
 import { verifyPatientAuth } from '@/app/lib/patient-auth';
-import { queuePosition } from '@/lib/queue-position';
-import Patient from '@/models/Patient';
-import Queue from '@/models/Queue';
-import Invoice from '@/models/Invoice';
-import Prescription from '@/models/Prescription';
+import { getSignInPatient } from '@/lib/data/patient-auth';
+import { patientInvoicePage, patientOutstandingSummary, patientPrescriptionPage } from '@/lib/data/patient-app-records';
+import { invoiceDoc } from '@/lib/data/invoices';
+import { prescriptionDoc } from '@/lib/data/prescriptions';
+import { invoiceDiscounts, invoiceItems, invoicePayments, invoices, prescriptionDispenses, prescriptionMedications, prescriptions } from '@/lib/db/schema';
 import { PATIENT_PRESCRIPTION_SELECT } from '@/app/api/patients/me/_lib/prescription-fields';
 import { PATIENT_INVOICE_SELECT } from '@/app/api/patients/me/_lib/invoice-fields';
 import { PATIENT_QUEUE_FIELDS, toPatientQueueEntry } from '@/app/api/patients/me/_lib/queue-fields';
 import { PATIENT_LAB_RESULT_HIDDEN, toPatientLabResult } from '@/app/api/patients/me/_lib/lab-result-fields';
-import { GET as getQueue } from '@/app/api/patients/me/queue/route';
 import { GET as listInvoices } from '@/app/api/patients/me/invoices/route';
 import { GET as listPrescriptions } from '@/app/api/patients/me/prescriptions/route';
 
 const PATIENT_ID = '507f1f77bcf86cd799439033';
-const TENANT_A = new Types.ObjectId('507f1f77bcf86cd799439011');
+const TENANT_A = '507f1f77bcf86cd799439011';
+const SCOPE = { patientIds: [PATIENT_ID], tenantIds: [TENANT_A] };
 
-/** A dotted path on a schema, following arrays of subdocuments and nested objects. */
-function hasPath(schema: Schema, path: string): boolean {
-  if (schema.path(path)) return true;
-  if (schema.pathType(path) === 'nested') return true;
+/** A row of `table` with every column set, so the doc builders emit every field they can. */
+const fullRow = (table: Table): any => Object.fromEntries(Object.keys(getTableColumns(table)).map((k) => [k, 'x']));
+
+/** A dotted path on a doc, following arrays of subdocuments and nested objects. */
+function hasPath(doc: Record<string, any>, path: string): boolean {
   const [head, ...rest] = path.split('.');
-  const sub = (schema.path(head) as any)?.schema as Schema | undefined;
-  return !!sub && rest.length > 0 && hasPath(sub, rest.join('.'));
+  if (!(head in doc)) return false;
+  if (!rest.length) return true;
+  const value = Array.isArray(doc[head]) ? doc[head][0] : doc[head];
+  return !!value && typeof value === 'object' && hasPath(value, rest.join('.'));
 }
+
+/** Every field the patient API could read: the Postgres doc builders on fully populated rows. */
+const FULL_PRESCRIPTION = prescriptionDoc(fullRow(prescriptions), [fullRow(prescriptionMedications)], [fullRow(prescriptionDispenses)]);
+const FULL_INVOICE = invoiceDoc(fullRow(invoices), {
+  items: [fullRow(invoiceItems)],
+  discounts: [fullRow(invoiceDiscounts)],
+  payments: [fullRow(invoicePayments)],
+});
 
 const fields = (projection: string) => projection.split(/\s+/).filter(Boolean);
 
-/** Model.find(...) chain resolving to `rows`; every chained call is recorded. */
-function chain(rows: unknown) {
-  const q: any = {};
-  for (const m of ['select', 'populate', 'sort', 'skip', 'limit']) q[m] = vi.fn(() => q);
-  q.lean = vi.fn(async () => rows);
-  return q;
-}
-
 beforeEach(() => {
-  vi.restoreAllMocks();
+  vi.clearAllMocks();
   vi.mocked(verifyPatientAuth).mockResolvedValue({ patientId: PATIENT_ID, type: 'patient' } as any);
-  vi.mocked(queuePosition).mockResolvedValue(3);
-  vi.spyOn(Patient, 'findById').mockReturnValue({
-    select: () => ({ lean: async () => ({ _id: new Types.ObjectId(PATIENT_ID), tenantIds: [TENANT_A] }) }),
-  } as any);
+  vi.mocked(getSignInPatient).mockResolvedValue({ _id: PATIENT_ID, active: true, accountId: null, tenantIds: [TENANT_A] } as any);
 });
 
 describe('patient prescription fields', () => {
-  it('lists only fields that exist on the model', () => {
-    for (const f of fields(PATIENT_PRESCRIPTION_SELECT)) expect(hasPath(Prescription.schema, f), f).toBe(true);
+  it('lists only fields the record has', () => {
+    for (const f of fields(PATIENT_PRESCRIPTION_SELECT)) expect(hasPath(FULL_PRESCRIPTION, f), f).toBe(true);
   });
 
   it('keeps what eMCR reads and leaves staff-only data out', () => {
@@ -80,18 +84,38 @@ describe('patient prescription fields', () => {
   });
 
   it('the list route applies the whitelist', async () => {
-    const find = chain([]);
-    vi.spyOn(Prescription, 'find').mockReturnValue(find);
-    vi.spyOn(Prescription, 'countDocuments').mockResolvedValue(0 as any);
+    vi.mocked(patientPrescriptionPage).mockResolvedValue({
+      docs: [
+        {
+          _id: 'r1',
+          status: 'active',
+          prescribedBy: { _id: 'u1', name: 'Dr. A' },
+          digitalSignature: { signatureData: 'x' },
+          drugInteractions: [],
+          medications: [{ name: 'Amoxicillin', medicineId: 'm1', calculatedDosage: { x: 1 } }],
+          pharmacyDispenses: [{ pharmacyName: 'P', dispensedBy: 'u2', notes: 'n' }],
+        },
+      ],
+      total: 1,
+    });
     const res = await listPrescriptions(new NextRequest('http://localhost/api/patients/me/prescriptions'));
     expect(res.status).toBe(200);
-    expect(find.select).toHaveBeenCalledWith(PATIENT_PRESCRIPTION_SELECT);
+    expect(patientPrescriptionPage).toHaveBeenCalledWith(SCOPE, { skip: 0, limit: 10 });
+    expect((await res.json()).data).toEqual([
+      {
+        _id: 'r1',
+        status: 'active',
+        prescribedBy: { _id: 'u1', name: 'Dr. A' },
+        medications: [{ name: 'Amoxicillin' }],
+        pharmacyDispenses: [{ pharmacyName: 'P' }],
+      },
+    ]);
   });
 });
 
 describe('patient invoice fields', () => {
-  it('lists only fields that exist on the model', () => {
-    for (const f of fields(PATIENT_INVOICE_SELECT)) expect(hasPath(Invoice.schema, f), f).toBe(true);
+  it('lists only fields the record has', () => {
+    for (const f of fields(PATIENT_INVOICE_SELECT)) expect(hasPath(FULL_INVOICE, f), f).toBe(true);
   });
 
   it('keeps what eMCR reads and leaves staff-only data out', () => {
@@ -109,31 +133,26 @@ describe('patient invoice fields', () => {
   });
 
   it('the list route applies the whitelist and sums open balances in the database', async () => {
-    const find = chain([{ _id: 'i1', status: 'unpaid', total: 500 }]);
-    vi.spyOn(Invoice, 'find').mockReturnValue(find);
-    vi.spyOn(Invoice, 'countDocuments').mockResolvedValue(1 as any);
-    const aggregate = vi.spyOn(Invoice, 'aggregate').mockResolvedValue([{ _id: null, outstandingBalance: 650, unpaidCount: 2 }] as any);
+    vi.mocked(patientInvoicePage).mockResolvedValue({
+      docs: [{ _id: 'i1', status: 'unpaid', total: 500, professionalFee: 100, payLinks: [{ checkoutId: 'c' }], payments: [{ amount: 1, processedBy: 'u' }] }],
+      total: 1,
+    });
+    vi.mocked(patientOutstandingSummary).mockResolvedValue({ outstandingBalance: 650, unpaidCount: 2 });
 
     const res = await listInvoices(new NextRequest('http://localhost/api/patients/me/invoices?status=paid'));
     const body = await res.json();
 
     expect(res.status).toBe(200);
-    expect(find.select).toHaveBeenCalledWith(PATIENT_INVOICE_SELECT);
+    expect(body.data).toEqual([{ _id: 'i1', status: 'unpaid', total: 500, payments: [{ amount: 1 }] }]);
     expect(body.summary).toEqual({ outstandingBalance: 650, unpaidCount: 2 });
-    const [match, group] = aggregate.mock.calls[0][0] as any[];
-    // The summary ignores the list's status filter and matches ObjectIds (aggregate does not cast).
-    expect(match.$match).toEqual({
-      patient: { $in: [new Types.ObjectId(PATIENT_ID)] },
-      tenantId: { $in: [TENANT_A] },
-      status: { $in: ['unpaid', 'partial'] },
-    });
-    expect(group.$group.unpaidCount).toEqual({ $sum: 1 });
+    expect(patientInvoicePage).toHaveBeenCalledWith(SCOPE, { skip: 0, limit: 10, status: 'paid' });
+    // The summary ignores the list's status filter.
+    expect(patientOutstandingSummary).toHaveBeenCalledWith(SCOPE);
   });
 
   it('reports a zero summary when nothing is owed', async () => {
-    vi.spyOn(Invoice, 'find').mockReturnValue(chain([]));
-    vi.spyOn(Invoice, 'countDocuments').mockResolvedValue(0 as any);
-    vi.spyOn(Invoice, 'aggregate').mockResolvedValue([] as any);
+    vi.mocked(patientInvoicePage).mockResolvedValue({ docs: [], total: 0 });
+    vi.mocked(patientOutstandingSummary).mockResolvedValue({ outstandingBalance: 0, unpaidCount: 0 });
     const body = await (await listInvoices(new NextRequest('http://localhost/api/patients/me/invoices'))).json();
     expect(body.summary).toEqual({ outstandingBalance: 0, unpaidCount: 0 });
   });
@@ -166,25 +185,6 @@ describe('patient queue entry', () => {
     const view = toPatientQueueEntry(entry, 3);
     expect(Object.keys(view).sort()).toEqual([...PATIENT_QUEUE_FIELDS, 'position'].sort());
     expect(view).toMatchObject({ queueNumber: 'A007', position: 3, room: { name: 'Room 2' } });
-  });
-
-  it('the route selects and returns the whitelist', async () => {
-    const q = chain(null);
-    q.lean = vi.fn(async () => entry);
-    vi.spyOn(Queue, 'findOne').mockReturnValue(q);
-    const res = await getQueue(new NextRequest('http://localhost/api/patients/me/queue'));
-    const body = await res.json();
-    expect(res.status).toBe(200);
-    expect(fields(q.select.mock.calls[0][0])).toEqual([...PATIENT_QUEUE_FIELDS, 'priority']);
-    expect(body.data.position).toBe(3);
-    for (const hidden of ['notes', 'priority', 'completionNotes', 'nextAction', 'vitals', 'patientName', 'checkInMethod']) {
-      expect(body.data).not.toHaveProperty(hidden);
-    }
-  });
-
-  it('a populated model is registered for every populate (no MissingSchemaError on a cold server)', async () => {
-    const mongoose = (await import('mongoose')).default;
-    expect(mongoose.modelNames()).toEqual(expect.arrayContaining(['Doctor', 'Room']));
   });
 });
 

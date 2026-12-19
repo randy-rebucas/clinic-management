@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
 import { isAdmin, refuseAccess } from '@/app/lib/auth-helpers';
 import { requireTenantSession, isTenantSessionError } from '@/lib/api/tenant-session';
 import { applyDataRetentionPolicy, getDefaultRetentionPolicies } from '@/lib/automations/data-retention';
@@ -29,8 +28,6 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await connectDB();
-
     // An empty body means "apply the default policies".
     const text = await request.text();
     let raw: unknown = {};

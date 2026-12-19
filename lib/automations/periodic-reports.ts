@@ -1,23 +1,16 @@
 // Periodic Reports Automation (Weekly/Monthly)
 // Generates and sends weekly and monthly analytics reports
 
-import connectDB from '@/lib/mongodb';
-import Patient from '@/models/Patient';
-import Appointment from '@/models/Appointment';
-import Visit from '@/models/Visit';
-import Invoice from '@/models/Invoice';
-import Prescription from '@/models/Prescription';
-import LabResult from '@/models/LabResult';
-import Doctor from '@/models/Doctor';
+import { periodicReportFigures } from '@/lib/data/automations';
 import { getSettings } from '@/lib/settings';
 import { sendEmail, escapeHtml } from '@/lib/email';
 import { previousWeekRangeInTz, previousMonthRangeInTz, formatInTz } from '@/lib/tz';
-import { Types } from 'mongoose';
 import { forEachTenant, automationEnabled, getTenantTimezone, getTenantStaff, displayDate } from './shared';
+import { type IdLike } from '@/lib/db/ids';
 
 export interface PeriodicReportOptions {
   period: 'weekly' | 'monthly';
-  tenantId?: string | Types.ObjectId;
+  tenantId?: string | IdLike;
   sendEmail?: boolean;
   recipients?: string[];
 }
@@ -32,14 +25,12 @@ export async function generatePeriodicReport(options: PeriodicReportOptions): Pr
   error?: string;
 }> {
   try {
-    await connectDB();
-
     if (!options.tenantId) {
       return { success: false, error: 'Tenant is required' };
     }
-    const tenantId = new Types.ObjectId(String(options.tenantId));
+    const tenantId = String(options.tenantId).toLowerCase();
 
-    const settings = await getSettings(tenantId.toString());
+    const settings = await getSettings(tenantId);
     if (!automationEnabled(settings, 'autoPeriodicReports')) {
       return { success: true };
     }
@@ -49,82 +40,30 @@ export async function generatePeriodicReport(options: PeriodicReportOptions): Pr
     const range = period === 'weekly' ? previousWeekRangeInTz(new Date(), tz) : previousMonthRangeInTz(new Date(), tz);
     const startDate = range.start;
     const endDate = range.end;
-    const inRange = { $gte: startDate, $lte: endDate };
 
-    const tenantFilter = { tenantId };
+    const f = await periodicReportFigures(tenantId, startDate, endDate);
+    const appointmentsByStatus = f.appointmentsByStatus;
 
-    const [
-      totalPatients,
-      newPatients,
-      appointmentsByStatus,
-      totalVisits,
-      completedVisits,
-      invoices,
-      totalPrescriptions,
-      totalLabResults,
-      activeDoctors,
-      outstanding,
-      closedVisits,
-    ] = await Promise.all([
-      Patient.countDocuments({ tenantIds: tenantId }),
-      Patient.countDocuments({ tenantIds: tenantId, createdAt: inRange }),
-      Appointment.aggregate([
-        { $match: { ...tenantFilter, appointmentDate: inRange } },
-        { $group: { _id: '$status', count: { $sum: 1 } } },
-      ]),
-      Visit.countDocuments({ ...tenantFilter, date: inRange }),
-      Visit.countDocuments({ ...tenantFilter, date: inRange, status: 'closed' }),
-      Invoice.find({ ...tenantFilter, createdAt: inRange })
-        .select('visit total totalPaid tax discounts payments')
-        .lean(),
-      Prescription.countDocuments({ ...tenantFilter, issuedAt: inRange }),
-      LabResult.countDocuments({ ...tenantFilter, createdAt: inRange }),
-      Doctor.countDocuments({ ...tenantFilter, status: 'active' }),
-      Invoice.aggregate([
-        { $match: { ...tenantFilter, status: { $in: ['unpaid', 'partial'] } } },
-        { $group: { _id: null, total: { $sum: '$outstandingBalance' } } },
-      ]),
-      Visit.find({ ...tenantFilter, date: inRange, status: 'closed' })
-        .select('_id provider')
-        .populate('provider', 'name')
-        .lean(),
-    ]);
-
-    const statusCount = (s: string) => appointmentsByStatus.find((a: any) => a._id === s)?.count || 0;
-    const totalAppointments = appointmentsByStatus.reduce((sum: number, a: any) => sum + a.count, 0);
+    const statusCount = (s: string) => appointmentsByStatus[s] || 0;
+    const totalAppointments = Object.values(appointmentsByStatus).reduce((sum, n) => sum + n, 0);
     const completedAppointments = statusCount('completed');
     const cancelledAppointments = statusCount('cancelled');
     const noShowAppointments = statusCount('no-show');
 
-    const invoiceList = invoices as any[];
-    const totalBilled = invoiceList.reduce((sum, inv) => sum + (inv.total || 0), 0);
-    const totalPaid = invoiceList.reduce((sum, inv) => sum + (inv.totalPaid || 0), 0);
-    const totalDiscounts = invoiceList.reduce(
-      (sum, inv) => sum + (inv.discounts || []).reduce((s: number, d: any) => s + (d.amount || 0), 0),
-      0
-    );
-    const totalTax = invoiceList.reduce((sum, inv) => sum + (inv.tax || 0), 0);
-    const totalOutstanding = outstanding[0]?.total || 0;
-
-    const revenueByMethod: Record<string, number> = {};
-    invoiceList.forEach((inv) => {
-      inv.payments?.forEach((payment: any) => {
-        const method = payment.method || 'unknown';
-        revenueByMethod[method] = (revenueByMethod[method] || 0) + (payment.amount || 0);
-      });
-    });
-
-    const paidByVisit = new Map<string, number>();
-    for (const inv of invoiceList) {
-      if (inv.visit) paidByVisit.set(String(inv.visit), (paidByVisit.get(String(inv.visit)) || 0) + (inv.totalPaid || 0));
-    }
-    const revenueByDoctor: Record<string, number> = {};
-    (closedVisits as any[]).forEach((visit) => {
-      const name = visit.provider?.name;
-      if (name) {
-        revenueByDoctor[name] = (revenueByDoctor[name] || 0) + (paidByVisit.get(String(visit._id)) || 0);
-      }
-    });
+    const totalPatients = f.totalPatients;
+    const newPatients = f.newPatients;
+    const totalVisits = f.visits;
+    const completedVisits = f.closedVisits;
+    const totalPrescriptions = f.prescriptions;
+    const totalLabResults = f.labResults;
+    const activeDoctors = f.activeDoctors;
+    const totalBilled = f.billed;
+    const totalPaid = f.paid;
+    const totalDiscounts = f.discounts;
+    const totalTax = f.tax;
+    const totalOutstanding = f.outstanding;
+    const revenueByMethod = f.revenueByMethod;
+    const revenueByDoctor = f.revenueByProvider;
 
     const completionRate = totalAppointments > 0 ? ((completedAppointments / totalAppointments) * 100).toFixed(1) : '0';
     const noShowRate = totalAppointments > 0 ? ((noShowAppointments / totalAppointments) * 100).toFixed(1) : '0';
@@ -201,7 +140,7 @@ export async function generatePeriodicReport(options: PeriodicReportOptions): Pr
 /**
  * Get report recipients (active admins and accountants of the tenant)
  */
-async function getReportRecipients(tenantId: Types.ObjectId): Promise<string[]> {
+async function getReportRecipients(tenantId: string): Promise<string[]> {
   try {
     const users = await getTenantStaff(tenantId, ['admin', 'accountant'], 'email');
     return users.map((user: any) => user.email).filter(Boolean);
@@ -359,11 +298,10 @@ type ProcessResult = {
   tenants?: Array<{ tenantId: string; success: boolean; error?: string }>;
 };
 
-async function processPeriodic(period: 'weekly' | 'monthly', tenantId?: string | Types.ObjectId): Promise<ProcessResult> {
+async function processPeriodic(period: 'weekly' | 'monthly', tenantId?: string | IdLike): Promise<ProcessResult> {
   try {
-    await connectDB();
     const runs = await forEachTenant(tenantId, (t) =>
-      generatePeriodicReport({ period, tenantId: t.tenantObjectId, sendEmail: true }),
+      generatePeriodicReport({ period, tenantId: t.tenantId, sendEmail: true }),
       { setting: 'autoPeriodicReports' }
     );
     return {
@@ -384,13 +322,13 @@ async function processPeriodic(period: 'weekly' | 'monthly', tenantId?: string |
 /**
  * Process weekly reports (previous Monday–Sunday). Without a tenantId every active tenant is processed.
  */
-export async function processWeeklyReports(tenantId?: string | Types.ObjectId): Promise<ProcessResult> {
+export async function processWeeklyReports(tenantId?: string | IdLike): Promise<ProcessResult> {
   return processPeriodic('weekly', tenantId);
 }
 
 /**
  * Process monthly reports (previous calendar month). Without a tenantId every active tenant is processed.
  */
-export async function processMonthlyReports(tenantId?: string | Types.ObjectId): Promise<ProcessResult> {
+export async function processMonthlyReports(tenantId?: string | IdLike): Promise<ProcessResult> {
   return processPeriodic('monthly', tenantId);
 }

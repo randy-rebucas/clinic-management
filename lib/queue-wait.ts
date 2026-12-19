@@ -1,14 +1,11 @@
 import 'server-only';
-import type { AnyBulkWriteOperation, Types } from 'mongoose';
-import Queue from '@/models/Queue';
+import { consultAverages, listQueue, saveWaitEstimates } from '@/lib/data/queue';
 import { getSettings } from '@/lib/settings';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
-import { QUEUE_SORT } from '@/lib/queue-order';
 import { dayRangeInTz } from '@/lib/tz';
 
 /** Upper bound on live entries read per refresh (one clinic's day). */
 const MAX_SCAN = 300;
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 interface LineEntry {
   status: string;
@@ -24,26 +21,9 @@ export interface WaitEstimate {
 const lineKey = (e: LineEntry) => String(e.doctor?._id ?? 'none');
 
 /** Each doctor's average consultation today, once they have seen at least two patients. */
-export async function consultMinutesByDoctor(tenantId: Types.ObjectId, todayStart: Date): Promise<Map<string, number>> {
-  const consults = await Queue.aggregate([
-    {
-      $match: {
-        tenantId,
-        status: 'completed',
-        // priority and queuedAt carry the index (tenantId, status, priority, queuedAt) down to recent
-        // entries; on startedAt alone this reads every completed entry the clinic has ever had.
-        // A day back covers a patient who joined last night and was seen this morning.
-        priority: { $gte: 0 },
-        queuedAt: { $gte: new Date(todayStart.getTime() - DAY_MS) },
-        startedAt: { $gte: todayStart },
-        completedAt: { $ne: null },
-      },
-    },
-    { $group: { _id: '$doctor', avg: { $avg: { $divide: [{ $subtract: ['$completedAt', '$startedAt'] }, 60_000] } }, n: { $sum: 1 } } },
-  ]);
-  return new Map(
-    consults.filter((c: { n: number }) => c.n >= 2).map((c: { _id: unknown; avg: number }) => [String(c._id ?? 'none'), Math.max(5, c.avg)])
-  );
+export async function consultMinutesByDoctor(tenantId: string, todayStart: Date): Promise<Map<string, number>> {
+  const consults = await consultAverages(String(tenantId), todayStart);
+  return new Map(consults.filter((c) => c.n >= 2).map((c) => [c.doctor, Math.max(5, c.avg)]));
 }
 
 /**
@@ -72,30 +52,27 @@ export function estimateWaits<T extends LineEntry>(entries: T[], avgByDoctor: Ma
  * The staff page and TV work theirs out on load. Run after any change to the line, and safe to
  * repeat: only values that moved are written. Never throws.
  */
-export async function refreshQueueWaits(tenantId: Types.ObjectId): Promise<void> {
+export async function refreshQueueWaits(tenantId: string): Promise<void> {
   try {
-    const [entries, settings, timeZone] = await Promise.all([
-      Queue.find({ tenantId, status: { $in: ['waiting', 'in-progress', 'away'] } })
-        .select('status doctor estimatedWaitTime')
-        .sort(QUEUE_SORT)
-        .limit(MAX_SCAN)
-        .lean<(LineEntry & { _id: Types.ObjectId; estimatedWaitTime?: number })[]>(),
-      getSettings(String(tenantId)),
-      getTenantTimezone(tenantId),
+    const tid = String(tenantId);
+    const [rows, settings, timeZone] = await Promise.all([
+      listQueue(tid, { statuses: ['waiting', 'in-progress', 'away'], limit: MAX_SCAN }),
+      getSettings(tid),
+      getTenantTimezone(tid),
     ]);
+    // lineKey reads doctor._id, as on a populated entry.
+    const entries = rows.map((r) => ({ id: r.id, status: r.status, doctor: r.doctorId ? { _id: r.doctorId } : null, estimatedWaitTime: r.estimatedWaitTime }));
     const { start: todayStart } = dayRangeInTz(new Date(), timeZone);
-    const estimates = estimateWaits(entries, await consultMinutesByDoctor(tenantId, todayStart), settings?.appointmentSettings?.defaultDuration || 15);
+    const estimates = estimateWaits(entries, await consultMinutesByDoctor(tid, todayStart), settings?.appointmentSettings?.defaultDuration || 15);
 
-    const writes = entries.flatMap((entry): AnyBulkWriteOperation[] => {
+    const writes = entries.flatMap((entry): { id: string; minutes: number | null }[] => {
       // Out of the line, so no estimate to show; they get a fresh one when they come back.
-      if (entry.status === 'away' && entry.estimatedWaitTime != null) {
-        return [{ updateOne: { filter: { _id: entry._id, tenantId, status: 'away' }, update: { $unset: { estimatedWaitTime: 1 } } } }];
-      }
+      if (entry.status === 'away') return entry.estimatedWaitTime != null ? [{ id: entry.id, minutes: null }] : [];
       const minutes = estimates.get(entry)?.estimatedWaitTime;
       if (minutes === undefined || minutes === entry.estimatedWaitTime) return [];
-      return [{ updateOne: { filter: { _id: entry._id, tenantId, status: 'waiting' }, update: { $set: { estimatedWaitTime: minutes } } } }];
+      return [{ id: entry.id, minutes }];
     });
-    if (writes.length) await Queue.bulkWrite(writes);
+    await saveWaitEstimates(tid, writes);
   } catch (error) {
     console.error('[queue-wait] Error refreshing wait estimates:', error);
   }

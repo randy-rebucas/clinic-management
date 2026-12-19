@@ -462,6 +462,15 @@ export function processHL7Message(hl7Message: string): LabRequestPayload | null 
   return null;
 }
 
+/** A partner's flags: test name -> text. Undefined when there are none (PHP sends an empty map as []), null when malformed. */
+export function readAbnormalFlags(value: unknown): LabResultPayload['abnormalFlags'] | null {
+  if (value === undefined || value === null || (Array.isArray(value) && value.length === 0)) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) return null;
+  // A null flag means "not flagged"; it must not cost the clinic the whole result.
+  const flags = Object.entries(value).filter(([, v]) => v !== null);
+  return flags.every(([, v]) => typeof v === 'string') ? (Object.fromEntries(flags) as LabResultPayload['abnormalFlags']) : null;
+}
+
 // Webhook handler for receiving lab results
 export async function handleLabResultWebhook(
   config: LabIntegrationConfig,
@@ -473,6 +482,8 @@ export async function handleLabResultWebhook(
   if (!webhookPayload.requestId || !webhookPayload.results) {
     return null;
   }
+  const abnormalFlags = readAbnormalFlags(webhookPayload.abnormalFlags);
+  if (abnormalFlags === null) return null;
 
   return {
     externalRequestId: webhookPayload.requestId,
@@ -481,7 +492,7 @@ export async function handleLabResultWebhook(
     results: webhookPayload.results,
     resultDate: webhookPayload.resultDate || new Date().toISOString(),
     referenceRanges: webhookPayload.referenceRanges,
-    abnormalFlags: webhookPayload.abnormalFlags,
+    abnormalFlags,
     interpretation: webhookPayload.interpretation,
   };
 }

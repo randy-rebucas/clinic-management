@@ -1,17 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Types } from 'mongoose';
 import { z } from 'zod';
-import connectDB from '@/lib/mongodb';
-import Message from '@/models/Message';
-import Conversation from '@/models/Conversation';
-import User from '@/models/User';
+import { sendStaffMessage, visibleMessagesChangedSince, visibleMessagesPage } from '@/lib/data/chat';
+import { getUserSummary } from '@/lib/data/users';
+import { clinicDisplayNames } from '@/lib/data/tenants';
 import { requireTenantSession, isTenantSessionError, isValidId, notFound } from '@/lib/api/tenant-session';
 import { parseBody, isValidationError } from '@/lib/api/validate';
 import { sendPushToUser } from '@/lib/push-notifications';
 import { MESSAGE_MAX_LENGTH } from '@/lib/messaging';
-import { findMemberConversation, toChatMessage, visibleMessagesFilter } from '../../../_lib/conversations';
+import { findMemberConversation, toChatMessage } from '../../../_lib/conversations';
 import { noteStaffMessageToSupport } from '@/lib/support-chat';
-import Tenant from '@/models/Tenant';
 
 const PAGE_LIMIT = 30;
 
@@ -38,31 +35,24 @@ export async function GET(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Conversation');
-    const conversation = await findMemberConversation(tenantObjectId, session.userId, id);
+    const conversation = await findMemberConversation(tenantId, session.userId, id);
     if (!conversation) return notFound('Conversation');
 
     const sp = request.nextUrl.searchParams;
     const after = parseDate(sp.get('after'));
     const before = parseDate(sp.get('before'));
-    const filter = visibleMessagesFilter(conversation, session.userId);
 
     if (after) {
-      filter.updatedAt = { $gte: after };
-      const rows = await Message.find(filter).sort({ updatedAt: 1, _id: 1 }).limit(200).lean();
+      const rows = await visibleMessagesChangedSince(conversation, session.userId, after, 200);
       return NextResponse.json({ success: true, data: { messages: rows.map(toChatMessage), hasMore: false } });
     }
 
-    if (before) filter.createdAt = { ...filter.createdAt, $lt: before };
-    const rows = await Message.find(filter)
-      .sort({ createdAt: -1, _id: -1 })
-      .limit(PAGE_LIMIT + 1)
-      .lean();
+    const rows = await visibleMessagesPage(conversation, session.userId, before, PAGE_LIMIT + 1);
     const hasMore = rows.length > PAGE_LIMIT;
     const messages = rows.slice(0, PAGE_LIMIT).reverse().map(toChatMessage);
     return NextResponse.json({ success: true, data: { messages, hasMore } });
@@ -78,62 +68,40 @@ export async function POST(
 ) {
   const ctx = await requireTenantSession();
   if (isTenantSessionError(ctx)) return ctx;
-  const { session, tenantId, tenantObjectId } = ctx;
+  const { session, tenantId } = ctx;
 
   try {
-    await connectDB();
     const { id } = await params;
     if (!isValidId(id)) return notFound('Conversation');
 
-    const conversation = await findMemberConversation(tenantObjectId, session.userId, id);
+    const conversation = await findMemberConversation(tenantId, session.userId, id);
     if (!conversation) return notFound('Conversation');
 
     const parsed = await parseBody(request, sendMessageSchema);
     if (isValidationError(parsed)) return parsed;
 
-    const me = new Types.ObjectId(session.userId);
-    const message = await Message.create({
-      tenantId: tenantObjectId,
-      conversation: conversation._id,
-      sender: me,
-      body: parsed.data.body,
-    });
-
-    await Conversation.updateOne(
-      { _id: conversation._id, tenantId: tenantObjectId },
-      {
-        $set: {
-          lastMessage: { body: message.body.slice(0, 280), sender: me, createdAt: message.createdAt },
-          lastMessageAt: message.createdAt,
-          'members.$[self].unread': 0,
-          'members.$[self].lastReadAt': message.createdAt,
-          // Bring the conversation back for anyone who deleted it
-          'members.$[self].hidden': false,
-          'members.$[other].hidden': false,
-        },
-        $inc: { 'members.$[other].unread': 1 },
-      },
-      { arrayFilters: [{ 'self.user': me }, { 'other.user': { $ne: me } }] }
-    );
+    // The message, the preview and both members' unread counts in one transaction; a
+    // conversation either member had deleted comes back for both.
+    const message = await sendStaffMessage(conversation, session.userId, parsed.data.body);
 
     // A support thread has no other member: the platform team is counted and alerted instead.
     if (conversation.kind === 'support') {
-      const [sender, clinic] = await Promise.all([
-        User.findById(session.userId).select('name email').lean<{ name?: string; email?: string } | null>(),
-        Tenant.findById(tenantObjectId).select('name displayName').lean<{ name?: string; displayName?: string } | null>(),
-      ]);
-      await noteStaffMessageToSupport(conversation._id, sender ?? {}, clinic?.displayName || clinic?.name || 'a clinic', session.userId);
+      const [sender, clinics] = await Promise.all([getUserSummary(session.userId), clinicDisplayNames([tenantId])]);
+      await noteStaffMessageToSupport(
+        conversation.id,
+        { name: sender?.name, email: sender?.email },
+        clinics.get(tenantId) || 'a clinic',
+        session.userId
+      );
     }
 
     // Best-effort push to the recipient; never fail the send over it.
-    const recipient = conversation.members.find((m: any) => String(m.user) !== session.userId);
+    const recipient = conversation.members.find((m) => m.userId !== session.userId);
     if (recipient) {
-      User.findById(session.userId)
-        .select('name')
-        .lean()
-        .then((sender: any) =>
+      getUserSummary(session.userId)
+        .then((sender) =>
           sendPushToUser(
-            String(recipient.user),
+            recipient.userId,
             {
               title: sender?.name || 'New message',
               body: message.body.length > 120 ? `${message.body.slice(0, 117)}...` : message.body,

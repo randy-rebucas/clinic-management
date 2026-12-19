@@ -7,7 +7,6 @@ import {
   invalidTenantResponse,
   otpFailureResponse,
   parseOptionalTenantId,
-  phoneFilter,
   phoneRateKey,
 } from '../../auth/shared';
 import { createSelfQrTicket, selfServePeople } from '../../auth/self-qr';

@@ -5,6 +5,7 @@ import { maskPhone, normalizePhone } from '@/lib/phone';
 import { otpAvailable, startDecoyOtp, startOtp } from '@/lib/otp';
 import { phoneRateKey } from '@/app/api/patients/auth/shared';
 import { findRepsByVerifiedPhone, REP_LOGIN_CODE_MINUTES, repLoginCodeMessage } from '../../../_lib/rep-otp';
+import { readJson } from '@/lib/api/validate';
 
 /**
  * POST /api/medical-representatives/auth/otp/request
@@ -20,7 +21,7 @@ export async function POST(request: NextRequest) {
 
   let body: { phone?: unknown };
   try {
-    body = await request.json();
+    body = await readJson(request);
   } catch {
     return NextResponse.json({ success: false, error: 'Invalid request body.' }, { status: 400 });
   }

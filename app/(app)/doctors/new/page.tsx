@@ -1,8 +1,6 @@
 import { redirect } from 'next/navigation';
-import connectDB from '@/lib/mongodb';
-import User from '@/models/User';
+import { getUserSummary } from '@/lib/data/users';
 import { verifySession } from '@/app/lib/dal';
-import { tenantFilter } from '@/lib/api/tenant-session';
 import { loadDoctorPermissions } from '@/lib/doctors-page';
 import DoctorNewClient from '@/components/doctors/DoctorNewClient';
 
@@ -15,10 +13,8 @@ export default async function NewDoctorPage({ searchParams }: { searchParams: Pr
   if (permissions.myDoctorId) redirect(`/doctors/${permissions.myDoctorId}`);
   const session = await verifySession();
   if (!session?.tenantId) redirect('/doctors');
-  await connectDB();
-  const user = await User.findOne(tenantFilter(session.tenantId, { _id: session.userId }))
-    .select('name email')
-    .lean<{ name?: string; email?: string } | null>();
+  const summary = await getUserSummary(session.userId);
+  const user = summary && summary.tenantId === session.tenantId ? summary : null;
   const parts = (user?.name ?? '').trim().split(/\s+/).filter(Boolean);
   return (
     <DoctorNewClient

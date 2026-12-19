@@ -1,5 +1,5 @@
 import mongoose, { Schema, Document, Types } from 'mongoose';
-import { nextSequence, formatCode, maxCodeSeed } from '@/lib/counters';
+import { nextSequence, formatCode, maxCodeSeed } from './counters';
 import { TIER, type MembershipTier, type MembershipStatus } from '@/lib/memberships';
 
 export type { MembershipTier, MembershipStatus };

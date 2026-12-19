@@ -1,14 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import Referral from '@/models/Referral';
 import logger from '@/lib/logger';
+import { patientReferral } from '@/lib/data/patient-app-records';
+import { selectPaths } from '@/lib/data/patient-app';
 import { ownedRecordContext, isOwnedRecordError, recordNotFound } from '../../_lib/owned-record';
 import { clinicNames } from '../../_lib/clinic-names';
-import {
-  PATIENT_REFERRAL_FILTER,
-  PATIENT_REFERRAL_SELECT,
-  patientReferralPopulates,
-  toPatientReferral,
-} from '../_lib/referral-view';
+import { PATIENT_REFERRAL_SELECT, toPatientReferral } from '../_lib/referral-view';
 
 /**
  * GET /api/patients/me/referrals/[id]
@@ -21,10 +17,9 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const ctx = await ownedRecordContext(request, id, 'Referral', 'records');
     if (isOwnedRecordError(ctx)) return ctx;
 
-    let find = Referral.findOne({ ...ctx.filter, ...PATIENT_REFERRAL_FILTER }).select(PATIENT_REFERRAL_SELECT);
-    for (const populate of patientReferralPopulates(ctx.linked.patientIds)) find = find.populate(populate);
-    const referral = await find.lean<Record<string, any> | null>();
-    if (!referral) return recordNotFound('Referral');
+    const found = await patientReferral(ctx.scope, ctx.id);
+    if (!found) return recordNotFound('Referral');
+    const referral = selectPaths(found, PATIENT_REFERRAL_SELECT);
 
     return NextResponse.json({ success: true, data: toPatientReferral(referral, await clinicNames([referral.tenantId])) });
   } catch (error) {

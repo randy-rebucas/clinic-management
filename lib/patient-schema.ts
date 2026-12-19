@@ -1,18 +1,23 @@
 import { z } from 'zod';
 import { zRecordKey } from '@/lib/api/validate';
-import Patient from '@/models/Patient';
-import { nextSequence, formatCode, maxCodeSeed } from '@/lib/counters';
+import { sql } from 'drizzle-orm';
+import { getDb, type DbOrTx } from '@/lib/db';
+import { nextSequence, formatCode } from '@/lib/db/counters';
+import { patients } from '@/lib/db/schema';
 
 /**
  * Next CLINIC-xxxx patient code. patientCode carries a global unique index, so the
- * sequence is global (tenant null) and seeded from the existing CLINIC-n codes.
+ * sequence is global (tenant null) and seeded from the existing CLINIC-n codes. Postgres holds
+ * the counter (copied from Mongo), so records still created on Mongo draw from the same sequence.
  */
-export async function nextPatientCode(): Promise<string> {
-  const seq = await nextSequence(
-    null,
-    'patientCode',
-    maxCodeSeed(Patient, 'patientCode', { patientCode: { $regex: /^CLINIC-\d+$/ } })
-  );
+export async function nextPatientCode(db: DbOrTx = getDb()): Promise<string> {
+  const seq = await nextSequence(null, 'patientCode', async () => {
+    const [row] = await db
+      .select({ max: sql<number | null>`max(substring(${patients.patientCode} from 8)::int)` })
+      .from(patients)
+      .where(sql`${patients.patientCode} ~ '^CLINIC-[0-9]+$'`);
+    return Number(row?.max ?? 0);
+  }, db);
   return formatCode('CLINIC', seq, 4);
 }
 

@@ -1,21 +1,27 @@
 import 'server-only';
 import crypto from 'crypto';
 import { NextRequest } from 'next/server';
-import { Types } from 'mongoose';
 import QRCode from 'qrcode';
-import connectDB from '@/lib/mongodb';
 import { getSettings } from '@/lib/settings';
-import DocumentSeal, { SealCopyType, SealDocumentType } from '@/models/DocumentSeal';
-import Prescription from '@/models/Prescription';
-import Visit from '@/models/Visit';
-import LabResult from '@/models/LabResult';
+import type { SealCopyType, SealDocumentType } from '@/lib/domain/DocumentSeal';
 import { liveOrderTests } from '@/lib/lab-orders';
-import Invoice from '@/models/Invoice';
-import Referral from '@/models/Referral';
-import DocumentRequest, { CLINICAL_ABSTRACT_FIELDS } from '@/models/DocumentRequest';
-import User from '@/models/User';
-import '@/models/Patient';
-import { nextSequence } from '@/lib/counters';
+import { CLINICAL_ABSTRACT_FIELDS } from '@/lib/domain/DocumentRequest';
+import { getDocumentRequest } from '@/lib/data/document-requests';
+import {
+  countSeals,
+  findReusableSeal,
+  getSealBySerial,
+  insertSeal,
+  nextPrintNumber,
+  noteSealVerified,
+  revokeSealBySerial,
+  sealNames,
+} from '@/lib/data/document-seals';
+import { getPrescriptionForSeal } from '@/lib/data/prescriptions';
+import { getVisitForSeal } from '@/lib/data/visits';
+import { getLab, labsInOrderMade } from '@/lib/data/lab-results';
+import { getInvoiceForSeal } from '@/lib/data/invoices';
+import { getReferralForLetter } from '@/lib/data/referrals';
 import { resolveTimezone } from '@/lib/tz';
 import { getTenantTimezone } from '@/lib/clinic-timezone';
 
@@ -106,18 +112,6 @@ function canonicalVersionOf(contentHash: string): CanonicalVersion {
   return contentHash?.startsWith('v2:') ? 2 : 1;
 }
 
-/** Build a `{ _id, tenantId }` query that cannot cross tenant boundaries. Returns null for malformed ids. */
-export function tenantScopedQuery(id: string, tenantId?: string | null): Record<string, unknown> | null {
-  if (!Types.ObjectId.isValid(id)) return null;
-  const query: Record<string, unknown> = { _id: new Types.ObjectId(id) };
-  if (tenantId) {
-    query.tenantId = new Types.ObjectId(tenantId);
-  } else {
-    query.$or = [{ tenantId: { $exists: false } }, { tenantId: null }];
-  }
-  return query;
-}
-
 // ─── Per-document definitions ────────────────────────────────────────────────
 // canonical() must only include fields that define what is printed, and must
 // produce the same output for the same record regardless of populate depth.
@@ -128,17 +122,25 @@ const primaryDiagnosis = (visit: any) =>
 const diagnosisText = (d: any) =>
   d ? `${d.code ? `(${d.code}) ` : ''}${d.description || ''}`.trim() : '';
 
+/** Puts the names a seal shows in place of the ids (Postgres documents), as the Mongo populate did. */
+async function withNames<T extends Record<string, any>>(doc: T | null, patientKey: string, userKey: string): Promise<T | null> {
+  if (!doc) return null;
+  const { patients, users } = await sealNames([doc[patientKey]].filter(Boolean), [doc[userKey]].filter(Boolean));
+  const out: Record<string, any> = { ...doc };
+  if (doc[patientKey]) out[patientKey] = patients.get(String(doc[patientKey])) ?? null;
+  if (doc[userKey]) out[userKey] = users.get(String(doc[userKey])) ?? null;
+  return out as T;
+}
+
+/** The visit's ordered lab tests as the lab request printed them (status and test type), in the order they were made. */
+async function orderedLabs(ids: unknown, tenantId: string | null): Promise<any[]> {
+  return labsInOrderMade(tenantId, Array.isArray(ids) ? ids.map(String) : []);
+}
+
 const SEAL_DEFINITIONS: Record<SealDocumentType, SealDefinition> = {
   prescription: {
     label: 'Prescription',
-    load: (id, tenantId) => {
-      const q = tenantScopedQuery(id, tenantId);
-      return q
-        ? Prescription.findOne(q)
-            .populate('patient', 'firstName lastName')
-            .populate('prescribedBy', 'name')
-        : Promise.resolve(null);
-    },
+    load: async (id, tenantId) => withNames(await getPrescriptionForSeal(tenantId ?? null, id), 'patient', 'prescribedBy'),
     code: (rx) => rx.prescriptionCode,
     canonical: (rx, version = CURRENT_CANONICAL_VERSION) => ({
       code: str(rx.prescriptionCode),
@@ -184,12 +186,7 @@ const SEAL_DEFINITIONS: Record<SealDocumentType, SealDefinition> = {
 
   medical_certificate: {
     label: 'Medical Certificate',
-    load: (id, tenantId) => {
-      const q = tenantScopedQuery(id, tenantId);
-      return q
-        ? Visit.findOne(q).populate('patient', 'firstName lastName').populate('provider', 'name')
-        : Promise.resolve(null);
-    },
+    load: async (id, tenantId) => withNames(await getVisitForSeal(tenantId ?? null, id), 'patient', 'provider'),
     code: (v) => v.visitCode,
     canonical: (v) => {
       const dx = primaryDiagnosis(v);
@@ -224,14 +221,9 @@ const SEAL_DEFINITIONS: Record<SealDocumentType, SealDefinition> = {
 
   lab_request: {
     label: 'Laboratory Request',
-    load: (id, tenantId) => {
-      const q = tenantScopedQuery(id, tenantId);
-      return q
-        ? Visit.findOne(q)
-            .populate('patient', 'firstName lastName')
-            .populate('provider', 'name')
-            .populate('labsOrdered')
-        : Promise.resolve(null);
+    load: async (id, tenantId) => {
+      const visit = await withNames(await getVisitForSeal(tenantId ?? null, id), 'patient', 'provider');
+      return visit ? { ...visit, labsOrdered: await orderedLabs(visit.labsOrdered, tenantId ?? null) } : null;
     },
     code: (v) => v.visitCode,
     canonical: (v) => ({
@@ -267,10 +259,8 @@ const SEAL_DEFINITIONS: Record<SealDocumentType, SealDefinition> = {
   lab_request_form: {
     label: 'Laboratory Request Form',
     load: async (id, tenantId) => {
-      const q = tenantScopedQuery(id, tenantId);
-      if (!q) return null;
-      const lab: any = await LabResult.findOne(q).populate('patient', 'firstName lastName').populate('orderedBy', 'name');
-      if (lab) lab.orderTests = await liveOrderTests(lab, tenantId);
+      const lab: any = await withNames(await getLab(tenantId ?? null, id), 'patient', 'orderedBy');
+      if (lab) lab.orderTests = await liveOrderTests(lab, tenantId ?? null);
       return lab;
     },
     code: (l) => (l.orderTests?.length ? l.orderCode : l.requestCode),
@@ -330,15 +320,8 @@ const SEAL_DEFINITIONS: Record<SealDocumentType, SealDefinition> = {
 
   referral_letter: {
     label: 'Referral Letter',
-    load: (id, tenantId) => {
-      const q = tenantScopedQuery(id, tenantId);
-      return q
-        ? Referral.findOne(q)
-            .populate('patient', 'firstName lastName')
-            .populate('referringDoctor', 'firstName lastName')
-            .populate('receivingDoctor', 'firstName lastName')
-        : Promise.resolve(null);
-    },
+    // The same loader the letter is printed from, so issuing and verifying hash the same links.
+    load: (id, tenantId) => (tenantId ? getReferralForLetter(tenantId, id) : Promise.resolve(null)),
     code: (r) => r.referralCode,
     canonical: (r) => ({
       code: str(r.referralCode),
@@ -378,12 +361,7 @@ const SEAL_DEFINITIONS: Record<SealDocumentType, SealDefinition> = {
 
   medical_records: {
     label: 'Medical Records Copy',
-    load: (id, tenantId) => {
-      const q = tenantScopedQuery(id, tenantId);
-      return q
-        ? DocumentRequest.findOne(q).populate('patient', 'firstName lastName').populate('decidedBy', 'name')
-        : Promise.resolve(null);
-    },
+    load: async (id, tenantId) => withNames(await getDocumentRequest(tenantId ?? null, id, { names: false }), 'patient', 'decidedBy'),
     code: (r) => r.requestCode,
     canonical: (r) => ({
       code: str(r.requestCode),
@@ -408,12 +386,7 @@ const SEAL_DEFINITIONS: Record<SealDocumentType, SealDefinition> = {
 
   clinical_abstract: {
     label: 'Clinical Abstract',
-    load: (id, tenantId) => {
-      const q = tenantScopedQuery(id, tenantId);
-      return q
-        ? DocumentRequest.findOne(q).populate('patient', 'firstName lastName').populate('abstractAuthor', 'name')
-        : Promise.resolve(null);
-    },
+    load: async (id, tenantId) => withNames(await getDocumentRequest(tenantId ?? null, id, { names: false }), 'patient', 'abstractAuthor'),
     code: (r) => r.requestCode,
     canonical: (r) => ({
       code: str(r.requestCode),
@@ -436,12 +409,7 @@ const SEAL_DEFINITIONS: Record<SealDocumentType, SealDefinition> = {
 
   receipt: {
     label: 'Official Receipt',
-    load: (id, tenantId) => {
-      const q = tenantScopedQuery(id, tenantId);
-      return q
-        ? Invoice.findOne(q).populate('patient', 'firstName lastName').populate('createdBy', 'name')
-        : Promise.resolve(null);
-    },
+    load: async (id, tenantId) => withNames(await getInvoiceForSeal(tenantId ?? null, id), 'patient', 'createdBy'),
     code: (inv) => inv.invoiceNumber,
     canonical: (inv) => ({
       code: str(inv.invoiceNumber),
@@ -553,9 +521,9 @@ function sealKey(): string {
 
 interface SignableSeal {
   serial: string;
-  tenantId?: Types.ObjectId | string | null;
+  tenantId?: { toString(): string } | string | null;
   documentType: string;
-  documentId: Types.ObjectId | string;
+  documentId: { toString(): string } | string;
   contentHash: string;
   issuedAt: Date;
   printNumber: number;
@@ -633,23 +601,13 @@ export async function issueSeal(params: {
 }): Promise<IssuedSeal> {
   const { request, documentType, document, tenantId, userId, copyType = 'original', reuse = false } = params;
   const def = SEAL_DEFINITIONS[documentType];
-  await connectDB();
 
   const contentHash = hashCanonical(def, document, CURRENT_CANONICAL_VERSION);
-  const tenantObjectId = tenantId ? new Types.ObjectId(tenantId) : undefined;
+  const sealTenant = tenantId ? String(tenantId).toLowerCase() : null;
+  const documentId = String(document._id).toLowerCase();
 
   if (reuse) {
-    const prior = await DocumentSeal.findOne({
-      tenantId: tenantObjectId ?? null,
-      documentType,
-      documentId: document._id,
-      copyType,
-      contentHash,
-      revokedAt: { $exists: false },
-    })
-      .sort({ printNumber: -1 })
-      .select('serial signature printNumber issuedAt issuedByName')
-      .lean<{ serial: string; signature: string; printNumber: number; issuedAt: Date; issuedByName?: string } | null>();
+    const prior = await findReusableSeal({ tenantId: sealTenant, documentType, documentId, copyType, contentHash });
     if (prior) {
       const verifyBaseUrl = getVerifyBaseUrl(request);
       const verifyUrl = `${verifyBaseUrl}/verify/${prior.serial}`;
@@ -668,15 +626,13 @@ export async function issueSeal(params: {
     }
   }
 
-  const [printNumber, issuer] = await Promise.all([
+  const issuerId = userId && /^[0-9a-fA-F]{24}$/.test(userId) ? userId.toLowerCase() : null;
+  const [printNumber, names] = await Promise.all([
     // Atomic per-document counter, seeded from seals issued before the counter existed.
-    nextSequence(tenantObjectId ?? null, `seal:${documentType}:${String(document._id)}`, () =>
-      DocumentSeal.countDocuments({ tenantId: tenantObjectId ?? null, documentType, documentId: document._id })
-    ),
-    userId && Types.ObjectId.isValid(userId)
-      ? User.findById(userId).select('name').lean<{ name?: string }>()
-      : Promise.resolve(null),
+    nextPrintNumber(sealTenant, documentType, documentId),
+    issuerId ? sealNames([], [issuerId]) : Promise.resolve(null),
   ]);
+  const issuer = issuerId ? names?.users.get(issuerId) ?? null : null;
 
   const issuedAt = new Date();
   const forwarded = request.headers.get('x-forwarded-for');
@@ -688,35 +644,33 @@ export async function issueSeal(params: {
     serial = generateSerial();
     signature = signSeal({
       serial,
-      tenantId: tenantObjectId,
+      tenantId: sealTenant,
       documentType,
-      documentId: document._id,
+      documentId,
       contentHash,
       issuedAt,
       printNumber,
       copyType,
     });
-    try {
-      await DocumentSeal.create({
-        tenantId: tenantObjectId,
-        serial,
-        documentType,
-        documentId: document._id,
-        documentCode: def.code(document),
-        copyType,
-        printNumber,
-        contentHash,
-        signature,
-        issuedAt,
-        issuedBy: userId && Types.ObjectId.isValid(userId) ? new Types.ObjectId(userId) : undefined,
-        issuedByName: issuer?.name,
-        ipAddress,
-        userAgent: request.headers.get('user-agent')?.slice(0, 300) || undefined,
-      });
-      break;
-    } catch (err: any) {
-      if (err?.code !== 11000 || attempt === 2) throw err; // retry only on serial collision
-    }
+    const stored = await insertSeal({
+      tenantId: sealTenant,
+      serial,
+      documentType,
+      documentId,
+      documentCode: def.code(document) ?? null,
+      copyType,
+      printNumber,
+      contentHash,
+      signature,
+      issuedAt,
+      issuedById: issuer ? issuerId : null,
+      issuedByName: issuer?.name ?? null,
+      ipAddress: ipAddress ?? null,
+      userAgent: request.headers.get('user-agent')?.slice(0, 300) || null,
+    });
+    if (stored) break;
+    // Retry only on a serial collision.
+    if (attempt === 2) throw new Error('Could not draw a free document seal serial');
   }
 
   const verifyBaseUrl = getVerifyBaseUrl(request);
@@ -777,8 +731,7 @@ export async function verifySeal(rawSerial: string): Promise<SealVerification> {
     return { status: 'not_found', message: 'That is not a valid document serial number.', warnings: [] };
   }
 
-  await connectDB();
-  const seal = await DocumentSeal.findOne({ serial }).lean<any>();
+  const seal = await getSealBySerial(serial);
   if (!seal) {
     return {
       status: 'not_found',
@@ -798,19 +751,15 @@ export async function verifySeal(rawSerial: string): Promise<SealVerification> {
   }
 
   const def = SEAL_DEFINITIONS[seal.documentType as SealDocumentType];
-  const tenantId = seal.tenantId ? String(seal.tenantId) : null;
+  const tenantId = seal.tenantId ?? null;
   const [document, settings, totalPrints, tz] = await Promise.all([
-    def.load(String(seal.documentId), tenantId),
+    def.load(seal.documentId, tenantId),
     getSettings(tenantId),
-    DocumentSeal.countDocuments({
-      tenantId: seal.tenantId ?? null,
-      documentType: seal.documentType,
-      documentId: seal.documentId,
-    }),
+    countSeals(tenantId, seal.documentType, seal.documentId),
     getTenantTimezone(tenantId),
   ]);
 
-  await DocumentSeal.updateOne({ _id: seal._id }, { $inc: { verificationCount: 1 }, $set: { lastVerifiedAt: new Date() } });
+  await noteSealVerified(seal.id);
 
   const base: SealVerification = {
     status: 'valid',
@@ -819,10 +768,10 @@ export async function verifySeal(rawSerial: string): Promise<SealVerification> {
     fingerprint: fingerprintOf(seal.signature),
     documentType: seal.documentType,
     documentLabel: def.label,
-    documentCode: seal.documentCode,
+    documentCode: seal.documentCode ?? undefined,
     clinicName: settings?.clinicName || 'Clinic',
     issuedAt: new Date(seal.issuedAt).toISOString(),
-    printedBy: seal.issuedByName,
+    printedBy: seal.issuedByName ?? undefined,
     printNumber: seal.printNumber,
     totalPrints,
     copyType: seal.copyType,
@@ -885,20 +834,5 @@ export async function revokeSeal(params: {
 }): Promise<boolean> {
   const serial = normalizeSerial(params.serial);
   if (!serial) return false;
-  await connectDB();
-  const result = await DocumentSeal.updateOne(
-    {
-      serial,
-      tenantId: params.tenantId ? new Types.ObjectId(params.tenantId) : null,
-      revokedAt: { $exists: false },
-    },
-    {
-      $set: {
-        revokedAt: new Date(),
-        revokedBy: params.userId && Types.ObjectId.isValid(params.userId) ? new Types.ObjectId(params.userId) : undefined,
-        revokedReason: params.reason?.slice(0, 300) || undefined,
-      },
-    }
-  );
-  return result.modifiedCount === 1;
+  return revokeSealBySerial(serial, params.tenantId ? params.tenantId.toLowerCase() : null, { userId: params.userId, reason: params.reason });
 }

@@ -6,7 +6,6 @@ import { cookies } from 'next/headers';
 import { redirect, notFound } from 'next/navigation';
 import { NextResponse } from 'next/server';
 import { deriveKey } from '@/app/lib/dal';
-import connectDB from '@/lib/mongodb';
 import { getTenantContext } from '@/lib/tenant';
 
 /**
@@ -62,15 +61,8 @@ async function verify(token: string | undefined | null, typ: PlatformTokenType) 
 
 /** Record the token's jti as spent. False when it was already used. */
 async function spend(jti: string, purpose: 'platform-login' | 'view-as', exp: number): Promise<boolean> {
-  await connectDB();
-  const PlatformNonce = (await import('@/models/PlatformNonce')).default;
-  try {
-    await PlatformNonce.create({ jti, purpose, expiresAt: new Date(exp * 1000) });
-    return true;
-  } catch (error: unknown) {
-    if ((error as { code?: number })?.code === 11000) return false;
-    throw error;
-  }
+  const { spendPlatformNonce } = await import('@/lib/data/platform-settings');
+  return spendPlatformNonce(jti, purpose, new Date(exp * 1000));
 }
 
 // ── Sign-in links ─────────────────────────────────────────────────────────────
