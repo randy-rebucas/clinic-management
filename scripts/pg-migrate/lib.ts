@@ -30,6 +30,30 @@ export interface Transform {
 /** Thrown from a transform to reject a whole document; it is logged, not copied. */
 export class RejectDoc extends Error {}
 
+/**
+ * Collections that are deliberately not copied even when they hold documents.
+ * 'repsignups' is the retired RepSignup web sign-up (removed 2026-11-14): no Postgres table.
+ */
+export const NOT_COPIED = new Set(['repsignups']);
+
+/**
+ * Non-empty Mongo collections that no transform reads and that aren't in NOT_COPIED: data the
+ * copy would leave behind without a word. copy.ts warns about them; verify.ts fails on them.
+ */
+export async function uncopiedCollections(
+  mongo: import('mongoose').mongo.Db,
+  handled: Iterable<string>
+): Promise<Array<{ name: string; count: number }>> {
+  const known = new Set(handled);
+  const out: Array<{ name: string; count: number }> = [];
+  for (const c of await mongo.listCollections({}, { nameOnly: true }).toArray()) {
+    if (known.has(c.name) || NOT_COPIED.has(c.name) || c.name.startsWith('system.')) continue;
+    const count = await mongo.collection(c.name).estimatedDocumentCount();
+    if (count > 0) out.push({ name: c.name, count });
+  }
+  return out;
+}
+
 // ---- value helpers: lenient with legacy shapes, strict about what reaches Postgres ----
 
 const HEX24 = /^[a-f\d]{24}$/i;

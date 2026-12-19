@@ -8,6 +8,7 @@
  *    unless --allow-rejects says you have looked at them and accept losing them.
  * 2. Round trip: for a random sample of documents, re-run the transform and compare every
  *    produced row with the row stored in Postgres, column by column.
+ * 0. Coverage: every non-empty Mongo collection has a transform (or is in NOT_COPIED).
  * 3. Foreign keys: every key in the Drizzle schema exists (an interrupted copy leaves them dropped),
  *    and for each one left NOT VALID by the copy, how many rows point nowhere.
  * Money checksums are separate: verify-money.ts.
@@ -23,6 +24,7 @@ import { eq, getTableName, sql } from 'drizzle-orm';
 import { getTableConfig, PgTable } from 'drizzle-orm/pg-core';
 import { closeDb, getDb } from '../../lib/db';
 import * as schema from '../../lib/db/schema';
+import { uncopiedCollections } from './lib';
 import { transforms } from './transforms';
 
 const ONLY = new Set((process.argv.find((a) => a.startsWith('--only='))?.slice(7) ?? '').split(',').filter(Boolean));
@@ -59,6 +61,16 @@ async function main() {
   /** Rows the transforms produce per table, over every document. */
   const expectedRows = new Map<PgTable, number>();
   const selected = transforms.filter((x) => ONLY.size === 0 || ONLY.has(x.collection));
+
+  // 0. no Mongo data is left behind by a collection nothing copies
+  if (ONLY.size === 0) {
+    const left = await uncopiedCollections(mongoose.connection.db!, transforms.map((t) => t.collection));
+    for (const c of left) {
+      console.log(`✗ ${c.name}: ${c.count} documents, no transform copies this collection`);
+      problems.push(`${c.name}: ${c.count} documents not copied (add a transform or NOT_COPIED in lib.ts)`);
+    }
+    if (!left.length) console.log('✓ every non-empty collection has a transform');
+  }
 
   for (const t of selected) {
     await t.prepare?.(mongoose.connection.db!);

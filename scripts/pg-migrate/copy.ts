@@ -31,7 +31,7 @@ import mongoose from 'mongoose';
 import { getTableName, sql } from 'drizzle-orm';
 import type { PgTable } from 'drizzle-orm/pg-core';
 import { closeDb, getDb } from '../../lib/db';
-import { RejectDoc, type Transform } from './lib';
+import { RejectDoc, uncopiedCollections, type Transform } from './lib';
 import { transforms } from './transforms';
 
 const DRY = process.argv.includes('--dry');
@@ -163,6 +163,14 @@ async function main() {
   const db = getDb();
   fs.rmSync(REJECT_DIR, { recursive: true, force: true });
   console.log(`${DRY ? '[dry run] ' : ''}Copying ${selected.length} collections into ${tableNames.length} tables`);
+  if (ONLY.size === 0) {
+    const left = await uncopiedCollections(mongoose.connection.db!, transforms.map((t) => t.collection));
+    if (left.length) {
+      console.log(`\n⚠️  ${left.length} non-empty collections have no transform and will NOT be copied:`);
+      for (const c of left) console.log(`  ${c.name}: ${c.count} documents`);
+      console.log('   Add a transform, or list them in NOT_COPIED (scripts/pg-migrate/lib.ts) on purpose.\n');
+    }
+  }
 
   let fks: Fk[] = [];
   if (!DRY) {

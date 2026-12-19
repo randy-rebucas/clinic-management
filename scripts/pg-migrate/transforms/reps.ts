@@ -348,7 +348,7 @@ export const repStockLinkTransform: Transform = {
   },
 };
 
-// 'repsignups' is the retired RepSignup model (web sign-up, removed 2026-11-14): no schema, not copied.
+// 'repsignups' is the retired RepSignup model (web sign-up, removed 2026-11-14): no schema, not copied (NOT_COPIED in ../lib.ts).
 export const repsTransforms: Transform[] = [
   medicalRepresentativeTransform,
   medicalRepresentativeVisitTransform,
